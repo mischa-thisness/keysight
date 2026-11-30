@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  python-mcp-and-pii:
+    name: Python MCP Self-Test & Zero-PII Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Syntax check & isolated MCP self-test
+        run: |
+          python3 -m py_compile mcp/keysight_mcp.py
+          python3 mcp/keysight_mcp.py --self-test
+          python3 mcp/keysight_mcp.py --print-config http
+          python3 mcp/keysight_mcp.py --print-config vscode
+      - name: Verify zero-PII & secret hygiene across tracked files
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          pat = re.compile(
+              r"(?:(?<!example\.)(?<!your-tailnet\.)(?<!tailnet\.)[a-z0-9-]+\.ts\.net)|"
+              r"(?:/Users/(?!you\b|user\b|username\b|alice\b|runner\b|<)[A-Za-z0-9._-]+)|"
+              r"(?:C:\\\\?Users\\\\?(?!you\b|user\b|username\b|alice\b|runner\b|Public\b|<)[A-Za-z0-9._-]+)|"
+              r"(?:BEGIN (?:RSA |OPENSSH |EC )?PRIVATE KEY)|"
+              r"(?:\b(?:ghp|gho|xai)_[A-Za-z0-9]{20,}\b|\bAIza[A-Za-z0-9_\-]{30,}\b)",
+              re.I,
+          )
+          hits = []
+          for dp, dn, fn in os.walk("."):
+              dn[:] = [d for d in dn if d not in (".git", "bin", "obj", "publish", ".build", "__pycache__")]
+              for f in fn:
+                  p = os.path.join(dp, f)
+                  if os.path.normpath(p).endswith(os.path.join(".github", "workflows", "ci.yml")):
+                      continue
+                  try:
+                      txt = open(p, "r", encoding="utf-8", errors="ignore").read()
+                  except Exception:
+                      continue
+                  for i, line in enumerate(txt.splitlines(), 1):
+                      if pat.search(line):
+                          hits.append(f"{p}:{i}: {line.strip()[:120]}")
+          if hits:
+              print("PII/SECRET HYGIENE ISSUES DETECTED:")
+              print("\n".join(hits))
+              sys.exit(1)
+          print("Zero-PII & secret hygiene audit passed (0 leaks).")
+          PY
+
+  windows-dotnet-build:
+    name: Windows KeySightWin (.NET 8 Build & MCP CLI)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Build KeySightWin (Release)
+        run: dotnet build windows/KeySightWin/KeySightWin.csproj -c Release
+      - name: Verify KeySightWin --mcp-config & --mcp stdio handshake
+        shell: pwsh
+        run: |
+          $exe = "windows\KeySightWin\bin\Release\net8.0-windows\KeySightWin.exe"
+          & $exe --mcp-config http
+          $tmpDir = Join-Path $env:TEMP "keysight-ci-cfg"
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+          $env:KEYSIGHT_CONFIG_DIR = $tmpDir
+          $req = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-01-26"}}'
+          $resp = $req | & $exe --mcp
+          Write-Host "MCP init response: $resp"
+          if ($resp -notmatch '"protocolVersion":"2026-01-26"') {
+            throw "Unexpected MCP initialize response: $resp"
+          }

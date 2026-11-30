@@ -1,0 +1,34 @@
+# macOS / Swift build outputs
+.DS_Store
+.build/
+macos/KeySight/.build/
+dist/
+*.app/
+*.icns
+*.dSYM/
+
+# Windows / .NET build outputs
+windows/KeySightWin/bin/
+windows/KeySightWin/obj/
+windows/**/publish/
+windows/**/publish_stage/
+*.exe
+*.dll
+*.pdb
+*.user
+*.suo
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Runtime state, logs & secrets (NEVER commit)
+*.log
+*.env
+.env*
+secrets.json
+config.json
+state.json
+*.key
+*.pem

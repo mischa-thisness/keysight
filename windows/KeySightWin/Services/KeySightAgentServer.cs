@@ -1,0 +1,2880 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization.Metadata;
+using System.Windows.Threading;
+using KeySightWin.Catalog;
+using KeySightWin.Engine;
+using KeySightWin.Models;
+
+namespace KeySightWin.Services;
+
+/// <summary>
+/// Shared cross-OS configuration and portable state files in ~/.config/keysight/
+/// (overridable via KEYSIGHT_CONFIG_DIR for isolated testing).
+/// </summary>
+public static class KeySightSharedConfig
+{
+    public const int DefaultPort = 18430;
+    private static readonly object FileLock = new();
+    private static readonly JsonSerializerOptions PrettyOpts = new()
+    {
+        WriteIndented = true,
+        PropertyNameCaseInsensitive = true,
+        TypeInfoResolver = new DefaultJsonTypeInfoResolver()
+    };
+
+    public static string ConfigDir
+    {
+        get
+        {
+            var envDir = Environment.GetEnvironmentVariable("KEYSIGHT_CONFIG_DIR");
+            if (!string.IsNullOrWhiteSpace(envDir))
+                return Path.GetFullPath(envDir.Trim());
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config", "keysight");
+        }
+    }
+
+    public static string ConfigPath => Path.Combine(ConfigDir, "config.json");
+    public static string CustomShortcutsPath => Path.Combine(ConfigDir, "custom_shortcuts.json");
+    public static string TrainerStatsPath => Path.Combine(ConfigDir, "trainer_stats.json");
+    public static string KeychronProfilesPath => Path.Combine(ConfigDir, "keychron_profiles.json");
+    public static string KeychronBackupsDir => Path.Combine(ConfigDir, "keychron-backups");
+
+    public static JsonObject DefaultConfig() => new()
+    {
+        ["hotkey_toggle_hud"] = "Ctrl+Alt+Win+/",
+        ["hotkey_toggle_hud_macos"] = "Ctrl+Opt+Cmd+/",
+        ["theme"] = "obsidian",
+        ["overlay_opacity"] = 0.94,
+        ["default_scope"] = nameof(HudScope.ActivePlus),
+        ["hold_left_ctrl_peek_enabled"] = true,
+        ["hold_left_ctrl_delay"] = 0.55,
+        ["hold_left_alt_peek_enabled"] = true,
+        ["hold_left_alt_delay"] = 0.65,
+        ["live_modifier_ribbon_enabled"] = true,
+        ["mouse_to_shortcut_coach_enabled"] = true,
+        ["keystroke_echo_enabled"] = true,
+        ["keystroke_echo_only_known_shortcuts"] = true,
+        ["hide_mastered_in_hud"] = false,
+        ["only_essentials_in_peek"] = false,
+        ["auto_master_after_uses"] = 5,
+        ["agent_mcp_enabled"] = true,
+        ["agent_mcp_port"] = DefaultPort,
+        ["agent_allow_remote"] = false,
+        ["agent_remote_token"] = "",
+        ["agent_allow_hardware_flash"] = false
+    };
+
+    public static JsonObject LoadConfig()
+    {
+        var merged = DefaultConfig();
+        lock (FileLock)
+        {
+            try
+            {
+                if (File.Exists(ConfigPath))
+                {
+                    if (JsonNode.Parse(File.ReadAllText(ConfigPath)) is JsonObject existing)
+                    {
+                        foreach (var kv in existing)
+                            merged[kv.Key] = kv.Value?.DeepClone();
+                    }
+                }
+            }
+            catch { }
+        }
+        return merged;
+    }
+
+    public static void SaveConfig(JsonObject cfg)
+    {
+        lock (FileLock)
+        {
+            try
+            {
+                Directory.CreateDirectory(ConfigDir);
+                string tmp = ConfigPath + ".tmp";
+                File.WriteAllText(tmp, cfg.ToJsonString(PrettyOpts) + Environment.NewLine, new UTF8Encoding(false));
+                File.Move(tmp, ConfigPath, overwrite: true);
+            }
+            catch { }
+        }
+    }
+
+    public static int ResolvePort(JsonObject? cfg = null)
+    {
+        var envPort = Environment.GetEnvironmentVariable("KEYSIGHT_MCP_PORT");
+        if (!string.IsNullOrWhiteSpace(envPort) && int.TryParse(envPort.Trim(), out int ep) && ep is >= 1024 and <= 65535)
+            return ep;
+        cfg ??= LoadConfig();
+        if (cfg["agent_mcp_port"] != null && int.TryParse(cfg["agent_mcp_port"]!.ToString(), out int cp) && cp is >= 1024 and <= 65535)
+            return cp;
+        return DefaultPort;
+    }
+
+    public static string ResolveEffectiveToken(JsonObject? cfg = null)
+    {
+        var envTok = Environment.GetEnvironmentVariable("KEYSIGHT_MCP_TOKEN");
+        if (!string.IsNullOrWhiteSpace(envTok)) return envTok.Trim();
+        cfg ??= LoadConfig();
+        return cfg["agent_remote_token"]?.GetValue<string>()?.Trim() ?? "";
+    }
+
+    public static bool IsMcpEnabled(JsonObject? cfg = null)
+    {
+        cfg ??= LoadConfig();
+        try { return cfg["agent_mcp_enabled"]?.GetValue<bool>() ?? true; }
+        catch { return true; }
+    }
+
+    public static bool IsHardwareFlashAllowed(JsonObject? cfg = null)
+    {
+        cfg ??= LoadConfig();
+        try { return cfg["agent_allow_hardware_flash"]?.GetValue<bool>() ?? false; }
+        catch { return false; }
+    }
+
+    public static bool IsRemoteAllowed(JsonObject? cfg = null)
+    {
+        cfg ??= LoadConfig();
+        try { return (cfg["agent_allow_remote"]?.GetValue<bool>() ?? false) && !string.IsNullOrEmpty(ResolveEffectiveToken(cfg)); }
+        catch { return false; }
+    }
+
+    public static JsonObject RedactConfig(JsonObject cfg)
+    {
+        var copy = (JsonObject)cfg.DeepClone();
+        var tok = copy["agent_remote_token"]?.GetValue<string>() ?? "";
+        if (!string.IsNullOrEmpty(tok))
+            copy["agent_remote_token"] = "***REDACTED***";
+        if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("KEYSIGHT_MCP_TOKEN")))
+            copy["env_token_override"] = "***REDACTED***";
+        copy["config_dir"] = ConfigDir;
+        copy["config_path"] = ConfigPath;
+        return copy;
+    }
+
+    public static List<ShortcutItem> LoadCustomShortcuts()
+    {
+        lock (FileLock)
+        {
+            try
+            {
+                if (!File.Exists(CustomShortcutsPath)) return new();
+                var parsed = JsonNode.Parse(File.ReadAllText(CustomShortcutsPath));
+                var arr = parsed as JsonArray ?? (parsed as JsonObject)?["shortcuts"] as JsonArray;
+                if (arr == null) return new();
+                var list = new List<ShortcutItem>();
+                foreach (var n in arr)
+                {
+                    if (n is not JsonObject o) continue;
+                    var tokens = new List<string>();
+                    if (o["tokens"] is JsonArray ta)
+                    {
+                        foreach (var tn in ta)
+                        {
+                            var s = tn?.GetValue<string>();
+                            if (!string.IsNullOrWhiteSpace(s)) tokens.Add(s);
+                        }
+                    }
+                    else if (o["keys"] != null)
+                    {
+                        tokens = KeyCodeMap.ParseStringChordToTokens(o["keys"]!.ToString());
+                    }
+                    var id = o["id"]?.GetValue<string>() ?? $"custom.{Guid.NewGuid().ToString("N")[..8]}";
+                    var appId = o["app_id"]?.GetValue<string>() ?? o["AppId"]?.GetValue<string>() ?? "layer.custom";
+                    var appName = o["app_name"]?.GetValue<string>() ?? o["AppName"]?.GetValue<string>() ?? appId;
+                    var cat = o["category"]?.GetValue<string>() ?? o["Category"]?.GetValue<string>() ?? "Custom";
+                    var title = o["title"]?.GetValue<string>() ?? o["Title"]?.GetValue<string>() ?? "Untitled Shortcut";
+                    var desc = o["description"]?.GetValue<string>() ?? o["Description"]?.GetValue<string>() ?? "Custom user shortcut.";
+                    bool isGlobal = false;
+                    try { isGlobal = o["is_global"]?.GetValue<bool>() ?? o["IsGlobal"]?.GetValue<bool>() ?? false; } catch { }
+                    var kws = new List<string>();
+                    if (o["keywords"] is JsonArray ka)
+                        foreach (var kn in ka) if (kn?.GetValue<string>() is string ks && !string.IsNullOrWhiteSpace(ks)) kws.Add(ks);
+
+                    list.Add(new ShortcutItem
+                    {
+                        Id = id,
+                        AppId = appId,
+                        AppName = appName,
+                        Category = cat,
+                        Title = title,
+                        Description = desc,
+                        Tokens = tokens,
+                        DefaultTokens = new List<string>(tokens),
+                        Source = ShortcutSource.Custom,
+                        IsGlobal = isGlobal,
+                        IsCustom = true,
+                        Keywords = kws.Count > 0 ? kws : new() { title.ToLowerInvariant(), appName.ToLowerInvariant(), "custom" }
+                    });
+                }
+                return list;
+            }
+            catch { return new(); }
+        }
+    }
+
+    public static void SaveCustomShortcuts(IEnumerable<ShortcutItem> items)
+    {
+        lock (FileLock)
+        {
+            try
+            {
+                Directory.CreateDirectory(ConfigDir);
+                var arr = new JsonArray();
+                foreach (var it in items)
+                {
+                    var toks = new JsonArray();
+                    foreach (var t in it.Tokens) toks.Add(t);
+                    var kws = new JsonArray();
+                    foreach (var k in it.Keywords) kws.Add(k);
+                    arr.Add(new JsonObject
+                    {
+                        ["id"] = it.Id,
+                        ["app_id"] = it.AppId,
+                        ["app_name"] = it.AppName,
+                        ["category"] = it.Category,
+                        ["title"] = it.Title,
+                        ["description"] = it.Description,
+                        ["tokens"] = toks,
+                        ["key_string"] = it.KeyString,
+                        ["is_global"] = it.IsGlobal,
+                        ["keywords"] = kws,
+                        ["updated_utc"] = DateTime.UtcNow.ToString("O")
+                    });
+                }
+                var root = new JsonObject
+                {
+                    ["schema_version"] = 1,
+                    ["updated_utc"] = DateTime.UtcNow.ToString("O"),
+                    ["shortcuts"] = arr
+                };
+                string tmp = CustomShortcutsPath + ".tmp";
+                File.WriteAllText(tmp, root.ToJsonString(PrettyOpts) + Environment.NewLine, new UTF8Encoding(false));
+                File.Move(tmp, CustomShortcutsPath, overwrite: true);
+            }
+            catch { }
+        }
+    }
+
+    public static JsonObject LoadTrainerStats()
+    {
+        lock (FileLock)
+        {
+            try
+            {
+                if (File.Exists(TrainerStatsPath) && JsonNode.Parse(File.ReadAllText(TrainerStatsPath)) is JsonObject o)
+                    return o;
+            }
+            catch { }
+        }
+        return new JsonObject
+        {
+            ["cards"] = new JsonObject(),
+            ["mastered_ids"] = new JsonArray(),
+            ["pinned_ids"] = new JsonArray(),
+            ["total_shortcuts_used_live"] = 0,
+            ["total_mouse_misses_caught"] = 0,
+            ["daily_streak_days"] = 1,
+            ["session_right"] = 0,
+            ["session_total"] = 0,
+            ["session_streak"] = 0,
+            ["updated_utc"] = DateTime.UtcNow.ToString("O")
+        };
+    }
+
+    public static void SaveTrainerStatsFromState(PersistedState st, int sessionRight, int sessionTotal, int sessionStreak)
+    {
+        var cardsObj = new JsonObject();
+        foreach (var kv in st.Cards)
+        {
+            cardsObj[kv.Key] = new JsonObject
+            {
+                ["repetitions"] = kv.Value.Repetitions,
+                ["interval_days"] = kv.Value.IntervalDays,
+                ["ease_factor"] = Math.Round(kv.Value.EaseFactor, 3),
+                ["next_review_utc"] = kv.Value.NextReviewUtc == DateTime.MinValue ? null : kv.Value.NextReviewUtc.ToString("O"),
+                ["streak"] = kv.Value.Streak,
+                ["total_correct"] = kv.Value.TotalCorrect,
+                ["total_wrong"] = kv.Value.TotalWrong,
+                ["real_world_uses"] = kv.Value.RealWorldUses,
+                ["mouse_misses"] = kv.Value.MouseMisses,
+                ["mastery_score"] = Math.Round(kv.Value.MasteryScore, 3)
+            };
+        }
+        var masteredArr = new JsonArray();
+        foreach (var id in st.MasteredIds) masteredArr.Add(id);
+        var pinnedArr = new JsonArray();
+        foreach (var id in st.PinnedIds) pinnedArr.Add(id);
+
+        var root = new JsonObject
+        {
+            ["cards"] = cardsObj,
+            ["mastered_ids"] = masteredArr,
+            ["pinned_ids"] = pinnedArr,
+            ["total_shortcuts_used_live"] = st.TotalShortcutsUsedLive,
+            ["total_mouse_misses_caught"] = st.TotalMouseMissesCaught,
+            ["daily_streak_days"] = st.DailyStreakDays,
+            ["session_right"] = sessionRight,
+            ["session_total"] = sessionTotal,
+            ["session_streak"] = sessionStreak,
+            ["updated_utc"] = DateTime.UtcNow.ToString("O")
+        };
+        SaveJsonObject(TrainerStatsPath, root);
+    }
+
+    public static JsonObject LoadKeychronProfiles()
+    {
+        lock (FileLock)
+        {
+            try
+            {
+                if (File.Exists(KeychronProfilesPath) && JsonNode.Parse(File.ReadAllText(KeychronProfilesPath)) is JsonObject o)
+                    return o;
+            }
+            catch { }
+        }
+        var layers = new JsonArray();
+        for (int i = 0; i < QmkKeycodeCodec.LayerNames.Length; i++)
+        {
+            layers.Add(new JsonObject
+            {
+                ["index"] = i,
+                ["name"] = QmkKeycodeCodec.LayerNames[i],
+                ["bindings"] = new JsonObject(),
+                ["encoder_cw"] = "0x00A9",
+                ["encoder_ccw"] = "0x00AA"
+            });
+        }
+        return new JsonObject
+        {
+            ["product_name"] = "Keychron Q12 HE",
+            ["vendor_id"] = 0x3434,
+            ["product_id"] = 0x0BC0,
+            ["via_protocol_version"] = 12,
+            ["layer_count"] = 8,
+            ["layers"] = layers,
+            ["macros"] = new JsonArray(),
+            ["updated_utc"] = DateTime.UtcNow.ToString("O")
+        };
+    }
+
+    public static void SaveJsonObject(string path, JsonObject obj)
+    {
+        lock (FileLock)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                string tmp = path + ".tmp";
+                File.WriteAllText(tmp, obj.ToJsonString(PrettyOpts) + Environment.NewLine, new UTF8Encoding(false));
+                File.Move(tmp, path, overwrite: true);
+            }
+            catch { }
+        }
+    }
+}
+
+/// <summary>
+/// Embedded Streamable HTTP MCP (/mcp), REST API v1 (/api/v1/*), OpenAPI 3.1 (/openapi.json),
+/// Agent Manifest (/.well-known/agent.json), and Live SSE (/api/v1/events) server for KeySightWin (:18430).
+/// Also powers native zero-Python stdio MCP (`KeySightWin.exe --mcp`) and `--mcp-config`.
+/// </summary>
+public sealed class KeySightAgentServer : IDisposable
+{
+    public const string ServerVersion = "1.2.0";
+    private static readonly HashSet<string> SupportedProtocols = new(StringComparer.Ordinal)
+    {
+        "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"
+    };
+
+    private static readonly JsonSerializerOptions CompactJson = new()
+    {
+        WriteIndented = false,
+        TypeInfoResolver = new DefaultJsonTypeInfoResolver()
+    };
+    private static readonly JsonSerializerOptions PrettyJson = new()
+    {
+        WriteIndented = true,
+        TypeInfoResolver = new DefaultJsonTypeInfoResolver()
+    };
+
+    private readonly KeySightController? _ctrl;
+    private readonly Dispatcher? _dispatcher;
+    private readonly string _sessionId = "keysightwin-" + Guid.NewGuid().ToString("N")[..12];
+    private readonly ConcurrentDictionary<long, (NetworkStream Stream, SemaphoreSlim WriteLock)> _sseClients = new();
+    private long _sseSeq;
+    private long _lastSseBroadcastTick;
+
+    private TcpListener? _listener;
+    private CancellationTokenSource? _cts;
+    public int Port { get; private set; }
+    public bool IsListening => _listener != null;
+
+    // Standalone state (used only when --mcp runs without the GUI app)
+    private List<ShortcutItem>? _standaloneCatalog;
+    private List<HotkeyAuditEntry>? _standaloneAudits;
+    private List<string> _standaloneSources = new();
+
+    public KeySightAgentServer(KeySightController? ctrl, Dispatcher? dispatcher, int? preferredPort = null)
+    {
+        _ctrl = ctrl;
+        _dispatcher = dispatcher;
+        Port = preferredPort ?? KeySightSharedConfig.ResolvePort();
+
+        if (_ctrl != null)
+        {
+            SyncSharedConfigOnStartup();
+            _ctrl.StateChanged += OnControllerStateChanged;
+        }
+    }
+
+    private void SyncSharedConfigOnStartup()
+    {
+        if (_ctrl == null) return;
+        try
+        {
+            // Merge any custom shortcuts created via CLI/MCP into live state without duplicating
+            var sharedCustom = KeySightSharedConfig.LoadCustomShortcuts();
+            bool added = false;
+            var existingIds = new HashSet<string>(_ctrl.State.CustomShortcuts.Select(c => c.Id), StringComparer.OrdinalIgnoreCase);
+            foreach (var sc in sharedCustom)
+            {
+                if (existingIds.Add(sc.Id))
+                {
+                    _ctrl.State.CustomShortcuts.Add(sc);
+                    added = true;
+                }
+            }
+            if (added)
+            {
+                _ctrl.RebuildCatalog(includeWin32Probes: false);
+                _ctrl.SaveState();
+            }
+            else if (_ctrl.State.CustomShortcuts.Count > 0 && !File.Exists(KeySightSharedConfig.CustomShortcutsPath))
+            {
+                KeySightSharedConfig.SaveCustomShortcuts(_ctrl.State.CustomShortcuts);
+            }
+        }
+        catch { }
+    }
+
+    private void OnControllerStateChanged()
+    {
+        long now = Environment.TickCount64;
+        if (now - Interlocked.Read(ref _lastSseBroadcastTick) < 250) return;
+        Interlocked.Exchange(ref _lastSseBroadcastTick, now);
+        if (!_sseClients.IsEmpty)
+            BroadcastSseEvent("status", BuildSseStatusJson());
+    }
+
+    public void Start()
+    {
+        if (_listener != null) return;
+        _cts = new CancellationTokenSource();
+        var cfg = KeySightSharedConfig.LoadConfig();
+        Port = KeySightSharedConfig.ResolvePort(cfg);
+        var bindAddr = KeySightSharedConfig.IsRemoteAllowed(cfg) ? IPAddress.Any : IPAddress.Loopback;
+
+        try
+        {
+            _listener = new TcpListener(bindAddr, Port);
+            _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            _listener.Start(32);
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+        }
+        catch
+        {
+            try
+            {
+                _listener = new TcpListener(IPAddress.Loopback, 0);
+                _listener.Start(32);
+                Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            }
+            catch
+            {
+                _listener = null;
+                return;
+            }
+        }
+
+        PersistenceStore.Log($"[mcp] KeySightAgentServer listening on http://{(bindAddr.Equals(IPAddress.Any) ? "0.0.0.0" : "127.0.0.1")}:{Port}/mcp");
+        _ = Task.Run(() => AcceptLoopAsync(_cts.Token));
+    }
+
+    public void Dispose()
+    {
+        if (_ctrl != null) _ctrl.StateChanged -= OnControllerStateChanged;
+        try { _cts?.Cancel(); } catch { }
+        try { _listener?.Stop(); } catch { }
+        _listener = null;
+        foreach (var kv in _sseClients)
+        {
+            try { kv.Value.Stream.Close(); } catch { }
+            try { kv.Value.WriteLock.Dispose(); } catch { }
+        }
+        _sseClients.Clear();
+        try { _cts?.Dispose(); } catch { }
+    }
+
+    // -----------------------------------------------------------------------
+    // Security & Auth Guardrails
+    // -----------------------------------------------------------------------
+
+    private static bool ConstantTimeEquals(string a, string b)
+    {
+        var ab = Encoding.UTF8.GetBytes(a);
+        var bb = Encoding.UTF8.GetBytes(b);
+        if (ab.Length != bb.Length || ab.Length == 0) return false;
+        int diff = 0;
+        for (int i = 0; i < ab.Length; i++) diff |= ab[i] ^ bb[i];
+        return diff == 0;
+    }
+
+    public static bool AuthorizeRequest(IPAddress? remoteIp, string? bearerToken)
+    {
+        var cfg = KeySightSharedConfig.LoadConfig();
+        var envToken = Environment.GetEnvironmentVariable("KEYSIGHT_MCP_TOKEN")?.Trim() ?? "";
+        var expected = KeySightSharedConfig.ResolveEffectiveToken(cfg);
+        bool isLoopback = remoteIp != null && IPAddress.IsLoopback(remoteIp);
+
+        if (!isLoopback)
+        {
+            if (string.IsNullOrEmpty(expected) || string.IsNullOrEmpty(bearerToken)) return false;
+            return ConstantTimeEquals(bearerToken.Trim(), expected);
+        }
+
+        // On loopback: require Bearer token if KEYSIGHT_MCP_TOKEN env var is explicitly set,
+        // or validate it if the caller supplied an Authorization header while a token is configured.
+        if (!string.IsNullOrEmpty(envToken))
+        {
+            if (string.IsNullOrEmpty(bearerToken)) return false;
+            return ConstantTimeEquals(bearerToken.Trim(), envToken);
+        }
+        if (!string.IsNullOrEmpty(expected) && !string.IsNullOrEmpty(bearerToken))
+            return ConstantTimeEquals(bearerToken.Trim(), expected);
+
+        return true;
+    }
+
+    // -----------------------------------------------------------------------
+    // HTTP Listener & SSE Server
+    // -----------------------------------------------------------------------
+
+    private async Task AcceptLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested && _listener != null)
+        {
+            TcpClient client;
+            try
+            {
+                client = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+            }
+            catch { break; }
+            _ = Task.Run(() => HandleClientAsync(client, ct), ct);
+        }
+    }
+
+    private static int FindHeaderEnd(byte[] buf, int count)
+    {
+        for (int i = 0; i <= count - 4; i++)
+            if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n')
+                return i;
+        return -1;
+    }
+
+    private async Task HandleClientAsync(TcpClient client, CancellationToken ct)
+    {
+        using (client)
+        {
+            try
+            {
+                client.ReceiveTimeout = 10000;
+                client.SendTimeout = 15000;
+                using var stream = client.GetStream();
+
+                const int maxRequestBytes = 524288;
+                using var reqMs = new MemoryStream();
+                var chunk = new byte[8192];
+                int headerEnd = -1;
+                int contentLength = 0;
+
+                while (reqMs.Length < maxRequestBytes)
+                {
+                    int read = await stream.ReadAsync(chunk, ct).ConfigureAwait(false);
+                    if (read <= 0) break;
+                    reqMs.Write(chunk, 0, read);
+                    var arr = reqMs.GetBuffer();
+                    int total = (int)reqMs.Length;
+                    if (headerEnd < 0)
+                    {
+                        headerEnd = FindHeaderEnd(arr, total);
+                        if (headerEnd >= 0)
+                        {
+                            var hdrStr = Encoding.ASCII.GetString(arr, 0, headerEnd);
+                            foreach (var hln in hdrStr.Split("\r\n").Skip(1))
+                            {
+                                if (hln.StartsWith("content-length:", StringComparison.OrdinalIgnoreCase) &&
+                                    int.TryParse(hln["content-length:".Length..].Trim(), out int cl))
+                                {
+                                    contentLength = Math.Clamp(cl, 0, maxRequestBytes);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (headerEnd >= 0 && total >= headerEnd + 4 + contentLength)
+                        break;
+                }
+
+                if (headerEnd < 0) return;
+                var fullBuf = reqMs.ToArray();
+                var headerText = Encoding.UTF8.GetString(fullBuf, 0, headerEnd);
+                int bodyOff = headerEnd + 4;
+                int bodyLen = Math.Min(contentLength, Math.Max(0, fullBuf.Length - bodyOff));
+                var reqBody = bodyLen > 0 ? fullBuf[bodyOff..(bodyOff + bodyLen)] : Array.Empty<byte>();
+
+                var lines = headerText.Split("\r\n");
+                if (lines.Length == 0) return;
+                var firstParts = lines[0].Split(' ');
+                if (firstParts.Length < 2) return;
+
+                string method = firstParts[0].ToUpperInvariant();
+                string rawPath = firstParts[1];
+                int qIdx = rawPath.IndexOf('?');
+                string routeKey = (qIdx >= 0 ? rawPath[..qIdx] : rawPath).TrimStart('/');
+                string queryString = qIdx >= 0 ? rawPath[(qIdx + 1)..] : "";
+
+                bool hasOrigin = false;
+                string? bearerToken = null;
+                var reqHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var ln in lines.Skip(1))
+                {
+                    if (string.IsNullOrEmpty(ln)) break;
+                    int colon = ln.IndexOf(':');
+                    if (colon > 0)
+                    {
+                        string hk = ln[..colon].Trim();
+                        string hv = ln[(colon + 1)..].Trim();
+                        reqHeaders[hk] = hv;
+                    }
+                    if (ln.StartsWith("origin:", StringComparison.OrdinalIgnoreCase))
+                        hasOrigin = true;
+                    else if (ln.StartsWith("authorization:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var av = ln["authorization:".Length..].Trim();
+                        if (av.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+                            bearerToken = av["Bearer ".Length..].Trim();
+                    }
+                }
+
+                // 1. CSRF / DNS-Rebinding Guard: reject any request with browser Origin: header
+                if (hasOrigin)
+                {
+                    await WriteHttpResponseAsync(stream, 403, "application/json",
+                        Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"browser_origin_forbidden\"}"),
+                        null, method == "HEAD", ct).ConfigureAwait(false);
+                    return;
+                }
+
+                // 2. Loopback / Bearer Token Guard
+                var remoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
+                if (!AuthorizeRequest(remoteIp, bearerToken))
+                {
+                    await WriteHttpResponseAsync(stream, 403, "application/json",
+                        Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"unauthorized_or_loopback_required\"}"),
+                        null, method == "HEAD", ct).ConfigureAwait(false);
+                    return;
+                }
+
+                // 3. Live SSE stream: GET /api/v1/events
+                if (string.Equals(routeKey, "api/v1/events", StringComparison.OrdinalIgnoreCase) && method == "GET")
+                {
+                    if (!KeySightSharedConfig.IsMcpEnabled())
+                    {
+                        await WriteHttpResponseAsync(stream, 503, "application/json",
+                            Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"agent_mcp_disabled\"}"),
+                            null, false, ct).ConfigureAwait(false);
+                        return;
+                    }
+                    await HandleSseClientAsync(stream, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                var (status, contentType, bodyBytes, extra) =
+                    await HandleHttpAsync(method, routeKey, queryString, reqBody, reqHeaders).ConfigureAwait(false);
+                await WriteHttpResponseAsync(stream, status, contentType, bodyBytes, extra, method == "HEAD", ct).ConfigureAwait(false);
+            }
+            catch { }
+        }
+    }
+
+    private static async Task WriteHttpResponseAsync(
+        NetworkStream stream,
+        int status,
+        string contentType,
+        byte[] body,
+        Dictionary<string, string>? extraHeaders,
+        bool isHead,
+        CancellationToken ct)
+    {
+        string reason = status switch
+        {
+            200 => "OK",
+            202 => "Accepted",
+            204 => "No Content",
+            400 => "Bad Request",
+            403 => "Forbidden",
+            404 => "Not Found",
+            405 => "Method Not Allowed",
+            503 => "Service Unavailable",
+            _ => "OK"
+        };
+        var sb = new StringBuilder();
+        sb.Append($"HTTP/1.1 {status} {reason}\r\n");
+        if (!string.IsNullOrEmpty(contentType))
+            sb.Append($"Content-Type: {contentType}; charset=utf-8\r\n");
+        sb.Append("Cache-Control: no-store\r\n");
+        sb.Append("X-Content-Type-Options: nosniff\r\n");
+        sb.Append($"Content-Length: {body.Length}\r\n");
+        if (extraHeaders != null)
+            foreach (var kv in extraHeaders)
+                sb.Append($"{kv.Key}: {kv.Value}\r\n");
+        sb.Append("Connection: close\r\n\r\n");
+
+        var hdrBytes = Encoding.ASCII.GetBytes(sb.ToString());
+        await stream.WriteAsync(hdrBytes, ct).ConfigureAwait(false);
+        if (!isHead && body.Length > 0)
+            await stream.WriteAsync(body, ct).ConfigureAwait(false);
+        await stream.FlushAsync(ct).ConfigureAwait(false);
+    }
+
+    public void BroadcastSseEvent(string eventName, string jsonData)
+    {
+        if (_sseClients.IsEmpty) return;
+        var payload = Encoding.UTF8.GetBytes($"event: {eventName}\ndata: {jsonData.Replace("\r", "").Replace("\n", " ")}\n\n");
+        foreach (var kv in _sseClients)
+        {
+            long id = kv.Key;
+            var (stream, wlock) = kv.Value;
+            _ = Task.Run(async () =>
+            {
+                if (!await wlock.WaitAsync(1500).ConfigureAwait(false)) return;
+                try
+                {
+                    await stream.WriteAsync(payload).ConfigureAwait(false);
+                    await stream.FlushAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    _sseClients.TryRemove(id, out _);
+                    try { stream.Close(); } catch { }
+                }
+                finally { wlock.Release(); }
+            });
+        }
+    }
+
+    private async Task HandleSseClientAsync(NetworkStream stream, CancellationToken ct)
+    {
+        if (_sseClients.Count >= 16)
+        {
+            var full = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"too_many_sse_clients\"}");
+            await WriteHttpResponseAsync(stream, 503, "application/json", full, null, false, ct).ConfigureAwait(false);
+            return;
+        }
+
+        var hdr = Encoding.ASCII.GetBytes(
+            "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: text/event-stream; charset=utf-8\r\n" +
+            "Cache-Control: no-cache, no-transform\r\n" +
+            "X-Content-Type-Options: nosniff\r\n" +
+            "Connection: keep-alive\r\n" +
+            "X-Accel-Buffering: no\r\n\r\n");
+        await stream.WriteAsync(hdr, ct).ConfigureAwait(false);
+
+        var initJson = BuildSseStatusJson();
+        var initBytes = Encoding.UTF8.GetBytes($"event: status\ndata: {initJson.Replace("\r", "").Replace("\n", " ")}\n\n");
+        await stream.WriteAsync(initBytes, ct).ConfigureAwait(false);
+        await stream.FlushAsync(ct).ConfigureAwait(false);
+
+        long id = Interlocked.Increment(ref _sseSeq);
+        var wlock = new SemaphoreSlim(1, 1);
+        _sseClients[id] = (stream, wlock);
+        var ping = Encoding.ASCII.GetBytes(": ping\n\n");
+        try
+        {
+            while (!ct.IsCancellationRequested && _sseClients.ContainsKey(id))
+            {
+                await Task.Delay(20000, ct).ConfigureAwait(false);
+                if (!await wlock.WaitAsync(2000, ct).ConfigureAwait(false)) break;
+                try
+                {
+                    await stream.WriteAsync(ping, ct).ConfigureAwait(false);
+                    await stream.FlushAsync(ct).ConfigureAwait(false);
+                }
+                finally { wlock.Release(); }
+            }
+        }
+        catch { }
+        finally
+        {
+            _sseClients.TryRemove(id, out _);
+            wlock.Dispose();
+        }
+    }
+
+    public string BuildSseStatusJson()
+    {
+        var snap = BuildStatusPayload(includeSources: true);
+        return JsonSerializer.Serialize(snap, CompactJson);
+    }
+
+    // -----------------------------------------------------------------------
+    // HTTP Router
+    // -----------------------------------------------------------------------
+
+    public async Task<(int StatusCode, string ContentType, byte[] Body, Dictionary<string, string>? ExtraHeaders)> HandleHttpAsync(
+        string method,
+        string routeKey,
+        string queryString,
+        byte[] body,
+        Dictionary<string, string> headers)
+    {
+        var cfg = KeySightSharedConfig.LoadConfig();
+        string route = routeKey.Trim('/');
+
+        if (route == ".well-known/agent.json")
+        {
+            if (method is not ("GET" or "HEAD")) return JsonResp(405, new { ok = false, error = "method_not_allowed" });
+            return JsonResp(200, BuildAgentManifest(cfg));
+        }
+
+        if (route == "openapi.json")
+        {
+            if (method is not ("GET" or "HEAD")) return JsonResp(405, new { ok = false, error = "method_not_allowed" });
+            return JsonResp(200, BuildOpenApiSchema());
+        }
+
+        if (!KeySightSharedConfig.IsMcpEnabled(cfg))
+        {
+            return JsonResp(503, new
+            {
+                ok = false,
+                error = "agent_mcp_disabled",
+                hint = "Set agent_mcp_enabled=true in ~/.config/keysight/config.json to re-enable AI agent & MCP access."
+            });
+        }
+
+        if (route == "mcp")
+        {
+            var extra = new Dictionary<string, string> { ["Mcp-Session-Id"] = _sessionId };
+            if (method == "DELETE") return (204, "", Array.Empty<byte>(), extra);
+            if (method == "GET")
+            {
+                return (200, "application/json", JsonSerializer.SerializeToUtf8Bytes(new
+                {
+                    name = "keysight",
+                    version = ServerVersion,
+                    platform = "windows",
+                    transport = "streamable-http",
+                    endpoint = $"http://127.0.0.1:{Port}/mcp",
+                    events_sse = $"http://127.0.0.1:{Port}/api/v1/events",
+                    openapi = $"http://127.0.0.1:{Port}/openapi.json",
+                    manifest = $"http://127.0.0.1:{Port}/.well-known/agent.json"
+                }, CompactJson), extra);
+            }
+            if (method != "POST")
+                return (405, "application/json", Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"method_not_allowed\"}"), extra);
+
+            return await HandleMcpRpcHttpAsync(body, extra).ConfigureAwait(false);
+        }
+
+        if (method is "GET" or "HEAD")
+        {
+            var qp = ParseQuery(queryString);
+            switch (route)
+            {
+                case "api/v1/status":
+                    return JsonResp(200, BuildStatusPayload(includeSources: true));
+                case "api/v1/config":
+                    return JsonResp(200, new { ok = true, config = KeySightSharedConfig.RedactConfig(cfg) });
+                case "api/v1/apps":
+                {
+                    var args = new JsonObject();
+                    if (qp.TryGetValue("running_only", out var ro)) args["running_only"] = ro.Equals("true", StringComparison.OrdinalIgnoreCase);
+                    var (_, res) = await ExecuteToolAsync("keysight_list_apps", args).ConfigureAwait(false);
+                    return JsonResp(200, res);
+                }
+                case "api/v1/conflicts":
+                {
+                    var args = new JsonObject();
+                    if (qp.TryGetValue("app", out var a)) args["app"] = a;
+                    if (qp.TryGetValue("conflicts_only", out var co)) args["conflicts_only"] = co.Equals("true", StringComparison.OrdinalIgnoreCase);
+                    var (_, res) = await ExecuteToolAsync("keysight_audit_conflicts", args).ConfigureAwait(false);
+                    return JsonResp(200, res);
+                }
+                case "api/v1/shortcuts":
+                {
+                    var args = new JsonObject();
+                    if (qp.TryGetValue("q", out var q)) args["query"] = q;
+                    if (qp.TryGetValue("query", out var q2)) args["query"] = q2;
+                    if (qp.TryGetValue("app", out var a)) args["app"] = a;
+                    if (qp.TryGetValue("category", out var c)) args["category"] = c;
+                    if (qp.TryGetValue("keys", out var k)) args["keys"] = k;
+                    if (qp.TryGetValue("limit", out var lim) && int.TryParse(lim, out int lv)) args["limit"] = lv;
+                    var (_, res) = await ExecuteToolAsync("keysight_search_shortcuts", args).ConfigureAwait(false);
+                    return JsonResp(200, res);
+                }
+            }
+        }
+
+        if (method == "POST" && route.StartsWith("api/v1/tool/", StringComparison.Ordinal))
+        {
+            string toolName = route["api/v1/tool/".Length..];
+            JsonObject args;
+            try
+            {
+                args = body.Length > 0 ? (JsonNode.Parse(body)?.AsObject() ?? new JsonObject()) : new JsonObject();
+            }
+            catch (Exception ex)
+            {
+                return JsonResp(400, new { ok = false, error = "invalid_json", detail = ex.Message });
+            }
+            var (ok, res) = await ExecuteToolAsync(toolName, args).ConfigureAwait(false);
+            return JsonResp(ok ? 200 : 400, res);
+        }
+
+        return JsonResp(404, new { ok = false, error = "not_found", path = "/" + route });
+    }
+
+    private async Task<(int, string, byte[], Dictionary<string, string>?)> HandleMcpRpcHttpAsync(byte[] body, Dictionary<string, string> extra)
+    {
+        if (body.Length == 0)
+            return (400, "application/json", JsonRpcErrorBytes(null, -32700, "Empty JSON-RPC payload"), extra);
+
+        JsonNode? parsed;
+        try { parsed = JsonNode.Parse(body); }
+        catch (Exception ex)
+        {
+            return (400, "application/json", JsonRpcErrorBytes(null, -32700, $"Parse error: {ex.Message}"), extra);
+        }
+
+        if (parsed is not JsonObject req)
+            return (400, "application/json", JsonRpcErrorBytes(null, -32600, "Invalid JSON-RPC request object"), extra);
+
+        var resp = await ProcessJsonRpcAsync(req).ConfigureAwait(false);
+        if (resp == null) return (202, "", Array.Empty<byte>(), extra);
+        return (200, "application/json", Encoding.UTF8.GetBytes(resp.ToJsonString(CompactJson)), extra);
+    }
+
+    public async Task<JsonObject?> ProcessJsonRpcAsync(JsonObject req)
+    {
+        var method = req["method"]?.GetValue<string>() ?? "";
+        bool hasId = req.ContainsKey("id");
+        JsonNode? idNode = hasId ? req["id"]?.DeepClone() : null;
+        var paramObj = req["params"] as JsonObject ?? new JsonObject();
+
+        if (!hasId || method.StartsWith("notifications/", StringComparison.Ordinal))
+            return null;
+
+        try
+        {
+            switch (method)
+            {
+                case "initialize":
+                {
+                    var reqVer = paramObj["protocolVersion"]?.GetValue<string>() ?? "2025-11-25";
+                    var negotiated = SupportedProtocols.Contains(reqVer) ? reqVer : "2025-11-25";
+                    var result = new JsonObject
+                    {
+                        ["protocolVersion"] = negotiated,
+                        ["capabilities"] = new JsonObject
+                        {
+                            ["tools"] = new JsonObject { ["listChanged"] = false },
+                            ["resources"] = new JsonObject { ["subscribe"] = false, ["listChanged"] = false },
+                            ["prompts"] = new JsonObject { ["listChanged"] = false }
+                        },
+                        ["serverInfo"] = new JsonObject
+                        {
+                            ["name"] = "keysight",
+                            ["title"] = "KeySight — Shortcut Overlay, Auditor, Trainer & Keychron QMK/VIA Studio",
+                            ["version"] = ServerVersion
+                        },
+                        ["instructions"] =
+                            "Controls KeySight shortcut HUD overlay, searches curated + live-synced + custom keyboard shortcuts, " +
+                            "audits cross-layer conflicts, runs SM-2 spaced-repetition shortcut drills, manages ~/.config/keysight/ custom shortcuts & config, " +
+                            "and inspects/configures Keychron Q12 HE QMK/VIA layers. Call keysight_status first if state is unknown."
+                    };
+                    return JsonRpcResult(idNode, result);
+                }
+
+                case "ping":
+                    return JsonRpcResult(idNode, new JsonObject());
+
+                case "tools/list":
+                    return JsonRpcResult(idNode, new JsonObject { ["tools"] = BuildToolsList() });
+
+                case "tools/call":
+                {
+                    var toolName = paramObj["name"]?.GetValue<string>() ?? "";
+                    var args = paramObj["arguments"] as JsonObject ?? new JsonObject();
+                    var (ok, payload) = await ExecuteToolAsync(toolName, args).ConfigureAwait(false);
+                    var payloadNode = JsonSerializer.SerializeToNode(payload, CompactJson);
+                    var textJson = payloadNode?.ToJsonString(PrettyJson) ?? "{}";
+                    return JsonRpcResult(idNode, new JsonObject
+                    {
+                        ["content"] = new JsonArray { new JsonObject { ["type"] = "text", ["text"] = textJson } },
+                        ["structuredContent"] = payloadNode,
+                        ["isError"] = !ok
+                    });
+                }
+
+                case "resources/list":
+                    return JsonRpcResult(idNode, new JsonObject { ["resources"] = BuildResourcesList() });
+
+                case "resources/read":
+                {
+                    var uri = paramObj["uri"]?.GetValue<string>() ?? "";
+                    var content = await ReadResourceAsync(uri).ConfigureAwait(false);
+                    if (content == null)
+                        return JsonRpcError(idNode, -32602, $"Unknown resource URI: {uri}");
+                    return JsonRpcResult(idNode, new JsonObject
+                    {
+                        ["contents"] = new JsonArray
+                        {
+                            new JsonObject { ["uri"] = uri, ["mimeType"] = "application/json", ["text"] = content }
+                        }
+                    });
+                }
+
+                case "prompts/list":
+                    return JsonRpcResult(idNode, new JsonObject { ["prompts"] = BuildPromptsList() });
+
+                case "prompts/get":
+                {
+                    var pname = paramObj["name"]?.GetValue<string>() ?? "";
+                    var pargs = paramObj["arguments"] as JsonObject ?? new JsonObject();
+                    var promptRes = GetPrompt(pname, pargs);
+                    if (promptRes == null)
+                        return JsonRpcError(idNode, -32602, $"Unknown prompt: {pname}");
+                    return JsonRpcResult(idNode, promptRes);
+                }
+
+                default:
+                    return JsonRpcError(idNode, -32601, $"Method not found: {method}");
+            }
+        }
+        catch (Exception ex)
+        {
+            return JsonRpcError(idNode, -32603, ex.Message);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // UI Thread Marshalling Helper
+    // -----------------------------------------------------------------------
+
+    private Task<T> RunOnUiAsync<T>(Func<T> fn)
+    {
+        if (_dispatcher == null) return Task.FromResult(fn());
+        if (_dispatcher.CheckAccess()) return Task.FromResult(fn());
+        return _dispatcher.InvokeAsync(fn).Task;
+    }
+
+    private void EnsureStandaloneCatalog()
+    {
+        if (_standaloneCatalog != null) return;
+        var parser = new LiveConfigParser();
+        var live = parser.ParseAll(includeWin32Probes: false);
+        _standaloneSources = new List<string>(live.SyncedSources);
+        var merged = new List<ShortcutItem>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var raw in CuratedCatalog.AllShortcuts)
+        {
+            var it = raw.Clone();
+            if (live.TokenOverrides.TryGetValue(it.Id, out var ov)) it.Tokens = new List<string>(ov);
+            if (live.DescriptionOverrides.TryGetValue(it.Id, out var dov)) it.Description = dov;
+            if (live.DisabledIds.Contains(it.Id)) it.IsDisabledOnSystem = true;
+            seen.Add(it.Id);
+            merged.Add(it);
+        }
+        foreach (var ex in live.ExtraShortcuts)
+            if (seen.Add(ex.Id)) merged.Add(ex.Clone());
+
+        foreach (var c in KeySightSharedConfig.LoadCustomShortcuts())
+            if (seen.Add(c.Id)) merged.Add(c);
+
+        _standaloneCatalog = merged;
+        var audits = new List<HotkeyAuditEntry>(live.AuditEntries.Where(a => a.Status is not ("CONFLICT" or "DUPLICATE")));
+        audits.AddRange(LiveConfigParser.DetectLogicalConflicts(merged));
+        _standaloneAudits = audits;
+    }
+
+    private List<ShortcutItem> GetAllShortcutsSnapshot()
+    {
+        if (_ctrl != null)
+            return RunOnUiAsync(() => _ctrl.AllKnownShortcuts()).GetAwaiter().GetResult();
+        EnsureStandaloneCatalog();
+        return _standaloneCatalog!;
+    }
+
+    // -----------------------------------------------------------------------
+    // 10 MCP Tools Execution
+    // -----------------------------------------------------------------------
+
+    public async Task<(bool Ok, object Payload)> ExecuteToolAsync(string name, JsonObject args)
+    {
+        switch (name)
+        {
+            case "keysight_status":
+                return (true, BuildStatusPayload(GetBool(args, "include_sources", true)));
+
+            case "keysight_search_shortcuts":
+                return ExecuteSearchShortcuts(args);
+
+            case "keysight_list_apps":
+                return await ExecuteListAppsAsync(args).ConfigureAwait(false);
+
+            case "keysight_audit_conflicts":
+                return await ExecuteAuditConflictsAsync(args).ConfigureAwait(false);
+
+            case "keysight_overlay":
+                return await ExecuteOverlayAsync(args).ConfigureAwait(false);
+
+            case "keysight_custom_shortcuts":
+                return await ExecuteCustomShortcutsAsync(args).ConfigureAwait(false);
+
+            case "keysight_trainer":
+                return await ExecuteTrainerAsync(args).ConfigureAwait(false);
+
+            case "keysight_keychron":
+                return await ExecuteKeychronAsync(args).ConfigureAwait(false);
+
+            case "keysight_config":
+                return await ExecuteConfigAsync(args).ConfigureAwait(false);
+
+            case "keysight_reload":
+                return await ExecuteReloadAsync(args).ConfigureAwait(false);
+
+            default:
+                return (false, new
+                {
+                    ok = false,
+                    error = "unknown_tool",
+                    tool = name,
+                    hint = "Call tools/list to inspect supported KeySight MCP tools."
+                });
+        }
+    }
+
+    private object BuildStatusPayload(bool includeSources)
+    {
+        var cfg = KeySightSharedConfig.LoadConfig();
+        if (_ctrl != null)
+        {
+            return RunOnUiAsync(() =>
+            {
+                int dueCount = _ctrl.CuratedAndConfigShortcuts.Count(s =>
+                    !_ctrl.State.Cards.TryGetValue(s.Id, out var c) || c.IsDue);
+                return (object)new
+                {
+                    ok = true,
+                    platform = "windows",
+                    version = ServerVersion,
+                    mode = "embedded_live",
+                    running = true,
+                    pid = Environment.ProcessId,
+                    active_app = new
+                    {
+                        name = _ctrl.ActiveAppName,
+                        process = _ctrl.ActiveAppProcess,
+                        canonical_id = _ctrl.CanonicalActiveAppId,
+                        pid = _ctrl.ActiveAppPid
+                    },
+                    overlay = new
+                    {
+                        hud_visible = _ctrl.IsHudVisible,
+                        peek_mode = _ctrl.IsHudPeekMode,
+                        scope = _ctrl.HudScope.ToString(),
+                        search_query = _ctrl.SearchQuery,
+                        selected_app_filter = _ctrl.SelectedAppFilterId,
+                        xray_active = _ctrl.IsXRayActive,
+                        pinned_strip_visible = _ctrl.IsPinnedStripVisible,
+                        trainer_open = _ctrl.IsTrainerOpen
+                    },
+                    catalog = new
+                    {
+                        total_shortcuts = _ctrl.CuratedAndConfigShortcuts.Count,
+                        apps_count = CuratedCatalog.AllProfiles.Count,
+                        custom_shortcuts = _ctrl.State.CustomShortcuts.Count,
+                        live_menu_items = _ctrl.LiveMenuShortcuts.Count,
+                        keychron_shortcuts = _ctrl.KeychronFirmwareShortcuts.Count
+                    },
+                    live_parsers = includeSources ? _ctrl.SyncedConfigSources : null,
+                    conflicts_count = _ctrl.AuditEntries.Count(a => a.IsConflict),
+                    audit_entries_count = _ctrl.AuditEntries.Count,
+                    hooks_running = _ctrl.EventEngine.IsRunning,
+                    trainer = new
+                    {
+                        mastered = _ctrl.State.MasteredIds.Count,
+                        pinned = _ctrl.State.PinnedIds.Count,
+                        tracked_cards = _ctrl.State.Cards.Count,
+                        due_cards = dueCount,
+                        live_uses = _ctrl.State.TotalShortcutsUsedLive,
+                        mouse_misses = _ctrl.State.TotalMouseMissesCaught,
+                        daily_streak_days = _ctrl.State.DailyStreakDays
+                    },
+                    keychron = new
+                    {
+                        connected = _ctrl.KeychronSnapshot != null,
+                        product = _ctrl.KeychronSnapshot?.ProductName ?? "Keychron Q12 HE",
+                        via_version = _ctrl.KeychronSnapshot?.ViaProtocolVersion ?? 0,
+                        layers = _ctrl.KeychronSnapshot?.LayerCount ?? 8,
+                        hardware_flash_enabled = KeySightSharedConfig.IsHardwareFlashAllowed(cfg)
+                    },
+                    mcp = new
+                    {
+                        enabled = KeySightSharedConfig.IsMcpEnabled(cfg),
+                        port = Port,
+                        endpoint = $"http://127.0.0.1:{Port}/mcp",
+                        sse_endpoint = $"http://127.0.0.1:{Port}/api/v1/events",
+                        openapi_endpoint = $"http://127.0.0.1:{Port}/openapi.json",
+                        auth_configured = !string.IsNullOrEmpty(KeySightSharedConfig.ResolveEffectiveToken(cfg))
+                    },
+                    config_dir = KeySightSharedConfig.ConfigDir
+                };
+            }).GetAwaiter().GetResult();
+        }
+
+        EnsureStandaloneCatalog();
+        var tr = KeySightSharedConfig.LoadTrainerStats();
+        return new
+        {
+            ok = true,
+            platform = "windows",
+            version = ServerVersion,
+            mode = "standalone_stdio",
+            running = false,
+            catalog = new
+            {
+                total_shortcuts = _standaloneCatalog!.Count,
+                apps_count = CuratedCatalog.AllProfiles.Count,
+                custom_shortcuts = KeySightSharedConfig.LoadCustomShortcuts().Count,
+                live_menu_items = 0,
+                keychron_shortcuts = 0
+            },
+            live_parsers = includeSources ? _standaloneSources : null,
+            conflicts_count = _standaloneAudits!.Count(a => a.IsConflict),
+            trainer = new
+            {
+                mastered = (tr["mastered_ids"] as JsonArray)?.Count ?? 0,
+                pinned = (tr["pinned_ids"] as JsonArray)?.Count ?? 0,
+                tracked_cards = (tr["cards"] as JsonObject)?.Count ?? 0,
+                daily_streak_days = tr["daily_streak_days"]?.GetValue<int>() ?? 1
+            },
+            mcp = new
+            {
+                enabled = KeySightSharedConfig.IsMcpEnabled(cfg),
+                port = Port,
+                endpoint = $"http://127.0.0.1:{Port}/mcp",
+                auth_configured = !string.IsNullOrEmpty(KeySightSharedConfig.ResolveEffectiveToken(cfg))
+            },
+            config_dir = KeySightSharedConfig.ConfigDir,
+            hint = "Start KeySightWin.exe --tray for live HUD overlay, active-window UIA scraping, and Keychron USB HID."
+        };
+    }
+
+    private (bool, object) ExecuteSearchShortcuts(JsonObject args)
+    {
+        string query = (GetString(args, "query") ?? "").Trim();
+        string app = (GetString(args, "app") ?? "").Trim();
+        string category = (GetString(args, "category") ?? "").Trim();
+        string keys = (GetString(args, "keys") ?? "").Trim();
+        bool globalOnly = GetBool(args, "global_only", false);
+        bool essentialOnly = GetBool(args, "essential_only", false);
+        bool includeDisabled = GetBool(args, "include_disabled", true);
+        int limit = Math.Clamp(GetInt(args, "limit") ?? 25, 1, 200);
+
+        var pool = GetAllShortcutsSnapshot();
+        string activeAppId = _ctrl != null ? RunOnUiAsync(() => _ctrl.CanonicalActiveAppId).GetAwaiter().GetResult() : "";
+
+        IEnumerable<ShortcutItem> filtered = pool;
+        if (globalOnly) filtered = filtered.Where(s => s.IsGlobal);
+        if (essentialOnly) filtered = filtered.Where(s => s.Essential);
+        if (!includeDisabled) filtered = filtered.Where(s => !s.IsDisabledOnSystem);
+        if (!string.IsNullOrEmpty(app))
+        {
+            filtered = filtered.Where(s =>
+                s.AppId.Contains(app, StringComparison.OrdinalIgnoreCase) ||
+                s.AppName.Contains(app, StringComparison.OrdinalIgnoreCase));
+        }
+        if (!string.IsNullOrEmpty(category))
+        {
+            filtered = filtered.Where(s => s.Category.Contains(category, StringComparison.OrdinalIgnoreCase));
+        }
+        if (!string.IsNullOrEmpty(keys))
+        {
+            var normSearchToks = KeyCodeMap.ParseStringChordToTokens(keys);
+            string normSearch = string.Join(" ", normSearchToks).ToLowerInvariant();
+            string rawLow = keys.ToLowerInvariant();
+            filtered = filtered.Where(s =>
+                s.KeyString.Contains(rawLow, StringComparison.OrdinalIgnoreCase) ||
+                (!string.IsNullOrEmpty(normSearch) && s.KeyString.Contains(normSearch, StringComparison.OrdinalIgnoreCase)) ||
+                string.Join("+", s.Tokens).Contains(rawLow, StringComparison.OrdinalIgnoreCase));
+        }
+
+        List<ShortcutItem> matched;
+        if (!string.IsNullOrEmpty(query))
+        {
+            string qLow = query.ToLowerInvariant();
+            var terms = qLow.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            matched = filtered
+                .Select(it => (Item: it, Score: ScoreShortcut(it, qLow, terms, activeAppId)))
+                .Where(x => x.Score > 0)
+                .OrderByDescending(x => x.Score)
+                .ThenByDescending(x => x.Item.Essential)
+                .Select(x => x.Item)
+                .ToList();
+        }
+        else
+        {
+            matched = filtered
+                .OrderByDescending(s => s.AppId.Equals(activeAppId, StringComparison.OrdinalIgnoreCase))
+                .ThenByDescending(s => s.Essential)
+                .ThenBy(s => s.AppName, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(s => s.Title, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+
+        var items = matched.Take(limit).Select(SerializeShortcut).ToList();
+        return (true, new
+        {
+            ok = true,
+            total_matches = matched.Count,
+            returned = items.Count,
+            query,
+            app,
+            shortcuts = items
+        });
+    }
+
+    private static int ScoreShortcut(ShortcutItem it, string qLow, string[] terms, string activeAppId)
+    {
+        string hay = $"{it.Title} {it.Description} {it.AppName} {it.AppId} {it.Category} {it.KeyString} {string.Join(" ", it.Keywords)}".ToLowerInvariant();
+        foreach (var t in terms)
+            if (!hay.Contains(t)) return 0;
+
+        int score = 10;
+        string tl = it.Title.ToLowerInvariant();
+        if (tl == qLow) score += 120;
+        else if (tl.StartsWith(qLow)) score += 80;
+        else if (tl.Contains(qLow)) score += 50;
+        if (it.AppName.Contains(qLow, StringComparison.OrdinalIgnoreCase)) score += 35;
+        if (it.KeyString.Contains(qLow, StringComparison.OrdinalIgnoreCase)) score += 30;
+        if (it.Description.Contains(qLow, StringComparison.OrdinalIgnoreCase)) score += 15;
+        if (!string.IsNullOrEmpty(activeAppId) && it.AppId.Equals(activeAppId, StringComparison.OrdinalIgnoreCase)) score += 20;
+        if (it.Essential) score += 8;
+        return score;
+    }
+
+    private static object SerializeShortcut(ShortcutItem s) => new
+    {
+        id = s.Id,
+        app_id = s.AppId,
+        app_name = s.AppName,
+        category = s.Category,
+        title = s.Title,
+        description = s.Description,
+        tokens = s.Tokens,
+        key_string = s.KeyString,
+        source = s.Source.ToString(),
+        essential = s.Essential,
+        is_global = s.IsGlobal,
+        is_custom = s.IsCustom,
+        is_overridden = s.IsOverridden,
+        is_disabled = s.IsDisabledOnSystem,
+        conflict_note = s.ConflictNote
+    };
+
+    private async Task<(bool, object)> ExecuteListAppsAsync(JsonObject args)
+    {
+        bool includeGlobal = GetBool(args, "include_global_layers", true);
+        bool runningOnly = GetBool(args, "running_only", false);
+
+        var all = GetAllShortcutsSnapshot();
+        var runningSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (_ctrl != null)
+        {
+            await RunOnUiAsync(() =>
+            {
+                _ctrl.RefreshRunningApps();
+                foreach (var r in _ctrl.RunningApps)
+                {
+                    runningSet.Add(r.ProcessName);
+                    var p = CuratedCatalog.ProfileForProcess(r.ProcessName);
+                    if (p != null) runningSet.Add(p.Id);
+                }
+                return true;
+            }).ConfigureAwait(false);
+        }
+
+        var grouped = all.GroupBy(s => s.AppId, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
+
+        var apps = new List<object>();
+        var coveredIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var prof in CuratedCatalog.AllProfiles)
+        {
+            if (!includeGlobal && prof.IsGlobalLayer) continue;
+            bool isRunning = prof.IsGlobalLayer || runningSet.Contains(prof.Id) || prof.ProcessNames.Any(runningSet.Contains);
+            if (runningOnly && !isRunning) continue;
+            coveredIds.Add(prof.Id);
+            grouped.TryGetValue(prof.Id, out var scList);
+            apps.Add(new
+            {
+                id = prof.Id,
+                display_name = prof.DisplayName,
+                short_name = prof.ShortName,
+                is_global_layer = prof.IsGlobalLayer,
+                running = isRunning,
+                shortcut_count = scList?.Count ?? 0,
+                essential_count = scList?.Count(x => x.Essential) ?? 0,
+                summary = prof.Summary
+            });
+        }
+
+        // Include any custom app IDs not in CuratedCatalog.AllProfiles
+        foreach (var kv in grouped)
+        {
+            if (coveredIds.Contains(kv.Key)) continue;
+            if (runningOnly) continue;
+            var first = kv.Value[0];
+            apps.Add(new
+            {
+                id = kv.Key,
+                display_name = first.AppName,
+                short_name = first.AppName,
+                is_global_layer = kv.Value.All(x => x.IsGlobal),
+                running = false,
+                shortcut_count = kv.Value.Count,
+                essential_count = kv.Value.Count(x => x.Essential),
+                summary = "User custom or live-synced application profile."
+            });
+        }
+
+        return (true, new { ok = true, count = apps.Count, apps });
+    }
+
+    private async Task<(bool, object)> ExecuteAuditConflictsAsync(JsonObject args)
+    {
+        string appFilter = (GetString(args, "app") ?? "").Trim();
+        bool conflictsOnly = GetBool(args, "conflicts_only", false);
+        bool includeErgonomic = GetBool(args, "include_ergonomic_suggestions", true);
+
+        List<HotkeyAuditEntry> entries;
+        List<ShortcutItem> all;
+        if (_ctrl != null)
+        {
+            (entries, all) = await RunOnUiAsync(() =>
+            {
+                _ctrl.RebuildCatalog(includeWin32Probes: true);
+                return (new List<HotkeyAuditEntry>(_ctrl.AuditEntries), _ctrl.AllKnownShortcuts());
+            }).ConfigureAwait(false);
+        }
+        else
+        {
+            _standaloneCatalog = null;
+            EnsureStandaloneCatalog();
+            entries = new List<HotkeyAuditEntry>(_standaloneAudits!);
+            all = _standaloneCatalog!;
+        }
+
+        // Also detect per-app duplicate chords (not only global collisions!)
+        var perAppDuplicates = new List<HotkeyAuditEntry>();
+        foreach (var appGrp in all.Where(s => !s.IsGlobal && !s.IsDisabledOnSystem).GroupBy(s => s.AppId, StringComparer.OrdinalIgnoreCase))
+        {
+            var byChord = new Dictionary<string, List<ShortcutItem>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var it in appGrp)
+            {
+                var chords = it.PlayableChords;
+                if (chords.Count > 2) continue;
+                foreach (var ch in chords)
+                {
+                    if (ch.Modifiers == KeyModifiers.None) continue;
+                    if (!byChord.TryGetValue(ch.NormalizedKey, out var lst))
+                    {
+                        lst = new List<ShortcutItem>();
+                        byChord[ch.NormalizedKey] = lst;
+                    }
+                    if (lst.All(x => !x.Id.Equals(it.Id, StringComparison.OrdinalIgnoreCase)))
+                        lst.Add(it);
+                }
+            }
+            foreach (var kv in byChord.Where(x => x.Value.Count > 1))
+            {
+                var names = string.Join(" vs ", kv.Value.Select(i => i.Title));
+                perAppDuplicates.Add(new HotkeyAuditEntry(
+                    kv.Value[0].KeyString,
+                    $"{kv.Value[0].AppName}: {names}",
+                    "APP SHADOW",
+                    kv.Value[0].AppName,
+                    $"Multiple active shortcuts inside {kv.Value[0].AppName} share chord ({kv.Value[0].KeyString}).",
+                    true));
+            }
+        }
+
+        var combined = entries.Concat(perAppDuplicates).ToList();
+        if (!string.IsNullOrEmpty(appFilter))
+            combined = combined.Where(e => e.Owner.Contains(appFilter, StringComparison.OrdinalIgnoreCase) || e.Scope.Contains(appFilter, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (conflictsOnly)
+            combined = combined.Where(e => e.IsConflict).ToList();
+
+        var ergonomicSuggestions = new List<object>();
+        if (includeErgonomic)
+        {
+            if (all.Count(s => s.IsCustom) == 0)
+                ergonomicSuggestions.Add(new { area = "custom_shortcuts", suggestion = "No custom user shortcuts defined yet. Use keysight_custom_shortcuts(action='upsert') to index personal macros or launcher chords." });
+            if (combined.Any(e => e.Status == "ACTIVE TRAP"))
+                ergonomicSuggestions.Add(new { area = "accessibility_trap", suggestion = "Disable StickyKeys 5× Shift hotkey trap in Windows Accessibility settings to prevent modal popups during heavy Shift usage." });
+            if (combined.Count(e => e.IsConflict) == 0)
+                ergonomicSuggestions.Add(new { area = "conflict_hygiene", suggestion = "Zero global chord collisions detected across active layers." });
+        }
+
+        return (true, new
+        {
+            ok = true,
+            total_entries = combined.Count,
+            conflicts_count = combined.Count(e => e.IsConflict),
+            entries = combined.Select(e => new
+            {
+                chord = e.Chord,
+                owner = e.Owner,
+                status = e.Status,
+                scope = e.Scope,
+                notes = e.Notes,
+                is_conflict = e.IsConflict
+            }).ToList(),
+            ergonomic_suggestions = ergonomicSuggestions
+        });
+    }
+
+    private async Task<(bool, object)> ExecuteOverlayAsync(JsonObject args)
+    {
+        string action = (GetString(args, "action") ?? "toggle").ToLowerInvariant();
+        string? app = GetString(args, "app");
+        string? query = GetString(args, "query");
+        string? scopeStr = GetString(args, "scope");
+
+        HudScope? parsedScope = scopeStr?.ToLowerInvariant() switch
+        {
+            "active_app" or "activeapp" => HudScope.ActiveApp,
+            "active_plus" or "activeplus" => HudScope.ActivePlus,
+            "global_only" or "globalonly" => HudScope.GlobalOnly,
+            "live_menus" or "livemenus" => HudScope.LiveMenus,
+            "all_apps" or "allapps" => HudScope.AllApps,
+            "practicing" => HudScope.Practicing,
+            "missed" => HudScope.Missed,
+            "audit_conflicts" or "auditconflicts" => HudScope.AuditConflicts,
+            _ => null
+        };
+
+        if (_ctrl == null)
+        {
+            return (false, new
+            {
+                ok = false,
+                error = "gui_app_not_running",
+                action,
+                hint = "Start KeySightWin.exe --tray to control the live desktop HUD overlay."
+            });
+        }
+
+        var result = await RunOnUiAsync(() =>
+        {
+            if (!string.IsNullOrWhiteSpace(app))
+            {
+                var prof = CuratedCatalog.AllProfiles.FirstOrDefault(p =>
+                    p.Id.Equals(app, StringComparison.OrdinalIgnoreCase) ||
+                    p.DisplayName.Contains(app, StringComparison.OrdinalIgnoreCase) ||
+                    p.ShortName.Equals(app, StringComparison.OrdinalIgnoreCase));
+                _ctrl.SelectedAppFilterId = prof?.Id ?? app;
+                parsedScope ??= HudScope.AllApps;
+            }
+            else if (action == "filter" && !string.IsNullOrWhiteSpace(query))
+            {
+                parsedScope ??= HudScope.AllApps;
+            }
+
+            switch (action)
+            {
+                case "show":
+                    _ctrl.ToggleHud(forceOpen: true, scope: parsedScope, initialQuery: query);
+                    break;
+                case "hide":
+                    _ctrl.HideHud();
+                    break;
+                case "toggle":
+                    _ctrl.ToggleHud(forceOpen: false, scope: parsedScope, initialQuery: query);
+                    break;
+                case "filter":
+                    _ctrl.ToggleHud(forceOpen: true, scope: parsedScope ?? HudScope.AllApps, initialQuery: query ?? "");
+                    break;
+                case "xray":
+                    _ctrl.ToggleXRay();
+                    break;
+                case "strip":
+                    _ctrl.TogglePinnedStrip();
+                    break;
+                default:
+                    return (false, (object)new { ok = false, error = "invalid_action", action, supported = new[] { "show", "hide", "toggle", "filter", "xray", "strip" } });
+            }
+
+            return (true, (object)new
+            {
+                ok = true,
+                action,
+                hud_visible = _ctrl.IsHudVisible,
+                scope = _ctrl.HudScope.ToString(),
+                selected_app_filter = _ctrl.SelectedAppFilterId,
+                search_query = _ctrl.SearchQuery,
+                xray_active = _ctrl.IsXRayActive,
+                pinned_strip_visible = _ctrl.IsPinnedStripVisible
+            });
+        }).ConfigureAwait(false);
+
+        if (result.Item1) BroadcastSseEvent("overlay", JsonSerializer.Serialize(result.Item2, CompactJson));
+        return result;
+    }
+
+    private async Task<(bool, object)> ExecuteCustomShortcutsAsync(JsonObject args)
+    {
+        string action = (GetString(args, "action") ?? "list").ToLowerInvariant();
+
+        List<ShortcutItem> GetList()
+        {
+            if (_ctrl != null) return RunOnUiAsync(() => _ctrl.State.CustomShortcuts.Select(c => c.Clone()).ToList()).GetAwaiter().GetResult();
+            return KeySightSharedConfig.LoadCustomShortcuts();
+        }
+
+        async Task PersistListAsync(List<ShortcutItem> updated)
+        {
+            KeySightSharedConfig.SaveCustomShortcuts(updated);
+            if (_ctrl != null)
+            {
+                await RunOnUiAsync(() =>
+                {
+                    _ctrl.State.CustomShortcuts = updated;
+                    _ctrl.RebuildCatalog(includeWin32Probes: false);
+                    _ctrl.SaveState();
+                    return true;
+                }).ConfigureAwait(false);
+            }
+            else
+            {
+                _standaloneCatalog = null;
+            }
+        }
+
+        switch (action)
+        {
+            case "list":
+            case "export":
+            {
+                var list = GetList();
+                return (true, new
+                {
+                    ok = true,
+                    action,
+                    path = KeySightSharedConfig.CustomShortcutsPath,
+                    count = list.Count,
+                    shortcuts = list.Select(SerializeShortcut).ToList()
+                });
+            }
+
+            case "upsert":
+            {
+                string title = (GetString(args, "title") ?? "").Trim();
+                if (string.IsNullOrEmpty(title))
+                    return (false, new { ok = false, error = "missing_title", hint = "Provide 'title' and 'tokens' (e.g. [\"Ctrl\",\"Alt\",\"K\"] or \"Ctrl+Alt+K\")." });
+
+                var tokens = ParseTokensArg(args["tokens"] ?? args["keys"]);
+                if (tokens.Count == 0)
+                    return (false, new { ok = false, error = "missing_tokens", hint = "Provide 'tokens' array or chord string (e.g. [\"Ctrl\",\"Alt\",\"K\"]). " });
+
+                string id = (GetString(args, "id") ?? "").Trim();
+                if (string.IsNullOrEmpty(id))
+                    id = $"custom.{Guid.NewGuid().ToString("N")[..8]}";
+                string appId = (GetString(args, "app_id") ?? "layer.custom").Trim();
+                string appName = (GetString(args, "app_name") ?? appId).Trim();
+                string category = (GetString(args, "category") ?? "Custom").Trim();
+                string desc = (GetString(args, "description") ?? "Custom user shortcut.").Trim();
+                bool isGlobal = GetBool(args, "is_global", appId.StartsWith("layer.", StringComparison.OrdinalIgnoreCase));
+                var kws = ParseStringArray(args["keywords"]);
+                if (kws.Count == 0) kws = new() { title.ToLowerInvariant(), appName.ToLowerInvariant(), "custom" };
+
+                var list = GetList();
+                var item = new ShortcutItem
+                {
+                    Id = id,
+                    AppId = appId,
+                    AppName = appName,
+                    Category = category,
+                    Title = title,
+                    Description = desc,
+                    Tokens = tokens,
+                    DefaultTokens = new List<string>(tokens),
+                    Source = ShortcutSource.Custom,
+                    IsGlobal = isGlobal,
+                    IsCustom = true,
+                    Keywords = kws
+                };
+                int idx = list.FindIndex(x => x.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
+                bool created = idx < 0;
+                if (created) list.Add(item);
+                else list[idx] = item;
+
+                await PersistListAsync(list).ConfigureAwait(false);
+                BroadcastSseEvent("custom_shortcuts", JsonSerializer.Serialize(new { action = "upsert", id, count = list.Count }, CompactJson));
+                return (true, new { ok = true, created, shortcut = SerializeShortcut(item), total_custom = list.Count });
+            }
+
+            case "delete":
+            {
+                string id = (GetString(args, "id") ?? "").Trim();
+                if (string.IsNullOrEmpty(id))
+                    return (false, new { ok = false, error = "missing_id", hint = "Provide custom shortcut 'id' to delete." });
+                var list = GetList();
+                int removed = list.RemoveAll(x => x.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
+                if (removed == 0)
+                    return (false, new { ok = false, error = "not_found", id });
+                await PersistListAsync(list).ConfigureAwait(false);
+                BroadcastSseEvent("custom_shortcuts", JsonSerializer.Serialize(new { action = "delete", id, count = list.Count }, CompactJson));
+                return (true, new { ok = true, deleted = id, remaining_custom = list.Count });
+            }
+
+            case "import":
+            {
+                if (args["shortcuts"] is not JsonArray arr)
+                    return (false, new { ok = false, error = "missing_shortcuts_array", hint = "Provide 'shortcuts' array to import." });
+                bool merge = GetBool(args, "merge", true);
+                var list = merge ? GetList() : new List<ShortcutItem>();
+                int imported = 0;
+                foreach (var n in arr)
+                {
+                    if (n is not JsonObject o) continue;
+                    string title = (o["title"]?.GetValue<string>() ?? "").Trim();
+                    var toks = ParseTokensArg(o["tokens"] ?? o["keys"]);
+                    if (string.IsNullOrEmpty(title) || toks.Count == 0) continue;
+                    string id = (o["id"]?.GetValue<string>() ?? $"custom.{Guid.NewGuid().ToString("N")[..8]}").Trim();
+                    string appId = (o["app_id"]?.GetValue<string>() ?? "layer.custom").Trim();
+                    string appName = (o["app_name"]?.GetValue<string>() ?? appId).Trim();
+                    var item = new ShortcutItem
+                    {
+                        Id = id,
+                        AppId = appId,
+                        AppName = appName,
+                        Category = o["category"]?.GetValue<string>() ?? "Custom",
+                        Title = title,
+                        Description = o["description"]?.GetValue<string>() ?? "Imported custom shortcut.",
+                        Tokens = toks,
+                        DefaultTokens = new List<string>(toks),
+                        Source = ShortcutSource.Custom,
+                        IsGlobal = o["is_global"]?.GetValue<bool>() ?? false,
+                        IsCustom = true,
+                        Keywords = ParseStringArray(o["keywords"])
+                    };
+                    int idx = list.FindIndex(x => x.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
+                    if (idx < 0) list.Add(item); else list[idx] = item;
+                    imported++;
+                }
+                await PersistListAsync(list).ConfigureAwait(false);
+                return (true, new { ok = true, imported, total_custom = list.Count, merge });
+            }
+
+            default:
+                return (false, new { ok = false, error = "invalid_action", action, supported = new[] { "list", "upsert", "delete", "import", "export" } });
+        }
+    }
+
+    private async Task<(bool, object)> ExecuteTrainerAsync(JsonObject args)
+    {
+        string action = (GetString(args, "action") ?? "stats").ToLowerInvariant();
+        string? appFilter = GetString(args, "app")?.Trim();
+
+        // Operate on live PersistedState when GUI is running, or trainer_stats.json in standalone mode
+        var all = GetAllShortcutsSnapshot();
+        var pool = string.IsNullOrWhiteSpace(appFilter)
+            ? all.Where(s => !s.IsDisabledOnSystem && s.Tokens.Count > 0).ToList()
+            : all.Where(s => !s.IsDisabledOnSystem && (s.AppId.Contains(appFilter, StringComparison.OrdinalIgnoreCase) || s.AppName.Contains(appFilter, StringComparison.OrdinalIgnoreCase))).ToList();
+        if (pool.Count == 0) pool = all.Where(s => !s.IsDisabledOnSystem).ToList();
+
+        if (_ctrl != null)
+        {
+            return await RunOnUiAsync(() => ExecuteTrainerOnState(_ctrl.State, pool, action, appFilter, args, saveAndSync: () =>
+            {
+                _ctrl.SaveState();
+                KeySightSharedConfig.SaveTrainerStatsFromState(_ctrl.State, _ctrl.ArenaSessionRight, _ctrl.ArenaSessionTotal, _ctrl.ArenaSessionStreak);
+            })).ConfigureAwait(false);
+        }
+
+        // Standalone state backed by ~/.config/keysight/trainer_stats.json
+        var st = LoadStandalonePersistedState();
+        return ExecuteTrainerOnState(st, pool, action, appFilter, args, saveAndSync: () =>
+            KeySightSharedConfig.SaveTrainerStatsFromState(st, 0, 0, 0));
+    }
+
+    private static PersistedState LoadStandalonePersistedState()
+    {
+        var raw = KeySightSharedConfig.LoadTrainerStats();
+        var st = new PersistedState();
+        st.MasteredIds.Clear();
+        st.PinnedIds.Clear();
+        if (raw["mastered_ids"] is JsonArray ma)
+            foreach (var n in ma) if (n?.GetValue<string>() is string s) st.MasteredIds.Add(s);
+        if (raw["pinned_ids"] is JsonArray pa)
+            foreach (var n in pa) if (n?.GetValue<string>() is string s) st.PinnedIds.Add(s);
+        if (raw["cards"] is JsonObject co)
+        {
+            foreach (var kv in co)
+            {
+                if (kv.Value is not JsonObject c) continue;
+                var card = new SM2CardState
+                {
+                    Repetitions = c["repetitions"]?.GetValue<int>() ?? 0,
+                    IntervalDays = c["interval_days"]?.GetValue<double>() ?? 0,
+                    EaseFactor = c["ease_factor"]?.GetValue<double>() ?? 2.5,
+                    Streak = c["streak"]?.GetValue<int>() ?? 0,
+                    TotalCorrect = c["total_correct"]?.GetValue<int>() ?? 0,
+                    TotalWrong = c["total_wrong"]?.GetValue<int>() ?? 0,
+                    RealWorldUses = c["real_world_uses"]?.GetValue<int>() ?? 0,
+                    MouseMisses = c["mouse_misses"]?.GetValue<int>() ?? 0
+                };
+                if (c["next_review_utc"]?.GetValue<string>() is string nr && DateTime.TryParse(nr, null, DateTimeStyles.RoundtripKind, out var dt))
+                    card.NextReviewUtc = dt;
+                st.Cards[kv.Key] = card;
+            }
+        }
+        try { st.DailyStreakDays = raw["daily_streak_days"]?.GetValue<int>() ?? 1; } catch { }
+        return st;
+    }
+
+    private static (bool, object) ExecuteTrainerOnState(
+        PersistedState st,
+        List<ShortcutItem> pool,
+        string action,
+        string? appFilter,
+        JsonObject args,
+        Action saveAndSync)
+    {
+        switch (action)
+        {
+            case "stats":
+            {
+                int totalCorrect = st.Cards.Values.Sum(c => c.TotalCorrect);
+                int totalWrong = st.Cards.Values.Sum(c => c.TotalWrong);
+                double accuracy = (totalCorrect + totalWrong) > 0 ? Math.Round(100.0 * totalCorrect / (totalCorrect + totalWrong), 1) : 100.0;
+                int dueCards = pool.Count(s => !st.Cards.TryGetValue(s.Id, out var c) || c.IsDue);
+                var weakSpots = st.Cards
+                    .OrderByDescending(kv => kv.Value.MouseMisses * 10 + kv.Value.TotalWrong * 3 - kv.Value.Streak)
+                    .Take(5)
+                    .Select(kv => new
+                    {
+                        shortcut_id = kv.Key,
+                        mouse_misses = kv.Value.MouseMisses,
+                        total_wrong = kv.Value.TotalWrong,
+                        ease_factor = Math.Round(kv.Value.EaseFactor, 2),
+                        mastery_score = Math.Round(kv.Value.MasteryScore, 2)
+                    }).ToList();
+
+                return (true, new
+                {
+                    ok = true,
+                    action = "stats",
+                    deck_size = pool.Count,
+                    tracked_cards = st.Cards.Count,
+                    due_cards = dueCards,
+                    mastered_count = st.MasteredIds.Count,
+                    pinned_count = st.PinnedIds.Count,
+                    total_correct = totalCorrect,
+                    total_wrong = totalWrong,
+                    accuracy_pct = accuracy,
+                    live_uses = st.TotalShortcutsUsedLive,
+                    mouse_misses = st.TotalMouseMissesCaught,
+                    daily_streak_days = st.DailyStreakDays,
+                    weak_spots = weakSpots
+                });
+            }
+
+            case "next_card":
+            {
+                if (pool.Count == 0)
+                    return (false, new { ok = false, error = "empty_deck" });
+                var mSet = new HashSet<string>(st.MasteredIds, StringComparer.OrdinalIgnoreCase);
+                var pSet = new HashSet<string>(st.PinnedIds, StringComparer.OrdinalIgnoreCase);
+                var ranked = pool.OrderByDescending(s =>
+                {
+                    var c = st.Cards.TryGetValue(s.Id, out var card) ? card : new SM2CardState();
+                    return c.MouseMisses * 40 + (c.IsDue ? 20 : 0) + (pSet.Contains(s.Id) ? 18 : 0) + (!mSet.Contains(s.Id) ? 12 : 0) + (s.Essential ? 6 : 0);
+                }).ToList();
+                var chosen = ranked[0];
+                var distractors = pool.Where(x => x.Id != chosen.Id && x.KeyString != chosen.KeyString).Take(3).ToList();
+                var choices = distractors.Concat(new[] { chosen }).OrderBy(x => x.Id, StringComparer.Ordinal).Select(x => new
+                {
+                    shortcut_id = x.Id,
+                    key_string = x.KeyString,
+                    tokens = x.Tokens
+                }).ToList();
+                st.Cards.TryGetValue(chosen.Id, out var curCard);
+                return (true, new
+                {
+                    ok = true,
+                    action = "next_card",
+                    card = new
+                    {
+                        shortcut_id = chosen.Id,
+                        app_id = chosen.AppId,
+                        app_name = chosen.AppName,
+                        category = chosen.Category,
+                        title = chosen.Title,
+                        description = chosen.Description,
+                        essential = chosen.Essential,
+                        repetitions = curCard?.Repetitions ?? 0,
+                        streak = curCard?.Streak ?? 0,
+                        ease_factor = Math.Round(curCard?.EaseFactor ?? 2.5, 2)
+                    },
+                    choices
+                });
+            }
+
+            case "submit_answer":
+            {
+                string id = (GetString(args, "shortcut_id") ?? "").Trim();
+                if (string.IsNullOrEmpty(id))
+                    return (false, new { ok = false, error = "missing_shortcut_id", hint = "Call keysight_trainer(action='next_card') first and pass its shortcut_id." });
+                var target = pool.FirstOrDefault(s => s.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
+                if (target == null)
+                    return (false, new { ok = false, error = "shortcut_not_found", shortcut_id = id });
+
+                bool? explicitCorrect = GetNullableBool(args, "correct");
+                int? explicitQuality = GetInt(args, "quality");
+                double? reactionMs = GetDouble(args, "reaction_ms");
+
+                bool isCorrect;
+                if (explicitCorrect.HasValue)
+                {
+                    isCorrect = explicitCorrect.Value;
+                }
+                else if (args["answer"] != null)
+                {
+                    var ansToks = ParseTokensArg(args["answer"]);
+                    string normAns = string.Join(" ", ansToks).ToLowerInvariant();
+                    string normTarget = target.KeyString.ToLowerInvariant();
+                    isCorrect = normAns == normTarget ||
+                                string.Join("+", ansToks).Equals(string.Join("+", target.Tokens), StringComparison.OrdinalIgnoreCase);
+                }
+                else if (explicitQuality.HasValue)
+                {
+                    isCorrect = explicitQuality.Value >= 3;
+                }
+                else
+                {
+                    return (false, new { ok = false, error = "missing_answer", hint = "Provide 'answer' (tokens or chord string), 'correct' (bool), or 'quality' (0..5)." });
+                }
+
+                int quality = explicitQuality ?? (isCorrect ? (reactionMs is < 2500 ? 5 : 4) : 1);
+                if (!st.Cards.TryGetValue(target.Id, out var card))
+                {
+                    card = new SM2CardState();
+                    st.Cards[target.Id] = card;
+                }
+                card.RecordDrill(quality, reactionMs);
+                bool newlyMastered = false;
+                if (isCorrect && card.Streak >= 3 && !st.MasteredIds.Contains(target.Id))
+                {
+                    st.MasteredIds.Add(target.Id);
+                    newlyMastered = true;
+                }
+                saveAndSync();
+                return (true, new
+                {
+                    ok = true,
+                    action = "submit_answer",
+                    shortcut_id = target.Id,
+                    correct = isCorrect,
+                    quality,
+                    expected_tokens = target.Tokens,
+                    expected_key_string = target.KeyString,
+                    newly_mastered = newlyMastered,
+                    card = new
+                    {
+                        repetitions = card.Repetitions,
+                        interval_days = card.IntervalDays,
+                        ease_factor = Math.Round(card.EaseFactor, 2),
+                        streak = card.Streak,
+                        next_review_utc = card.NextReviewUtc.ToString("O"),
+                        mastery_score = Math.Round(card.MasteryScore, 2)
+                    }
+                });
+            }
+
+            case "reset_deck":
+            {
+                if (!string.IsNullOrWhiteSpace(appFilter))
+                {
+                    var targetIds = new HashSet<string>(pool.Select(s => s.Id), StringComparer.OrdinalIgnoreCase);
+                    foreach (var tid in targetIds) st.Cards.Remove(tid);
+                    st.MasteredIds.RemoveAll(targetIds.Contains);
+                }
+                else
+                {
+                    st.Cards.Clear();
+                    st.MasteredIds.Clear();
+                }
+                saveAndSync();
+                return (true, new { ok = true, action = "reset_deck", scope = appFilter ?? "all", remaining_cards = st.Cards.Count, mastered_count = st.MasteredIds.Count });
+            }
+
+            default:
+                return (false, new { ok = false, error = "invalid_action", action, supported = new[] { "stats", "next_card", "submit_answer", "reset_deck" } });
+        }
+    }
+
+    private async Task<(bool, object)> ExecuteKeychronAsync(JsonObject args)
+    {
+        string action = (GetString(args, "action") ?? "status").ToLowerInvariant();
+        var cfg = KeySightSharedConfig.LoadConfig();
+        bool flashAllowed = KeySightSharedConfig.IsHardwareFlashAllowed(cfg);
+        var liveSnap = _ctrl != null ? await RunOnUiAsync(() => _ctrl.KeychronSnapshot).ConfigureAwait(false) : null;
+        var profile = KeySightSharedConfig.LoadKeychronProfiles();
+
+        switch (action)
+        {
+            case "status":
+                return (true, new
+                {
+                    ok = true,
+                    connected = liveSnap != null,
+                    product_name = liveSnap?.ProductName ?? profile["product_name"]?.GetValue<string>() ?? "Keychron Q12 HE",
+                    vendor_id = $"0x{(liveSnap?.VendorId ?? 0x3434):X4}",
+                    product_id = $"0x{(liveSnap?.ProductId ?? 0x0BC0):X4}",
+                    via_protocol_version = liveSnap?.ViaProtocolVersion ?? 12,
+                    layer_count = liveSnap?.LayerCount ?? (profile["layer_count"]?.GetValue<int>() ?? 8),
+                    macro_count = liveSnap?.MacroCount ?? 16,
+                    hardware_flash_enabled = flashAllowed,
+                    profiles_path = KeySightSharedConfig.KeychronProfilesPath
+                });
+
+            case "list_layers":
+            {
+                var layersOut = new List<object>();
+                int count = liveSnap?.LayerCount ?? 8;
+                var savedLayers = profile["layers"] as JsonArray;
+                for (int l = 0; l < count; l++)
+                {
+                    string lname = l < QmkKeycodeCodec.LayerNames.Length ? QmkKeycodeCodec.LayerNames[l] : $"Layer {l}";
+                    var remapped = new List<object>();
+                    if (liveSnap != null)
+                    {
+                        foreach (var phys in QmkKeycodeCodec.Q12HeLayout)
+                        {
+                            ushort code = liveSnap.Keycode(l, phys.Row, phys.Col);
+                            ushort fac = phys.FactoryCodeForLayer(l);
+                            if (code != fac && code is not (0x0000 or 0x0001))
+                            {
+                                var dec = QmkKeycodeCodec.Decode(code);
+                                remapped.Add(new { key = phys.Id, legend = phys.PhysicalLegend, row = phys.Row, col = phys.Col, code = $"0x{code:X4}", label = dec.ShortLabel, name = dec.FullName });
+                            }
+                        }
+                    }
+                    else if (savedLayers != null && l < savedLayers.Count && savedLayers[l] is JsonObject slo && slo["bindings"] is JsonObject bObj)
+                    {
+                        foreach (var kv in bObj)
+                        {
+                            string rawCode = kv.Value?.ToString() ?? "0x0000";
+                            ushort parsed = ParseHexKeycode(rawCode) ?? 0;
+                            var dec = QmkKeycodeCodec.Decode(parsed);
+                            remapped.Add(new { key = kv.Key, code = $"0x{parsed:X4}", label = dec.ShortLabel, name = dec.FullName });
+                        }
+                    }
+
+                    ushort cwCode = liveSnap != null && l < liveSnap.EncodersCw.Count ? liveSnap.EncodersCw[l] : (ushort)0x00A9;
+                    ushort ccwCode = liveSnap != null && l < liveSnap.EncodersCcw.Count ? liveSnap.EncodersCcw[l] : (ushort)0x00AA;
+                    layersOut.Add(new
+                    {
+                        layer = l,
+                        name = lname,
+                        source = liveSnap != null ? "live_eeprom" : "saved_profile",
+                        custom_bindings_count = remapped.Count,
+                        custom_bindings = remapped,
+                        encoder_cw = new { code = $"0x{cwCode:X4}", label = QmkKeycodeCodec.Decode(cwCode).ShortLabel },
+                        encoder_ccw = new { code = $"0x{ccwCode:X4}", label = QmkKeycodeCodec.Decode(ccwCode).ShortLabel }
+                    });
+                }
+                return (true, new { ok = true, connected = liveSnap != null, layers = layersOut });
+            }
+
+            case "set_layer_binding":
+            {
+                int layer = Math.Clamp(GetInt(args, "layer") ?? 2, 0, 7);
+                string? encDir = GetString(args, "encoder_direction")?.ToLowerInvariant();
+                string? rawKeycode = GetString(args, "keycode") ?? args["keycode"]?.ToString();
+                if (string.IsNullOrWhiteSpace(rawKeycode))
+                    return (false, new { ok = false, error = "missing_keycode", hint = "Provide hex QMK keycode (e.g. '0x0D38') or chord string (e.g. 'Ctrl+Alt+Win+/')." });
+
+                ushort? codeOpt = ParseHexKeycode(rawKeycode);
+                if (!codeOpt.HasValue)
+                {
+                    var toks = KeyCodeMap.ParseStringChordToTokens(rawKeycode);
+                    var chords = KeyCodeMap.ParseChords(toks);
+                    if (chords.Count > 0) codeOpt = QmkKeycodeCodec.Encode(chords[0]);
+                }
+                if (!codeOpt.HasValue)
+                    return (false, new { ok = false, error = "invalid_keycode", raw = rawKeycode });
+
+                ushort code = codeOpt.Value;
+                var decoded = QmkKeycodeCodec.Decode(code);
+                bool flashEeprom = GetBool(args, "flash_eeprom", false);
+
+                if (flashEeprom && !flashAllowed)
+                {
+                    return (false, new
+                    {
+                        ok = false,
+                        error = "hardware_flash_disabled",
+                        hint = "Direct USB EEPROM flashing is opt-in for safety. Set agent_allow_hardware_flash=true in ~/.config/keysight/config.json (or omit flash_eeprom to save to keychron_profiles.json safely)."
+                    });
+                }
+
+                // Resolve row/col if not encoder
+                int row = GetInt(args, "row") ?? -1;
+                int col = GetInt(args, "col") ?? -1;
+                string? keyRef = GetString(args, "key")?.Trim();
+                if (string.IsNullOrEmpty(encDir))
+                {
+                    if ((row < 0 || col < 0) && !string.IsNullOrEmpty(keyRef))
+                    {
+                        var phys = QmkKeycodeCodec.Q12HeLayout.FirstOrDefault(k =>
+                            k.Id.Equals(keyRef, StringComparison.OrdinalIgnoreCase) ||
+                            k.PhysicalLegend.Equals(keyRef, StringComparison.OrdinalIgnoreCase));
+                        if (phys != null) { row = phys.Row; col = phys.Col; }
+                    }
+                    if (row is < 0 or >= QmkKeycodeCodec.MatrixRows || col is < 0 or >= QmkKeycodeCodec.MatrixCols)
+                        return (false, new { ok = false, error = "invalid_key_position", hint = "Provide valid row (0..5) & col (0..18), or key ('r0c1' / 'F13'), or encoder_direction ('cw'|'ccw')." });
+                }
+
+                // Always persist cleanly in ~/.config/keysight/keychron_profiles.json
+                var layersArr = profile["layers"] as JsonArray ?? new JsonArray();
+                while (layersArr.Count <= layer)
+                {
+                    int idx = layersArr.Count;
+                    layersArr.Add(new JsonObject
+                    {
+                        ["index"] = idx,
+                        ["name"] = idx < QmkKeycodeCodec.LayerNames.Length ? QmkKeycodeCodec.LayerNames[idx] : $"Layer {idx}",
+                        ["bindings"] = new JsonObject(),
+                        ["encoder_cw"] = "0x00A9",
+                        ["encoder_ccw"] = "0x00AA"
+                    });
+                }
+                profile["layers"] = layersArr;
+                var layerObj = layersArr[layer]!.AsObject();
+                string slotLabel;
+                if (!string.IsNullOrEmpty(encDir))
+                {
+                    bool cw = encDir == "cw";
+                    layerObj[cw ? "encoder_cw" : "encoder_ccw"] = $"0x{code:X4}";
+                    slotLabel = $"encoder_{encDir}";
+                }
+                else
+                {
+                    var bindings = layerObj["bindings"] as JsonObject ?? new JsonObject();
+                    slotLabel = $"r{row}c{col}";
+                    bindings[slotLabel] = $"0x{code:X4}";
+                    layerObj["bindings"] = bindings;
+                }
+                profile["updated_utc"] = DateTime.UtcNow.ToString("O");
+                KeySightSharedConfig.SaveJsonObject(KeySightSharedConfig.KeychronProfilesPath, profile);
+
+                bool flashed = false;
+                string flashMsg = "Saved to keychron_profiles.json (pass flash_eeprom=true with agent_allow_hardware_flash=true to flash live USB EEPROM).";
+                if (flashEeprom && _ctrl != null)
+                {
+                    if (!string.IsNullOrEmpty(encDir))
+                    {
+                        var (okF, msgF, _) = await _ctrl.KeychronEngine.WriteEncoderAsync(layer, encDir == "cw", code).ConfigureAwait(false);
+                        flashed = okF;
+                        flashMsg = msgF;
+                    }
+                    else
+                    {
+                        var (okF, msgF, _) = await _ctrl.KeychronEngine.WriteKeycodeAsync(layer, row, col, code).ConfigureAwait(false);
+                        flashed = okF;
+                        flashMsg = msgF;
+                    }
+                }
+
+                return (true, new
+                {
+                    ok = true,
+                    layer,
+                    slot = slotLabel,
+                    keycode = $"0x{code:X4}",
+                    decoded_label = decoded.ShortLabel,
+                    decoded_name = decoded.FullName,
+                    saved_profile = KeySightSharedConfig.KeychronProfilesPath,
+                    flashed_eeprom = flashed,
+                    message = flashMsg
+                });
+            }
+
+            case "export_profile":
+            {
+                Directory.CreateDirectory(KeySightSharedConfig.KeychronBackupsDir);
+                string fileName = $"keychron_profile_{DateTime.UtcNow:yyyy-MM-dd_HH-mm-ss}.json";
+                string exportPath = Path.Combine(KeySightSharedConfig.KeychronBackupsDir, fileName);
+                object exportObj = liveSnap != null ? liveSnap : profile;
+                File.WriteAllText(exportPath, JsonSerializer.Serialize(exportObj, PrettyJson) + Environment.NewLine, new UTF8Encoding(false));
+                return (true, new
+                {
+                    ok = true,
+                    source = liveSnap != null ? "live_eeprom" : "saved_profile",
+                    export_path = exportPath,
+                    profile = exportObj
+                });
+            }
+
+            default:
+                return (false, new { ok = false, error = "invalid_action", action, supported = new[] { "status", "list_layers", "set_layer_binding", "export_profile" } });
+        }
+    }
+
+    private async Task<(bool, object)> ExecuteConfigAsync(JsonObject args)
+    {
+        string action = (GetString(args, "action") ?? "get").ToLowerInvariant();
+        var cfg = KeySightSharedConfig.LoadConfig();
+
+        if (action == "get")
+        {
+            if (_ctrl != null)
+            {
+                await RunOnUiAsync(() =>
+                {
+                    var s = _ctrl.State.Settings;
+                    cfg["overlay_opacity"] = Math.Round(s.HudOpacity, 2);
+                    cfg["default_scope"] = s.DefaultScope;
+                    cfg["hold_left_ctrl_peek_enabled"] = s.HoldLeftCtrlPeekEnabled;
+                    cfg["hold_left_ctrl_delay"] = s.HoldLeftCtrlDelay;
+                    cfg["hold_left_alt_peek_enabled"] = s.HoldLeftAltPeekEnabled;
+                    cfg["hold_left_alt_delay"] = s.HoldLeftAltDelay;
+                    cfg["live_modifier_ribbon_enabled"] = s.LiveModifierRibbonEnabled;
+                    cfg["mouse_to_shortcut_coach_enabled"] = s.MouseToShortcutCoachEnabled;
+                    cfg["keystroke_echo_enabled"] = s.KeystrokeEchoEnabled;
+                    cfg["keystroke_echo_only_known_shortcuts"] = s.KeystrokeEchoOnlyKnownShortcuts;
+                    cfg["hide_mastered_in_hud"] = s.HideMasteredInHud;
+                    cfg["only_essentials_in_peek"] = s.OnlyEssentialsInPeek;
+                    cfg["auto_master_after_uses"] = s.AutoMasterAfterUses;
+                    return true;
+                }).ConfigureAwait(false);
+            }
+            return (true, new { ok = true, config = KeySightSharedConfig.RedactConfig(cfg) });
+        }
+
+        if (action == "set")
+        {
+            var valuesObj = args["values"] as JsonObject ?? args;
+            var allowedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "hotkey_toggle_hud", "hotkey_toggle_hud_macos", "theme", "overlay_opacity", "default_scope",
+                "hold_left_ctrl_peek_enabled", "hold_left_ctrl_delay", "hold_left_alt_peek_enabled", "hold_left_alt_delay",
+                "live_modifier_ribbon_enabled", "mouse_to_shortcut_coach_enabled", "keystroke_echo_enabled",
+                "keystroke_echo_only_known_shortcuts", "hide_mastered_in_hud", "only_essentials_in_peek",
+                "auto_master_after_uses", "agent_mcp_enabled", "agent_mcp_port", "agent_allow_hardware_flash"
+            };
+
+            var applied = new Dictionary<string, object?>();
+            foreach (var kv in valuesObj)
+            {
+                if (kv.Key.Equals("action", StringComparison.OrdinalIgnoreCase) || kv.Key.Equals("values", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (!allowedKeys.Contains(kv.Key)) continue;
+                string key = kv.Key.ToLowerInvariant();
+                if (key == "overlay_opacity" && double.TryParse(kv.Value?.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out double op))
+                {
+                    double clamped = Math.Clamp(op, 0.4, 1.0);
+                    cfg[key] = clamped;
+                    applied[key] = clamped;
+                }
+                else if (key == "auto_master_after_uses" && int.TryParse(kv.Value?.ToString(), out int am))
+                {
+                    int clamped = Math.Clamp(am, 1, 50);
+                    cfg[key] = clamped;
+                    applied[key] = clamped;
+                }
+                else if (key == "agent_mcp_port" && int.TryParse(kv.Value?.ToString(), out int prt))
+                {
+                    int clamped = Math.Clamp(prt, 1024, 65535);
+                    cfg[key] = clamped;
+                    applied[key] = clamped;
+                }
+                else if (kv.Value != null)
+                {
+                    cfg[key] = kv.Value.DeepClone();
+                    applied[key] = kv.Value.ToString();
+                }
+            }
+
+            KeySightSharedConfig.SaveConfig(cfg);
+
+            if (_ctrl != null)
+            {
+                await RunOnUiAsync(() =>
+                {
+                    _ctrl.UpdateSettings(s =>
+                    {
+                        if (cfg["overlay_opacity"] != null && double.TryParse(cfg["overlay_opacity"]!.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out double op))
+                            s.HudOpacity = Math.Clamp(op, 0.4, 1.0);
+                        if (cfg["default_scope"]?.GetValue<string>() is string ds && Enum.TryParse<HudScope>(ds, true, out var sc))
+                            s.DefaultScope = sc.ToString();
+                        if (cfg["hold_left_ctrl_peek_enabled"] is JsonValue v1 && v1.TryGetValue<bool>(out bool b1)) s.HoldLeftCtrlPeekEnabled = b1;
+                        if (cfg["hold_left_alt_peek_enabled"] is JsonValue v2 && v2.TryGetValue<bool>(out bool b2)) s.HoldLeftAltPeekEnabled = b2;
+                        if (cfg["live_modifier_ribbon_enabled"] is JsonValue v3 && v3.TryGetValue<bool>(out bool b3)) s.LiveModifierRibbonEnabled = b3;
+                        if (cfg["mouse_to_shortcut_coach_enabled"] is JsonValue v4 && v4.TryGetValue<bool>(out bool b4)) s.MouseToShortcutCoachEnabled = b4;
+                        if (cfg["keystroke_echo_enabled"] is JsonValue v5 && v5.TryGetValue<bool>(out bool b5)) s.KeystrokeEchoEnabled = b5;
+                        if (cfg["keystroke_echo_only_known_shortcuts"] is JsonValue v6 && v6.TryGetValue<bool>(out bool b6)) s.KeystrokeEchoOnlyKnownShortcuts = b6;
+                        if (cfg["hide_mastered_in_hud"] is JsonValue v7 && v7.TryGetValue<bool>(out bool b7)) s.HideMasteredInHud = b7;
+                        if (cfg["only_essentials_in_peek"] is JsonValue v8 && v8.TryGetValue<bool>(out bool b8)) s.OnlyEssentialsInPeek = b8;
+                        if (cfg["auto_master_after_uses"] != null && int.TryParse(cfg["auto_master_after_uses"]!.ToString(), out int am)) s.AutoMasterAfterUses = Math.Clamp(am, 1, 50);
+                    });
+                    return true;
+                }).ConfigureAwait(false);
+            }
+
+            BroadcastSseEvent("config", JsonSerializer.Serialize(new { applied }, CompactJson));
+            return (true, new { ok = true, applied, config = KeySightSharedConfig.RedactConfig(cfg) });
+        }
+
+        return (false, new { ok = false, error = "invalid_action", action, supported = new[] { "get", "set" } });
+    }
+
+    private async Task<(bool, object)> ExecuteReloadAsync(JsonObject args)
+    {
+        bool includeKeychron = GetBool(args, "include_keychron", true);
+        bool includeLiveMenus = GetBool(args, "include_live_menus", true);
+
+        if (_ctrl != null)
+        {
+            var res = await RunOnUiAsync(() =>
+            {
+                var sharedCustom = KeySightSharedConfig.LoadCustomShortcuts();
+                if (sharedCustom.Count > 0) _ctrl.State.CustomShortcuts = sharedCustom;
+                _ctrl.RebuildCatalog(includeWin32Probes: true);
+                _ctrl.RefreshRunningApps();
+                if (includeLiveMenus) _ctrl.RefreshLiveMenusForActiveApp(force: true);
+                return new
+                {
+                    ok = true,
+                    reloaded = true,
+                    total_shortcuts = _ctrl.CuratedAndConfigShortcuts.Count,
+                    custom_shortcuts = _ctrl.State.CustomShortcuts.Count,
+                    synced_sources = _ctrl.SyncedConfigSources,
+                    conflicts_count = _ctrl.AuditEntries.Count(a => a.IsConflict)
+                };
+            }).ConfigureAwait(false);
+
+            if (includeKeychron) _ = _ctrl.KeychronEngine.RefreshAsync(notifyIfUnchanged: false);
+            BroadcastSseEvent("reload", JsonSerializer.Serialize(res, CompactJson));
+            return (true, res);
+        }
+
+        _standaloneCatalog = null;
+        EnsureStandaloneCatalog();
+        return (true, new
+        {
+            ok = true,
+            reloaded = true,
+            mode = "standalone",
+            total_shortcuts = _standaloneCatalog!.Count,
+            custom_shortcuts = KeySightSharedConfig.LoadCustomShortcuts().Count,
+            synced_sources = _standaloneSources,
+            conflicts_count = _standaloneAudits!.Count(a => a.IsConflict)
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // MCP Tools / Resources / Prompts / OpenAPI / Manifest Specs
+    // -----------------------------------------------------------------------
+
+    private static JsonObject ToolDef(string name, string title, string desc, JsonObject props, string[]? required = null, bool readOnly = false, bool idempotent = true)
+    {
+        var schema = new JsonObject { ["type"] = "object", ["properties"] = props };
+        if (required is { Length: > 0 })
+        {
+            var reqArr = new JsonArray();
+            foreach (var r in required) reqArr.Add(r);
+            schema["required"] = reqArr;
+        }
+        return new JsonObject
+        {
+            ["name"] = name,
+            ["title"] = title,
+            ["description"] = desc,
+            ["inputSchema"] = schema,
+            ["annotations"] = new JsonObject
+            {
+                ["title"] = title,
+                ["readOnlyHint"] = readOnly,
+                ["destructiveHint"] = false,
+                ["idempotentHint"] = idempotent,
+                ["openWorldHint"] = false
+            }
+        };
+    }
+
+    public static JsonArray BuildToolsList() => new()
+    {
+        ToolDef("keysight_status", "Get KeySight Live Status",
+            "Inspect active app/window, overlay visibility, catalog stats, live config parsers, SM-2 trainer summary, Keychron status, and MCP state.",
+            new JsonObject { ["include_sources"] = new JsonObject { ["type"] = "boolean" } }, readOnly: true),
+
+        ToolDef("keysight_search_shortcuts", "Search Keyboard Shortcuts",
+            "Search shortcuts across apps, categories, key chords, or natural-language action queries.",
+            new JsonObject
+            {
+                ["query"] = new JsonObject { ["type"] = "string" },
+                ["app"] = new JsonObject { ["type"] = "string" },
+                ["category"] = new JsonObject { ["type"] = "string" },
+                ["keys"] = new JsonObject { ["type"] = "string" },
+                ["global_only"] = new JsonObject { ["type"] = "boolean" },
+                ["essential_only"] = new JsonObject { ["type"] = "boolean" },
+                ["include_disabled"] = new JsonObject { ["type"] = "boolean" },
+                ["limit"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = 200 }
+            }, readOnly: true),
+
+        ToolDef("keysight_list_apps", "List Indexed Applications & Layers",
+            "List all indexed application profiles, global layers, running status, and shortcut counts.",
+            new JsonObject
+            {
+                ["include_global_layers"] = new JsonObject { ["type"] = "boolean" },
+                ["running_only"] = new JsonObject { ["type"] = "boolean" }
+            }, readOnly: true),
+
+        ToolDef("keysight_audit_conflicts", "Audit Shortcut Conflicts & Occupancy",
+            "Detect duplicate/conflicting global & per-app bindings, shadowed combos, Win32 hotkey occupancy, and ergonomic gaps.",
+            new JsonObject
+            {
+                ["app"] = new JsonObject { ["type"] = "string" },
+                ["conflicts_only"] = new JsonObject { ["type"] = "boolean" },
+                ["include_ergonomic_suggestions"] = new JsonObject { ["type"] = "boolean" }
+            }, readOnly: true),
+
+        ToolDef("keysight_overlay", "Control Live HUD Overlay",
+            "Show, hide, toggle, or filter the live KeySight HUD overlay, Spatial X-Ray badges, or Pinned Practice Strip.",
+            new JsonObject
+            {
+                ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("show", "hide", "toggle", "filter", "xray", "strip") },
+                ["app"] = new JsonObject { ["type"] = "string" },
+                ["query"] = new JsonObject { ["type"] = "string" },
+                ["scope"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("active_app", "active_plus", "global_only", "live_menus", "all_apps", "practicing", "missed", "audit_conflicts") }
+            }, required: new[] { "action" }, idempotent: false),
+
+        ToolDef("keysight_custom_shortcuts", "Manage Custom User Shortcuts",
+            "List, upsert, delete, import, or export custom user shortcuts persisted in ~/.config/keysight/custom_shortcuts.json.",
+            new JsonObject
+            {
+                ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("list", "upsert", "delete", "import", "export") },
+                ["id"] = new JsonObject { ["type"] = "string" },
+                ["app_id"] = new JsonObject { ["type"] = "string" },
+                ["app_name"] = new JsonObject { ["type"] = "string" },
+                ["category"] = new JsonObject { ["type"] = "string" },
+                ["title"] = new JsonObject { ["type"] = "string" },
+                ["description"] = new JsonObject { ["type"] = "string" },
+                ["tokens"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" } },
+                ["keys"] = new JsonObject { ["type"] = "string" },
+                ["is_global"] = new JsonObject { ["type"] = "boolean" },
+                ["keywords"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" } },
+                ["shortcuts"] = new JsonObject { ["type"] = "array" },
+                ["merge"] = new JsonObject { ["type"] = "boolean" }
+            }, required: new[] { "action" }, idempotent: false),
+
+        ToolDef("keysight_trainer", "Interactive SM-2 Spaced-Repetition Trainer",
+            "Check mastery stats, draw the highest-priority due card, submit recall answers, or reset SM-2 deck progress.",
+            new JsonObject
+            {
+                ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("stats", "next_card", "submit_answer", "reset_deck") },
+                ["app"] = new JsonObject { ["type"] = "string" },
+                ["shortcut_id"] = new JsonObject { ["type"] = "string" },
+                ["answer"] = new JsonObject { ["type"] = "string" },
+                ["correct"] = new JsonObject { ["type"] = "boolean" },
+                ["quality"] = new JsonObject { ["type"] = "integer", ["minimum"] = 0, ["maximum"] = 5 },
+                ["reaction_ms"] = new JsonObject { ["type"] = "number" }
+            }, required: new[] { "action" }, idempotent: false),
+
+        ToolDef("keysight_keychron", "Keychron Q12 HE / QMK/VIA Layer Studio",
+            "Inspect live/saved Keychron QMK/VIA layers, update layer or rotary encoder bindings (with opt-in EEPROM flash guard), and export cross-OS JSON profiles.",
+            new JsonObject
+            {
+                ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("status", "list_layers", "set_layer_binding", "export_profile") },
+                ["layer"] = new JsonObject { ["type"] = "integer", ["minimum"] = 0, ["maximum"] = 7 },
+                ["row"] = new JsonObject { ["type"] = "integer", ["minimum"] = 0, ["maximum"] = 5 },
+                ["col"] = new JsonObject { ["type"] = "integer", ["minimum"] = 0, ["maximum"] = 18 },
+                ["key"] = new JsonObject { ["type"] = "string" },
+                ["keycode"] = new JsonObject { ["type"] = "string" },
+                ["encoder_direction"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("cw", "ccw") },
+                ["flash_eeprom"] = new JsonObject { ["type"] = "boolean" }
+            }, required: new[] { "action" }, idempotent: false),
+
+        ToolDef("keysight_config", "Get or Update KeySight Configuration",
+            "Read ~/.config/keysight/config.json (secrets automatically redacted) or update preferences (hotkey, theme, overlay_opacity, agent_mcp_enabled, agent_allow_hardware_flash).",
+            new JsonObject
+            {
+                ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("get", "set") },
+                ["values"] = new JsonObject { ["type"] = "object" }
+            }, required: new[] { "action" }),
+
+        ToolDef("keysight_reload", "Reload Live Config Parsers & Custom Shortcuts",
+            "Immediately rescan live OS/app configuration files, custom shortcuts, Keychron EEPROM, and active app UI menus.",
+            new JsonObject
+            {
+                ["include_keychron"] = new JsonObject { ["type"] = "boolean" },
+                ["include_live_menus"] = new JsonObject { ["type"] = "boolean" }
+            })
+    };
+
+    private static JsonArray BuildResourcesList() => new()
+    {
+        new JsonObject { ["uri"] = "keysight://status", ["name"] = "KeySight Live Status", ["description"] = "Active app, overlay state, catalog counts, trainer metrics, and MCP status.", ["mimeType"] = "application/json" },
+        new JsonObject { ["uri"] = "keysight://shortcuts", ["name"] = "Indexed Shortcuts Catalog", ["description"] = "Complete curated, live-synced, Keychron, and custom shortcut catalog.", ["mimeType"] = "application/json" },
+        new JsonObject { ["uri"] = "keysight://conflicts", ["name"] = "Shortcut Conflict & Occupancy Audit", ["description"] = "Cross-layer global and per-app chord conflicts plus Win32 occupancy audit.", ["mimeType"] = "application/json" },
+        new JsonObject { ["uri"] = "keysight://config", ["name"] = "Sanitized KeySight Configuration", ["description"] = "Current ~/.config/keysight/config.json with tokens automatically redacted.", ["mimeType"] = "application/json" }
+    };
+
+    private async Task<string?> ReadResourceAsync(string uri)
+    {
+        switch (uri)
+        {
+            case "keysight://status":
+                return JsonSerializer.Serialize(BuildStatusPayload(includeSources: true), PrettyJson);
+            case "keysight://shortcuts":
+                var (_, sres) = ExecuteSearchShortcuts(new JsonObject { ["limit"] = 200 });
+                return JsonSerializer.Serialize(sres, PrettyJson);
+            case "keysight://conflicts":
+                var (_, cres) = await ExecuteAuditConflictsAsync(new JsonObject()).ConfigureAwait(false);
+                return JsonSerializer.Serialize(cres, PrettyJson);
+            case "keysight://config":
+                var (_, cfres) = await ExecuteConfigAsync(new JsonObject { ["action"] = "get" }).ConfigureAwait(false);
+                return JsonSerializer.Serialize(cfres, PrettyJson);
+            default:
+                return null;
+        }
+    }
+
+    private static JsonArray BuildPromptsList() => new()
+    {
+        new JsonObject { ["name"] = "audit-my-shortcuts", ["description"] = "Inspect live KeySight status and run a full cross-layer conflict & ergonomic audit." },
+        new JsonObject
+        {
+            ["name"] = "learn-app-shortcuts",
+            ["description"] = "Run an interactive SM-2 spaced-repetition shortcut drill session for an application.",
+            ["arguments"] = new JsonArray { new JsonObject { ["name"] = "app", ["description"] = "Target app name or ID (optional)", ["required"] = false } }
+        },
+        new JsonObject
+        {
+            ["name"] = "design-ergonomic-keymap",
+            ["description"] = "Design a zero-conflict Keychron Q12 HE / QMK/VIA layer keymap tailored to a workflow.",
+            ["arguments"] = new JsonArray { new JsonObject { ["name"] = "workflow", ["description"] = "Primary workflow (e.g. coding, writing, AI, video)", ["required"] = false } }
+        }
+    };
+
+    private static JsonObject? GetPrompt(string name, JsonObject args)
+    {
+        string text = name switch
+        {
+            "audit-my-shortcuts" =>
+                "1. Call keysight_status to inspect active apps and synced config parsers.\n" +
+                "2. Call keysight_audit_conflicts(include_ergonomic_suggestions=true) to find global/per-app collisions and shadowed chords.\n" +
+                "3. Summarize every conflict clearly and propose clean, zero-conflict rebinds or custom shortcuts via keysight_custom_shortcuts.",
+            "learn-app-shortcuts" =>
+                $"1. Call keysight_list_apps and keysight_trainer(action='stats') to check mastery progress{(GetString(args, "app") is string a && !string.IsNullOrEmpty(a) ? $" for {a}" : "")}.\n" +
+                "2. Call keysight_trainer(action='next_card') to draw the highest-priority due shortcut.\n" +
+                "3. Quiz the user without spoiling the chord, then grade their answer with keysight_trainer(action='submit_answer').",
+            "design-ergonomic-keymap" =>
+                $"1. Call keysight_keychron(action='status') and keysight_keychron(action='list_layers') to inspect existing QMK/VIA bindings.\n" +
+                $"2. Call keysight_audit_conflicts to ensure candidate macros/chords for workflow '{GetString(args, "workflow") ?? "developer"}' do not collide.\n" +
+                "3. Propose ergonomic layer/encoder bindings and save them cleanly with keysight_keychron(action='set_layer_binding').",
+            _ => ""
+        };
+        if (string.IsNullOrEmpty(text)) return null;
+        return new JsonObject
+        {
+            ["description"] = $"KeySight AI workflow: {name}",
+            ["messages"] = new JsonArray
+            {
+                new JsonObject
+                {
+                    ["role"] = "user",
+                    ["content"] = new JsonObject { ["type"] = "text", ["text"] = text }
+                }
+            }
+        };
+    }
+
+    private object BuildAgentManifest(JsonObject cfg) => new
+    {
+        schema_version = "1.0",
+        name = "keysight",
+        title = "KeySight — Cross-OS Native Shortcut Overlay, Auditor, Trainer & Keychron QMK/VIA Studio",
+        version = ServerVersion,
+        platform = "windows",
+        mcp = new
+        {
+            enabled = KeySightSharedConfig.IsMcpEnabled(cfg),
+            transport = "streamable-http",
+            url = $"http://127.0.0.1:{Port}/mcp",
+            protocols = SupportedProtocols.OrderBy(x => x).ToArray()
+        },
+        rest = new
+        {
+            openapi = $"http://127.0.0.1:{Port}/openapi.json",
+            status = $"http://127.0.0.1:{Port}/api/v1/status",
+            events_sse = $"http://127.0.0.1:{Port}/api/v1/events",
+            tool_invoke_template = $"http://127.0.0.1:{Port}/api/v1/tool/{{tool_name}}"
+        },
+        security = new
+        {
+            loopback_only_default = true,
+            browser_origin_csrf_rejected = true,
+            bearer_auth_supported = true,
+            secret_redaction = true,
+            hardware_flash_opt_in = true
+        }
+    };
+
+    private object BuildOpenApiSchema()
+    {
+        var toolPaths = new Dictionary<string, object>
+        {
+            ["/mcp"] = new { post = new { summary = "Streamable HTTP MCP JSON-RPC 2.0 endpoint" }, get = new { summary = "MCP transport metadata" } },
+            ["/api/v1/status"] = new { get = new { summary = "Unified live KeySight status snapshot" } },
+            ["/api/v1/shortcuts"] = new { get = new { summary = "Search shortcuts across apps, categories, and key chords" } },
+            ["/api/v1/apps"] = new { get = new { summary = "List indexed application profiles and counts" } },
+            ["/api/v1/conflicts"] = new { get = new { summary = "Run cross-layer shortcut conflict & Win32 occupancy audit" } },
+            ["/api/v1/config"] = new { get = new { summary = "Read sanitized ~/.config/keysight/config.json" } },
+            ["/api/v1/events"] = new { get = new { summary = "Real-time Server-Sent Events (SSE) state stream" } },
+            ["/api/v1/tool/{tool_name}"] = new { post = new { summary = "Invoke any of the 10 KeySight MCP tools via REST JSON" } }
+        };
+        return new
+        {
+            openapi = "3.1.0",
+            info = new
+            {
+                title = "KeySight Local Agent & MCP API",
+                version = ServerVersion,
+                description = "Loopback-only REST, SSE, and Streamable HTTP MCP API for KeySight shortcut overlay, auditor, SM-2 trainer, and Keychron QMK/VIA studio."
+            },
+            servers = new[] { new { url = $"http://127.0.0.1:{Port}" } },
+            paths = toolPaths
+        };
+    }
+
+    // -----------------------------------------------------------------------
+    // Native Zero-Python Stdio MCP (`KeySightWin.exe --mcp`) & Config Printer
+    // -----------------------------------------------------------------------
+
+    public static string FormatClientConfig(string client = "http")
+    {
+        int port = KeySightSharedConfig.ResolvePort();
+        string url = $"http://127.0.0.1:{port}/mcp";
+        string exePath = Environment.ProcessPath ?? "KeySightWin.exe";
+        string c = (client ?? "http").Trim().ToLowerInvariant();
+        object obj = c switch
+        {
+            "vscode" => new { servers = new Dictionary<string, object> { ["keysight"] = new { type = "http", url } } },
+            "stdio" or "claude" => new { mcpServers = new Dictionary<string, object> { ["keysight"] = new { command = exePath, args = new[] { "--mcp" } } } },
+            _ => new { mcpServers = new Dictionary<string, object> { ["keysight"] = new { url } } }
+        };
+        return JsonSerializer.Serialize(obj, PrettyJson);
+    }
+
+    public static int RunStdioMcp()
+    {
+        int port = KeySightSharedConfig.ResolvePort();
+        string baseUrl = (Environment.GetEnvironmentVariable("KEYSIGHT_MCP_URL") ?? $"http://127.0.0.1:{port}").TrimEnd('/');
+        string token = KeySightSharedConfig.ResolveEffectiveToken();
+        using var handler = new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromMilliseconds(350) };
+        using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) };
+        using var standalone = new KeySightAgentServer(ctrl: null, dispatcher: null, preferredPort: port);
+        DateTime nextLiveProbeUtc = DateTime.MinValue;
+
+        string? line;
+        while ((line = Console.ReadLine()) != null)
+        {
+            line = line.Trim();
+            if (string.IsNullOrEmpty(line)) continue;
+
+            // Fast path: proxy to running KeySightWin embedded HTTP MCP server (with 5s offline backoff)
+            bool handledLive = false;
+            if (DateTime.UtcNow >= nextLiveProbeUtc)
+            {
+                try
+                {
+                    using var reqMsg = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/mcp")
+                    {
+                        Content = new StringContent(line, Encoding.UTF8, "application/json")
+                    };
+                    if (!string.IsNullOrEmpty(token))
+                        reqMsg.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
+                    using var respMsg = http.Send(reqMsg);
+                    var respBody = respMsg.Content.ReadAsStringAsync().GetAwaiter().GetResult().Trim();
+                    if ((int)respMsg.StatusCode == 202 || string.IsNullOrEmpty(respBody))
+                    {
+                        handledLive = true;
+                    }
+                    else if (respMsg.IsSuccessStatusCode || (int)respMsg.StatusCode is 400 or 403 or 503)
+                    {
+                        Console.WriteLine(respBody);
+                        Console.Out.Flush();
+                        handledLive = true;
+                    }
+                }
+                catch
+                {
+                    nextLiveProbeUtc = DateTime.UtcNow.AddSeconds(5);
+                }
+            }
+
+            if (handledLive) continue;
+
+            // Full real offline/standalone fallback
+            try
+            {
+                var node = JsonNode.Parse(line) as JsonObject;
+                if (node == null)
+                {
+                    Console.WriteLine(Encoding.UTF8.GetString(JsonRpcErrorBytes(null, -32600, "Invalid JSON-RPC request")));
+                    Console.Out.Flush();
+                    continue;
+                }
+                var resp = standalone.ProcessJsonRpcAsync(node).GetAwaiter().GetResult();
+                if (resp != null)
+                {
+                    Console.WriteLine(resp.ToJsonString(CompactJson));
+                    Console.Out.Flush();
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine(Encoding.UTF8.GetString(JsonRpcErrorBytes(null, -32700, ex.Message)));
+                Console.Out.Flush();
+            }
+        }
+        return 0;
+    }
+
+    // -----------------------------------------------------------------------
+    // Helpers
+    // -----------------------------------------------------------------------
+
+    private static (int, string, byte[], Dictionary<string, string>?) JsonResp(int status, object payload) =>
+        (status, "application/json", JsonSerializer.SerializeToUtf8Bytes(payload, CompactJson), null);
+
+    private static JsonObject JsonRpcResult(JsonNode? id, JsonNode result) => new()
+    {
+        ["jsonrpc"] = "2.0",
+        ["id"] = id?.DeepClone(),
+        ["result"] = result
+    };
+
+    private static JsonObject JsonRpcError(JsonNode? id, int code, string message) => new()
+    {
+        ["jsonrpc"] = "2.0",
+        ["id"] = id?.DeepClone(),
+        ["error"] = new JsonObject { ["code"] = code, ["message"] = message }
+    };
+
+    private static byte[] JsonRpcErrorBytes(JsonNode? id, int code, string message) =>
+        Encoding.UTF8.GetBytes(JsonRpcError(id, code, message).ToJsonString(CompactJson));
+
+    private static Dictionary<string, string> ParseQuery(string qs)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrEmpty(qs)) return map;
+        foreach (var part in qs.Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            int eq = part.IndexOf('=');
+            if (eq > 0)
+                map[Uri.UnescapeDataString(part[..eq])] = Uri.UnescapeDataString(part[(eq + 1)..]);
+        }
+        return map;
+    }
+
+    private static string? GetString(JsonObject obj, string key) =>
+        obj[key] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+
+    private static bool GetBool(JsonObject obj, string key, bool def)
+    {
+        if (obj[key] is JsonValue v && v.TryGetValue<bool>(out var b)) return b;
+        if (obj[key] != null && bool.TryParse(obj[key]!.ToString(), out var pb)) return pb;
+        return def;
+    }
+
+    private static bool? GetNullableBool(JsonObject obj, string key)
+    {
+        if (obj[key] == null) return null;
+        if (obj[key] is JsonValue v && v.TryGetValue<bool>(out var b)) return b;
+        if (bool.TryParse(obj[key]!.ToString(), out var pb)) return pb;
+        return null;
+    }
+
+    private static int? GetInt(JsonObject obj, string key)
+    {
+        if (obj[key] == null) return null;
+        if (obj[key] is JsonValue v && v.TryGetValue<int>(out var i)) return i;
+        if (int.TryParse(obj[key]!.ToString(), out var pi)) return pi;
+        return null;
+    }
+
+    private static double? GetDouble(JsonObject obj, string key)
+    {
+        if (obj[key] == null) return null;
+        if (obj[key] is JsonValue v && v.TryGetValue<double>(out var d)) return d;
+        if (double.TryParse(obj[key]!.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var pd)) return pd;
+        return null;
+    }
+
+    private static List<string> ParseTokensArg(JsonNode? node)
+    {
+        if (node is JsonArray arr)
+            return arr.Select(x => x?.GetValue<string>()?.Trim() ?? "").Where(s => !string.IsNullOrEmpty(s)).ToList();
+        if (node != null)
+            return KeyCodeMap.ParseStringChordToTokens(node.ToString());
+        return new();
+    }
+
+    private static List<string> ParseStringArray(JsonNode? node)
+    {
+        if (node is JsonArray arr)
+            return arr.Select(x => x?.GetValue<string>()?.Trim() ?? "").Where(s => !string.IsNullOrEmpty(s)).ToList();
+        return new();
+    }
+
+    private static ushort? ParseHexKeycode(string raw)
+    {
+        string s = raw.Trim();
+        if (s.StartsWith("0x", StringComparison.OrdinalIgnoreCase) &&
+            ushort.TryParse(s[2..], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out ushort hv))
+            return hv;
+        if (ushort.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out ushort dv))
+            return dv;
+        return null;
+    }
+}

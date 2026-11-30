@@ -1,0 +1,681 @@
+import AppKit
+import Foundation
+
+/// Real Two-Way Shortcut Rebinding Engine:
+/// Applies shortcut edits directly to the underlying macOS app / config backend (with automatic backup + validation)
+/// instead of only updating KeySight's display overlay!
+public final class ShortcutRebindEngine: Sendable {
+    public enum RebindBackend: Equatable, Sendable {
+        case nsUserKeyEquivalent(bundleID: String, menuTitle: String)
+        case spacemanTOML(command: String, defaultChord: String)
+        case hammerspoonLua(functionName: String, oldKey: String)
+        case hexSettingsJSON(jsonKey: String)
+        case ghosttyConfig(action: String)
+        case antigravityCLIJSON(command: String)
+        case vsCodeKeybindingsJSON(appFolder: String, command: String)
+        case keySightOverlayOnly(openSettingsHint: String?)
+
+        public var summaryLabel: String {
+            switch self {
+            case .nsUserKeyEquivalent(let bid, let title):
+                return "Writes real macOS shortcut (NSUserKeyEquivalents) for “\(title)” in \(bid)"
+            case .spacemanTOML(let cmd, _):
+                return "Writes real [shortcuts.bindings] for \(cmd) into Spaceman config.toml (validated)"
+            case .hammerspoonLua(let fn, _):
+                return "Updates ~/.hammerspoon/init.lua for \(fn)() and hot-reloads Hammerspoon"
+            case .hexSettingsJSON(let key):
+                return "Updates real Hex hotkey (\(key)) in hex/settings.json"
+            case .ghosttyConfig(let act):
+                return "Updates real Ghostty keybind (\(act)) in ~/.config/ghostty/config"
+            case .antigravityCLIJSON(let cmd):
+                return "Writes real CLI override (\(cmd)) in ~/.gemini/antigravity-cli/keybindings.json"
+            case .vsCodeKeybindingsJSON(let folder, let cmd):
+                return "Updates real \(cmd) in \(folder) keybindings.json"
+            case .keySightOverlayOnly(let hint):
+                return hint ?? "Updates KeySight display override (app manages its own internal keymap)"
+            }
+        }
+
+        public var isRealSystemWrite: Bool {
+            if case .keySightOverlayOnly = self { return false }
+            return true
+        }
+    }
+
+    public init() {}
+
+    /// Determine which real system/app config backend owns this shortcut.
+    public func backend(for item: ShortcutItem) -> RebindBackend {
+        // 1. Live AX Menu item or curated item with an attached menuPath -> native NSUserKeyEquivalents!
+        if let menuPath = item.menuPath, let leafTitle = menuPath.last, !leafTitle.isEmpty,
+           !item.appID.hasPrefix("layer.") {
+            return .nsUserKeyEquivalent(bundleID: item.appID, menuTitle: leafTitle)
+        }
+
+        // 2. Spaceman actions -> Spaceman config.toml [shortcuts.bindings]
+        let spacemanMap: [String: (String, String)] = [
+            "sm.back_and_forth": ("back-and-forth", "alt+tab"),
+            "sm.focus_left": ("focus left", "alt+h"),
+            "sm.focus_down": ("focus down", "alt+j"),
+            "sm.focus_up": ("focus up", "alt+k"),
+            "sm.focus_right": ("focus right", "alt+l"),
+            "sm.cycle_window": ("focus next", "alt+`"),
+            "sm.move_tile_left": ("move-direction left", "alt+shift+h"),
+            "sm.move_tile_down": ("move-direction down", "alt+shift+j"),
+            "sm.move_tile_up": ("move-direction up", "alt+shift+k"),
+            "sm.move_tile_right": ("move-direction right", "alt+shift+l"),
+            "sm.flip_split": ("layout", "alt+/"),
+            "sm.shrink_tile": ("resize shrink", "alt+-"),
+            "sm.grow_tile": ("resize grow", "alt+="),
+            "sm.fullscreen_layout": ("fullscreen", "alt+shift+f"),
+            "sm.toggle_float": ("float", "alt+shift+space"),
+            "sm.balance_layout": ("balance", "alt+shift+b"),
+            "sm.move_workspace_display": ("move-workspace next", "alt+shift+m")
+        ]
+        if let pair = spacemanMap[item.id] {
+            return .spacemanTOML(command: pair.0, defaultChord: pair.1)
+        }
+
+        // 3. Hammerspoon init.lua bindings
+        let hsMap: [String: (String, String)] = [
+            "hs.chrome_zerobar": ("toggleChromeZeroBar", "B"),
+            "hs.chrome_split":   ("toggleChromeSplitView", "S"),
+            "hs.omni_toggle":    ("startOmniCapture", "O"),
+            "hs.pixel_flex":     ("launchPixelFlexDisplay", "M"),
+            "hs.pixel_mirror":   ("launchPixelFullMirror", "F"),
+            "hs.airpods_mac":    ("claimAirPodsOnMac", "A"),
+            "hs.airpods_pixel":  ("handoffAirPodsToPixel", "P"),
+            "hs.adb_kill":       ("pixelADBKillSwitch", "K"),
+            "hs.sonos_toggle":   ("sonosBeamToggle", "T"),
+            "hs.sonos_vol_up":   ("sonosBeamVolume", "]"),
+            "hs.sonos_vol_down": ("sonosBeamVolume", "["),
+            "hs.sonos_mute":     ("sonosBeamMuteToggle", "\\")
+        ]
+        if let pair = hsMap[item.id] {
+            return .hammerspoonLua(functionName: pair.0, oldKey: pair.1)
+        }
+
+        // 4. Hex settings.json
+        let hexMap: [String: String] = [
+            "hex.paste_last": "paste_last_hotkey",
+            "hex.capture":    "capture.hotkey",
+            "hex.dictate_f19": "second_dictation_hotkey"
+        ]
+        if let key = hexMap[item.id] {
+            return .hexSettingsJSON(jsonKey: key)
+        }
+
+        // 5. Ghostty live config bindings
+        if item.appID == "com.mitchellh.ghostty", item.id.hasPrefix("gh.live.") {
+            let action = String(item.id.dropFirst("gh.live.".count))
+            return .ghosttyConfig(action: action)
+        }
+
+        // 6. Antigravity & VS Code live keybindings.json
+        if item.id.hasPrefix("ide.live.") {
+            let folder = item.appID == "com.microsoft.VSCode" ? "Code" : "Antigravity"
+            return .vsCodeKeybindingsJSON(appFolder: folder, command: item.title)
+        }
+
+        // 7. Antigravity CLI keybindings.json
+        let cliMap: [String: String] = [
+            "cli.cycle_mode": "cli.cycle_mode",
+            "cli.submit_alternate": "prompt.submit_alternate",
+            "cli.cancel": "prompt.cancel",
+            "cli.toggle_trajectory": "view.toggle_trajectory",
+            "cli.review_artifact": "view.review_artifact",
+            "cli.jump_subagent": "subagent.jump_to_waiting",
+            "cli.approve_subagent": "subagent.approve_fast",
+            "cli.swarm_board": "swarm.board",
+            "cli.open_editor": "edit.open_editor",
+            "cli.paste": "edit.paste"
+        ]
+        if let cmd = cliMap[item.id] {
+            return .antigravityCLIJSON(command: cmd)
+        }
+
+        // 8. Chrome curated items that use NSUserKeyEquivalents
+        if item.id == "chr.split_view" {
+            return .nsUserKeyEquivalent(bundleID: "com.google.Chrome", menuTitle: "Add Tab to New Split View")
+        }
+        if item.id == "chr.vertical_tabs" {
+            return .nsUserKeyEquivalent(bundleID: "com.google.Chrome", menuTitle: "Show Tabs Vertically")
+        }
+        if item.id == "chr.task_manager" {
+            return .nsUserKeyEquivalent(bundleID: "com.google.Chrome", menuTitle: "Task Manager")
+        }
+
+        // 9. Internal-only apps — provide helpful settings hint
+        if item.appID == "com.google.antigravity" || item.appID == "com.microsoft.VSCode" {
+            return .keySightOverlayOnly(openSettingsHint: "Updates KeySight display; also change in \(item.appName) via ⌘K ⌘S (or bind to a Keychron Q12 HE key!).")
+        }
+        if item.appID == "layer.raycast" {
+            return .keySightOverlayOnly(openSettingsHint: "Updates KeySight display; edit live inside Raycast Settings (⌘, → Extensions / Hyper Key).")
+        }
+        return .keySightOverlayOnly(openSettingsHint: nil)
+    }
+
+    // MARK: - Apply Real Rebind
+
+    public func applyRealRebind(item: ShortcutItem, newTokens: [String]) -> Result<String, Error> {
+        let target = backend(for: item)
+        switch target {
+        case .nsUserKeyEquivalent(let bundleID, let menuTitle):
+            return writeNSUserKeyEquivalent(bundleID: bundleID, menuTitle: menuTitle, tokens: newTokens)
+        case .spacemanTOML(let command, let defaultChord):
+            return writeSpacemanBinding(command: command, defaultChord: defaultChord, tokens: newTokens)
+        case .hammerspoonLua(let fnName, let oldKey):
+            return writeHammerspoonBinding(functionName: fnName, oldKey: oldKey, currentTokens: item.tokens, tokens: newTokens)
+        case .hexSettingsJSON(let jsonKey):
+            return writeHexSetting(jsonKey: jsonKey, tokens: newTokens)
+        case .ghosttyConfig(let action):
+            return writeGhosttyBinding(action: action, tokens: newTokens)
+        case .antigravityCLIJSON(let command):
+            return writeAntigravityCLIBinding(command: command, tokens: newTokens)
+        case .vsCodeKeybindingsJSON(let appFolder, let command):
+            return writeVsCodeKeybinding(appFolder: appFolder, command: command, tokens: newTokens)
+        case .keySightOverlayOnly:
+            return .success("Saved in KeySight overlay.")
+        }
+    }
+
+    public func resetRealRebind(item: ShortcutItem) -> Result<String, Error> {
+        switch backend(for: item) {
+        case .nsUserKeyEquivalent(let bundleID, let menuTitle):
+            return removeNSUserKeyEquivalent(bundleID: bundleID, menuTitle: menuTitle)
+        case .antigravityCLIJSON(let command):
+            return removeAntigravityCLIBinding(command: command)
+        case .spacemanTOML(let command, let defaultChord):
+            return removeSpacemanBinding(command: command, defaultChord: defaultChord)
+        case .vsCodeKeybindingsJSON(let appFolder, let command):
+            return removeVsCodeKeybinding(appFolder: appFolder, command: command)
+        default:
+            return .success("Reset KeySight override.")
+        }
+    }
+
+    // MARK: - Backend 1: macOS NSUserKeyEquivalents
+
+    private func writeNSUserKeyEquivalent(bundleID: String, menuTitle: String, tokens: [String]) -> Result<String, Error> {
+        guard let encoded = encodeNSUserKeyEquivalent(tokens) else {
+            return .failure(RebindError.invalidChord("Chord must contain a single key (e.g. ⌥ ⌘ S)."))
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
+        proc.arguments = ["write", bundleID, "NSUserKeyEquivalents", "-dict-add", menuTitle, encoded]
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            guard proc.terminationStatus == 0 else {
+                return .failure(RebindError.commandFailed("defaults write failed (exit \(proc.terminationStatus))."))
+            }
+            return .success("Applied \(tokens.joined(separator: " ")) to “\(menuTitle)” in \(bundleID) (reopen app if menu doesn't refresh immediately).")
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private func removeNSUserKeyEquivalent(bundleID: String, menuTitle: String) -> Result<String, Error> {
+        let plistPath = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Preferences/\(bundleID).plist")
+        guard let data = try? Data(contentsOf: plistPath),
+              var dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              var equivs = dict["NSUserKeyEquivalents"] as? [String: String] else {
+            return .success("No custom NSUserKeyEquivalents to remove.")
+        }
+        equivs.removeValue(forKey: menuTitle)
+        dict["NSUserKeyEquivalents"] = equivs
+        if let out = try? PropertyListSerialization.data(fromPropertyList: dict, format: .binary, options: 0) {
+            try? out.write(to: plistPath, options: .atomic)
+        }
+        return .success("Removed custom macOS menu binding for “\(menuTitle)”.")
+    }
+
+    public func encodeNSUserKeyEquivalent(_ tokens: [String]) -> String? {
+        guard let chord = KeyCodeMap.parseChords(from: tokens).first else { return nil }
+        var prefix = ""
+        if chord.modifiers.contains(.control) { prefix += "^" }
+        if chord.modifiers.contains(.option)  { prefix += "~" }
+        if chord.modifiers.contains(.shift)   { prefix += "$" }
+        if chord.modifiers.contains(.command) { prefix += "@" }
+
+        let keyChar: String
+        switch chord.key {
+        case "Enter": keyChar = "\r"
+        case "Tab":   keyChar = "\t"
+        case "Space": keyChar = " "
+        case "Esc":   keyChar = "\u{1B}"
+        case "⌫":     keyChar = "\u{08}"
+        case "↑":     keyChar = "\u{F700}"
+        case "↓":     keyChar = "\u{F701}"
+        case "←":     keyChar = "\u{F702}"
+        case "→":     keyChar = "\u{F703}"
+        default:
+            if chord.key.count == 1 {
+                keyChar = chord.key.lowercased()
+            } else {
+                return nil
+            }
+        }
+        return prefix + keyChar
+    }
+
+    // MARK: - Backend 2: Spaceman config.toml (Section-Aware + Validated via `spaceman config check`)
+
+    private func writeSpacemanBinding(command: String, defaultChord: String, tokens: [String]) -> Result<String, Error> {
+        guard let chord = KeyCodeMap.parseChords(from: tokens).first else {
+            return .failure(RebindError.invalidChord("Provide a single key chord for Spaceman."))
+        }
+        var parts: [String] = []
+        if chord.modifiers.contains(.control) { parts.append("ctrl") }
+        if chord.modifiers.contains(.option)  { parts.append("alt") }
+        if chord.modifiers.contains(.shift)   { parts.append("shift") }
+        if chord.modifiers.contains(.command) { parts.append("cmd") }
+        parts.append(chord.key.lowercased())
+        let spacemanChord = parts.joined(separator: "+")
+
+        let cfgURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Spaceman/config.toml")
+        guard let original = try? String(contentsOf: cfgURL, encoding: .utf8) else {
+            return .failure(RebindError.fileMissing(cfgURL.path))
+        }
+
+        // Section-aware TOML update inside [shortcuts.bindings] (never appends under [[rules]]!)
+        var lines = original.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        var secIdx = lines.firstIndex { $0.trimmingCharacters(in: .whitespaces).lowercased() == "[shortcuts.bindings]" }
+        if secIdx == nil {
+            lines.append("")
+            lines.append("[shortcuts.bindings]")
+            secIdx = lines.count - 1
+        }
+        let sIdx = secIdx!
+        var secEnd = lines.count
+        for i in (sIdx + 1)..<lines.count {
+            let t = lines[i].trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("[") && t.hasSuffix("]") {
+                secEnd = i
+                break
+            }
+        }
+
+        // Remove stale lines for the same command, new chord, or default chord
+        var i = secEnd - 1
+        while i > sIdx {
+            let t = lines[i].trimmingCharacters(in: .whitespaces)
+            if !t.hasPrefix("#"), let eq = t.firstIndex(of: "=") {
+                let lk = String(t[..<eq]).trimmingCharacters(in: CharacterSet(charactersIn: "\" ")).lowercased()
+                let lv = String(t[t.index(after: eq)...]).trimmingCharacters(in: CharacterSet(charactersIn: "\" ")).lowercased()
+                if lv == command.lowercased() || lk == spacemanChord.lowercased()
+                    || (!defaultChord.isEmpty && lk == defaultChord.lowercased()) {
+                    lines.remove(at: i)
+                    secEnd -= 1
+                }
+            }
+            i -= 1
+        }
+
+        if !defaultChord.isEmpty && defaultChord.lowercased() != spacemanChord.lowercased() {
+            lines.insert("\"\(defaultChord)\" = \"none\"", at: secEnd)
+            secEnd += 1
+        }
+        lines.insert("\"\(spacemanChord)\" = \"\(command)\"", at: secEnd)
+        let updated = lines.joined(separator: "\n")
+
+        let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("spaceman-check-\(UUID().uuidString).toml")
+        do {
+            try updated.write(to: tmpURL, atomically: true, encoding: .utf8)
+            defer { try? FileManager.default.removeItem(at: tmpURL) }
+
+            let spacemanBin = "/opt/homebrew/bin/spaceman"
+            if FileManager.default.isExecutableFile(atPath: spacemanBin) {
+                let check = Process()
+                check.executableURL = URL(fileURLWithPath: spacemanBin)
+                check.arguments = ["config", "check", tmpURL.path]
+                let errPipe = Pipe()
+                check.standardError = errPipe
+                try check.run()
+                check.waitUntilExit()
+                guard check.terminationStatus == 0 else {
+                    let errTxt = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "validation error"
+                    return .failure(RebindError.validationFailed("Spaceman rejected config: \(errTxt.trimmingCharacters(in: .whitespacesAndNewlines))"))
+                }
+            }
+
+            let bakURL = cfgURL.appendingPathExtension("keysight.bak")
+            try? original.write(to: bakURL, atomically: true, encoding: .utf8)
+            try updated.write(to: cfgURL, atomically: true, encoding: .utf8)
+            return .success("Updated Spaceman config.toml (\(spacemanChord) → \(command)).")
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private func removeSpacemanBinding(command: String, defaultChord: String) -> Result<String, Error> {
+        let cfgURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Spaceman/config.toml")
+        guard let original = try? String(contentsOf: cfgURL, encoding: .utf8) else {
+            return .success("No Spaceman config override to remove.")
+        }
+        var lines = original.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        guard let sIdx = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces).lowercased() == "[shortcuts.bindings]" }) else {
+            return .success("No Spaceman [shortcuts.bindings] override to remove.")
+        }
+        var secEnd = lines.count
+        for i in (sIdx + 1)..<lines.count {
+            let t = lines[i].trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("[") && t.hasSuffix("]") { secEnd = i; break }
+        }
+        var i = secEnd - 1
+        while i > sIdx {
+            let t = lines[i].trimmingCharacters(in: .whitespaces)
+            if !t.hasPrefix("#"), let eq = t.firstIndex(of: "=") {
+                let lk = String(t[..<eq]).trimmingCharacters(in: CharacterSet(charactersIn: "\" ")).lowercased()
+                let lv = String(t[t.index(after: eq)...]).trimmingCharacters(in: CharacterSet(charactersIn: "\" ")).lowercased()
+                if lv == command.lowercased() || (!defaultChord.isEmpty && lk == defaultChord.lowercased() && lv == "none") {
+                    lines.remove(at: i)
+                }
+            }
+            i -= 1
+        }
+        try? lines.joined(separator: "\n").write(to: cfgURL, atomically: true, encoding: .utf8)
+        return .success("Restored default Spaceman binding for \(command).")
+    }
+
+    // MARK: - Backend 3: Hammerspoon ~/.hammerspoon/init.lua + Live Reload
+
+    private func writeHammerspoonBinding(functionName: String, oldKey: String, currentTokens: [String], tokens: [String]) -> Result<String, Error> {
+        guard let chord = KeyCodeMap.parseChords(from: tokens).first else {
+            return .failure(RebindError.invalidChord("Provide a valid single-chord binding for Hammerspoon."))
+        }
+        let path = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".hammerspoon/init.lua")
+        guard let original = try? String(contentsOf: path, encoding: .utf8) else {
+            return .failure(RebindError.fileMissing(path.path))
+        }
+
+        var luaMods: [String] = []
+        if chord.modifiers.contains(.control) { luaMods.append("\"ctrl\"") }
+        if chord.modifiers.contains(.option)  { luaMods.append("\"alt\"") }
+        if chord.modifiers.contains(.shift)   { luaMods.append("\"shift\"") }
+        if chord.modifiers.contains(.command) { luaMods.append("\"cmd\"") }
+        let modExpr = (chord.modifiers == .hyper3) ? "hyper" : "{ \(luaMods.joined(separator: ", ")) }"
+        let escapedKey = chord.key == "\\" ? "\\\\" : chord.key
+
+        // Disambiguate functions shared across multiple keys (e.g. sonosBeamVolume for "]" vs "[")
+        let activeKey = KeyCodeMap.parseChords(from: currentTokens).first?.key ?? oldKey
+        let matchKeys = Set([oldKey, activeKey, oldKey == "\\" ? "\\\\" : oldKey, activeKey == "\\" ? "\\\\" : activeKey])
+
+        let lines = original.components(separatedBy: "\n")
+        var replaced = false
+        let newLines = lines.map { line -> String in
+            guard !replaced else { return line }
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if !trimmed.hasPrefix("--") && trimmed.contains("hs.hotkey.bind(") && trimmed.contains(functionName) {
+                let matchesKey = matchKeys.contains { k in
+                    trimmed.contains("\"\(k)\"") || trimmed.contains("'\(k)'")
+                }
+                // Match specific key when present; fall back if unique function
+                let isSharedFn = (functionName == "sonosBeamVolume")
+                if matchesKey || !isSharedFn {
+                    if let fnRange = line.range(of: "function()") {
+                        replaced = true
+                        let tail = String(line[fnRange.lowerBound...])
+                        return "hs.hotkey.bind(\(modExpr), \"\(escapedKey)\", \(tail)"
+                    }
+                }
+            }
+            return line
+        }
+
+        guard replaced else {
+            return .failure(RebindError.validationFailed("Could not locate active hs.hotkey.bind line for \(functionName)() [\(activeKey)] in ~/.hammerspoon/init.lua."))
+        }
+
+        do {
+            let bak = path.appendingPathExtension("keysight.bak")
+            try? original.write(to: bak, atomically: true, encoding: .utf8)
+            try newLines.joined(separator: "\n").write(to: path, atomically: true, encoding: .utf8)
+
+            // Trigger Hammerspoon live reload cleanly
+            if FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/hs") {
+                let hs = Process()
+                hs.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/hs")
+                hs.arguments = ["-c", "hs.reload()"]
+                try? hs.run()
+            }
+            return .success("Updated ~/.hammerspoon/init.lua for \(functionName)() → \(tokens.joined(separator: " ")) and reloaded Hammerspoon.")
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    // MARK: - Backend 4: Hex settings.json
+
+    private func writeHexSetting(jsonKey: String, tokens: [String]) -> Result<String, Error> {
+        guard let chord = KeyCodeMap.parseChords(from: tokens).first,
+              let code = chord.keyCode else {
+            return .failure(RebindError.invalidChord("Provide a valid chord for Hex."))
+        }
+        let path = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/hex/settings.json")
+        guard let data = try? Data(contentsOf: path),
+              var root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return .failure(RebindError.fileMissing(path.path))
+        }
+
+        var keysArr: [[String: Any]] = []
+        if chord.modifiers.contains(.control) { keysArr.append(["modifier": "control", "side": "any"]) }
+        if chord.modifiers.contains(.option)  { keysArr.append(["modifier": "option", "side": "any"]) }
+        if chord.modifiers.contains(.shift)   { keysArr.append(["modifier": "shift", "side": "any"]) }
+        if chord.modifiers.contains(.command) { keysArr.append(["modifier": "command", "side": "any"]) }
+        keysArr.append(["code": Int(code), "label": chord.key])
+        let hkObj: [String: Any] = ["keys": keysArr]
+
+        if jsonKey == "capture.hotkey" {
+            var cap = (root["capture"] as? [String: Any]) ?? [:]
+            cap["hotkey"] = hkObj
+            root["capture"] = cap
+        } else {
+            root[jsonKey] = hkObj
+        }
+
+        do {
+            try? data.write(to: path.appendingPathExtension("keysight.bak"), options: .atomic)
+            let out = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
+            try out.write(to: path, options: .atomic)
+            return .success("Updated Hex \(jsonKey) → \(tokens.joined(separator: " ")) in settings.json.")
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    // MARK: - Backend 5: Ghostty config (In-place dedup + backup)
+
+    private func writeGhosttyBinding(action: String, tokens: [String]) -> Result<String, Error> {
+        guard let chord = KeyCodeMap.parseChords(from: tokens).first else {
+            return .failure(RebindError.invalidChord("Provide a valid chord for Ghostty."))
+        }
+        let path = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/ghostty/config")
+        var parts: [String] = []
+        if chord.modifiers.contains(.command) { parts.append("super") }
+        if chord.modifiers.contains(.control) { parts.append("ctrl") }
+        if chord.modifiers.contains(.option)  { parts.append("alt") }
+        if chord.modifiers.contains(.shift)   { parts.append("shift") }
+        parts.append(chord.key.lowercased())
+        let newLine = "keybind = \(parts.joined(separator: "+"))=\(action)"
+
+        let existing = (try? String(contentsOf: path, encoding: .utf8)) ?? ""
+        var lines = existing.components(separatedBy: "\n")
+        var replaced = false
+        for i in 0..<lines.count {
+            let t = lines[i].trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("keybind") && t.hasSuffix("=\(action)") {
+                lines[i] = newLine
+                replaced = true
+                break
+            }
+        }
+        if !replaced { lines.append(newLine) }
+        let updated = lines.joined(separator: "\n")
+        do {
+            try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if !existing.isEmpty { try? existing.write(to: path.appendingPathExtension("keysight.bak"), atomically: true, encoding: .utf8) }
+            try updated.write(to: path, atomically: true, encoding: .utf8)
+            return .success("Updated \(newLine) in ~/.config/ghostty/config (press ⌘⇧, in Ghostty to reload).")
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    // MARK: - Backend 6: Antigravity / VS Code keybindings.json (macOS parity!)
+
+    private func writeVsCodeKeybinding(appFolder: String, command: String, tokens: [String]) -> Result<String, Error> {
+        guard let chord = KeyCodeMap.parseChords(from: tokens).first else {
+            return .failure(RebindError.invalidChord("Provide a valid single chord for \(appFolder)."))
+        }
+        var parts: [String] = []
+        if chord.modifiers.contains(.control) { parts.append("ctrl") }
+        if chord.modifiers.contains(.option)  { parts.append("alt") }
+        if chord.modifiers.contains(.shift)   { parts.append("shift") }
+        if chord.modifiers.contains(.command) { parts.append("cmd") }
+        parts.append(chord.key.lowercased())
+        let formatted = parts.joined(separator: "+")
+
+        let path = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/\(appFolder)/User/keybindings.json")
+        var arr: [[String: Any]] = []
+        if let raw = try? String(contentsOf: path, encoding: .utf8) {
+            try? raw.write(to: path.appendingPathExtension("keysight.bak"), atomically: true, encoding: .utf8)
+            let stripped = raw.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }.joined(separator: "\n")
+            if let d = stripped.data(using: .utf8),
+               let parsed = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] {
+                arr = parsed
+            }
+        }
+        var updated = false
+        for i in 0..<arr.count {
+            if (arr[i]["command"] as? String) == command {
+                arr[i]["key"] = formatted
+                updated = true
+                break
+            }
+        }
+        if !updated {
+            arr.append(["key": formatted, "command": command])
+        }
+        do {
+            try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let out = try JSONSerialization.data(withJSONObject: arr, options: [.prettyPrinted, .sortedKeys])
+            try out.write(to: path, options: .atomic)
+            return .success("Updated \(command) → \(formatted) in \(appFolder) keybindings.json.")
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private func removeVsCodeKeybinding(appFolder: String, command: String) -> Result<String, Error> {
+        let path = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/\(appFolder)/User/keybindings.json")
+        guard let raw = try? String(contentsOf: path, encoding: .utf8) else {
+            return .success("No \(appFolder) keybinding override to remove.")
+        }
+        let stripped = raw.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }.joined(separator: "\n")
+        guard let d = stripped.data(using: .utf8),
+              var arr = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] else {
+            return .success("No \(appFolder) keybinding override to remove.")
+        }
+        arr.removeAll { ($0["command"] as? String) == command }
+        if let out = try? JSONSerialization.data(withJSONObject: arr, options: [.prettyPrinted, .sortedKeys]) {
+            try? out.write(to: path, options: .atomic)
+        }
+        return .success("Removed custom \(appFolder) binding for \(command).")
+    }
+
+    // MARK: - Backend 7: Antigravity CLI keybindings.json
+
+    private func writeAntigravityCLIBinding(command: String, tokens: [String]) -> Result<String, Error> {
+        guard let chord = KeyCodeMap.parseChords(from: tokens).first else {
+            return .failure(RebindError.invalidChord("Provide a valid chord for Antigravity CLI."))
+        }
+        var parts: [String] = []
+        if chord.modifiers.contains(.control) { parts.append("ctrl") }
+        if chord.modifiers.contains(.option)  { parts.append("alt") }
+        if chord.modifiers.contains(.shift)   { parts.append("shift") }
+        if chord.modifiers.contains(.command) { parts.append("cmd") }
+        parts.append(chord.key.lowercased())
+
+        let path = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/antigravity-cli/keybindings.json")
+        var dict: [String: [String]] = [:]
+        if let data = try? Data(contentsOf: path),
+           let loaded = try? JSONSerialization.jsonObject(with: data) as? [String: [String]] {
+            dict = loaded
+        }
+        dict[command] = [parts.joined(separator: "+")]
+        do {
+            try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let out = try JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys])
+            try out.write(to: path, options: .atomic)
+            return .success("Saved \(command) → \(parts.joined(separator: "+")) in ~/.gemini/antigravity-cli/keybindings.json.")
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private func removeAntigravityCLIBinding(command: String) -> Result<String, Error> {
+        let path = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/antigravity-cli/keybindings.json")
+        guard let data = try? Data(contentsOf: path),
+              var dict = try? JSONSerialization.jsonObject(with: data) as? [String: [String]] else {
+            return .success("No CLI override to remove.")
+        }
+        dict.removeValue(forKey: command)
+        if let out = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]) {
+            try? out.write(to: path, options: .atomic)
+        }
+        return .success("Reset Antigravity CLI binding for \(command).")
+    }
+
+    // MARK: - Open Native App Shortcut Settings Helpers
+
+    public func openExternalShortcutSettings(for appID: String) {
+        switch appID {
+        case "layer.spaceman", "anomaly.spaceman":
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/spaceman")
+            p.arguments = ["open", "shortcuts"]
+            try? p.run()
+        case "layer.keychron":
+            openKeychronLauncher()
+        case "layer.macos":
+            if let u = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") {
+                NSWorkspace.shared.open(u)
+            }
+        default:
+            if let u = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") {
+                NSWorkspace.shared.open(u)
+            }
+        }
+    }
+
+    public func openKeychronLauncher() {
+        let pwa = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Applications/Chrome Apps.localized/Keychron Launcher.app")
+        if FileManager.default.fileExists(atPath: pwa.path) {
+            NSWorkspace.shared.open(pwa)
+        } else if let u = URL(string: "https://launcher.keychron.com") {
+            NSWorkspace.shared.open(u)
+        }
+    }
+
+    public enum RebindError: LocalizedError {
+        case invalidChord(String)
+        case fileMissing(String)
+        case validationFailed(String)
+        case commandFailed(String)
+
+        public var errorDescription: String? {
+            switch self {
+            case .invalidChord(let m), .validationFailed(let m), .commandFailed(let m): return m
+            case .fileMissing(let p): return "Config file not found: \(p)"
+            }
+        }
+    }
+}

@@ -1,0 +1,60 @@
+# KeySight — Native macOS Shortcut Overlay, Auditor, Trainer & MCP Server
+
+**KeySight** (`us.thisness.keysight`) is a 100% native Swift / AppKit / SwiftUI macOS menu-bar shortcut overlay, live `AXMenuBar` scraper, SM-2 muscle-memory trainer, Keychron Q12 HE USB Raw HID studio, and **embedded Streamable HTTP MCP / REST / OpenAPI 3.1 / SSE AI-agent server** (`http://127.0.0.1:18430/mcp`).
+
+## Zero-Conflict Triggers
+
+| Trigger | Action | Notes |
+| --- | --- | --- |
+| **Hold Left `⌘` (0.55s)** | Instant Context Overlay Peek | Strictly Left `⌘` — Right `⌘` push-to-talk tools remain untouched. Tap `Space` to pin open; release to dismiss. |
+| **Hold Left `⌥` (0.65s)** | Instant Spaceman / Option Peek | Strictly Left `⌥` — Right `⌥` dictation triggers remain untouched. |
+| **`⌃ ⌥ ⌘ /`** | Toggle Pinned Interactive HUD | Works everywhere (even without Accessibility). Instant fuzzy search across all apps, features & live menus. |
+| **`⌃ ⌥ ⌘ L`** | Interactive Live Trainer Arena | Safe physical keypress practice, 4-Choice Quiz (`1`–`4`/`Enter`), 8 Guided App Tours & SM-2 Weak-Spot Dashboard. |
+| **`⌃ ⌥ ⌘ X`** | Spatial X-Ray On-UI Badges | Floats shortcut keycaps directly over visible toolbar/window buttons in the frontmost app. |
+| **`⌃ ⌥ ⌘ H`** | Always-On Pinned Practice Strip | Whisper-thin floating bar of your pinned shortcuts (supports click-through mode). |
+| **`⌃ ⌥ ⌘ G`** | Keychron Q12 HE Firmware Studio | Direct USB Raw HID (`0xFF60/0x61`, VIA v12) live keymap/knob/macro/raw-hex flasher & cross-OS JSON backup/restore. |
+
+## Live Synced Sources & Audit Engine
+
+KeySight automatically reads and merges **308 curated shortcuts across 34 app & system profiles** plus live data from:
+- **Live macOS `AXMenuBar` scraping** for **any** focused app on macOS with **1-click `AXPress` execution**
+- `~/.config/keysight/{config.json, custom_shortcuts.json, trainer_stats.json, keychron_profiles.json}`
+- `~/Library/Application Support/Spaceman/config.toml` (live workspace routing rules, custom modifier/shortcuts, Labs scratchpad)
+- `~/.hammerspoon/init.lua` (any `hs.hotkey.bind` user hotkeys)
+- `~/Library/Application Support/hex/settings.json`
+- `~/Library/Preferences/com.interversehq.InstantSpaceSwitcher.cmdtab.plist`
+- `~/.config/ghostty/config` & `~/.tmux.conf`
+- Antigravity / VS Code / Antigravity CLI `keybindings.json`
+- Google Chrome installed extension commands (`Preferences` + `_locales`)
+- `NSUserKeyEquivalents` across app preference domains
+- `~/Library/Preferences/com.apple.symbolichotkeys.plist`
+- **Cross-Layer Conflict & Occupancy Audit** (`Audit & Conflicts` HUD scope + `keysight audit`)
+
+## Embedded AI Agent / MCP Server (`:18430`)
+
+When `KeySight.app` is running, it exposes a loopback-only (`127.0.0.1:18430`) **Streamable HTTP MCP** server (`POST /mcp`), **OpenAPI 3.1** schema (`GET /openapi.json`), **Agent Manifest** (`GET /.well-known/agent.json`), **REST API v1** (`GET /api/v1/status`, `POST /api/v1/tool/<name>`), and live **SSE stream** (`GET /api/v1/events`) with 10 read/write tools, 4 resources, and 3 prompts. See [../../mcp/README.md](../../mcp/README.md) for client configuration.
+
+## CLI Companion (`~/.local/bin/keysight`)
+
+```bash
+keysight toggle            # Toggle Context HUD Overlay
+keysight search "sleep"    # Open HUD pre-filtered to sleep/lock commands
+keysight train             # Open Interactive Live Keypress Trainer Arena
+keysight quiz              # Open 4-Choice Speed Quiz
+keysight tours             # Open Guided App Tours
+keysight xray              # Toggle Spatial X-Ray On-UI Badges
+keysight strip             # Toggle Pinned Practice Strip
+keysight keychron          # Open Keychron Q12 HE Live Firmware Studio
+keysight audit             # Print live cross-layer shortcut conflict audit
+keysight conflicts         # Open Audit & Conflicts HUD view
+keysight status            # Inspect live accessibility, Q12 HE, conflicts & mastery status JSON
+keysight mcp-config        # Print MCP JSON client config for http://127.0.0.1:18430/mcp
+```
+
+## Build & Self-Test
+
+```bash
+cd macos/KeySight
+./build.sh
+/Applications/KeySight.app/Contents/MacOS/KeySight --self-test
+```

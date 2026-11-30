@@ -1,0 +1,230 @@
+# KeySight — Cross-OS Native Shortcut Overlay, Auditor, Trainer & Keychron Studio (v1.2.0)
+
+[![Release](https://img.shields.io/github/v/release/mischa-thisness/keysight?style=flat-square)](https://github.com/mischa-thisness/keysight/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
+[![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%2011%20%7C%20Linux%20MCP-222222?style=flat-square)](#quick-start)
+[![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20Stdio-6E56CF?style=flat-square)](#ai-agent--mcp-integration)
+[![Zero Cloud](https://img.shields.io/badge/Cloud-Zero%20Cloud%20Local-16A34A?style=flat-square)](#security-model)
+
+Zero-cloud, ultra-responsive cross-platform keyboard shortcut HUD overlay, live menu & UI Automation scraper, cross-layer conflict auditor, SM-2 muscle-memory trainer, spatial X-Ray overlay, **Keychron Q12 HE USB Raw HID (VIA v12) studio**, and **native embedded MCP / REST / OpenAPI 3.1 / SSE AI-agent server** across **macOS** and **Windows 11**.
+
+[Highlights](#highlights) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Zero-Conflict Triggers](#zero-conflict-triggers) · [Quick Start](#quick-start) · [Configuration](#configuration-configkeysight) · [Security Model](#security-model) · [Repository Layout](#repository-layout) · [Documentation](#documentation)
+
+Licensed under the [MIT License](LICENSE).
+
+---
+
+## Highlights
+
+- **AI-Native / Full Read & Write MCP Controllability (Zero Dependencies):**
+  - **Embedded Streamable HTTP MCP (`http://127.0.0.1:18430/mcp`):** Built directly into both macOS `KeySight.app` (Swift) and Windows `KeySightWin.exe` (C#) — connect Antigravity, Cursor, Claude Code, Codex, VS Code, Windsurf, or OpenAI Agents with zero Python/Node runtime required.
+  - **Universal Stdio & Headless HTTP MCP:** Pure Python 3.9+ stdlib server (`mcp/keysight_mcp.py`, macOS/Windows/Linux, zero pip dependencies, supporting live proxy + full offline/standalone fallback + `--http` mode + isolated `--self-test`) PLUS native zero-Python `KeySightWin.exe --mcp` on Windows.
+  - **10 Intent-Shaped Read & Write Tools + 4 Live Resources + 3 Prompts:** Full agent control over live HUD overlays, cross-app shortcut search, conflict & occupancy auditing, custom shortcut CRUD/import/export, interactive SM-2 spaced-repetition drills, Keychron Q12 HE QMK/VIA layer profiles, config updates, and instant live config reloads.
+  - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time SSE stream, plus repo-root [llms.txt](llms.txt), [AGENTS.md](AGENTS.md), and portable [skills/keysight/SKILL.md](skills/keysight/SKILL.md).
+  - **Built-In Safety Guardrails:** Loopback-only (`127.0.0.1:18430`) default, browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, optional constant-time Bearer token auth (`agent_remote_token`), master kill switch (`agent_mcp_enabled`), automatic secret redaction, and opt-in hardware EEPROM flash guard (`agent_allow_hardware_flash`).
+
+- **Live Context HUD & Zero-Stutter Scraping (macOS `KeySight.app` + Windows `KeySightWin`):**
+  - **Instant Modifier-Hold Peek & Pinned Search HUD:** Hold Left `⌘` / Left `Ctrl` (`0.55s`) for active-app peek (tap `Space` to pin open), Hold Left `⌥` / Left `Alt` (`0.65s`) for global/tiling layers, or toggle full fuzzy search across every indexed app (`⌃⌥⌘/` / `Ctrl+Alt+Win+/`).
+  - **Live OS Menu & UI Automation Scraping:** Reads live `AXMenuBar` items on macOS (with 1-click `AXPress` execution) and Windows UI Automation ribbons/menus on Windows 11 (with `InvokePattern` execution), merged dynamically with 34 macOS profiles (308 curated shortcuts, 8 Guided Tours) and 29 Windows profiles (271 curated shortcuts, 9 Guided Tours).
+  - **Live Config Sync & Cross-Layer Conflict Auditor:** Automatically parses VS Code / Antigravity / Antigravity CLI `keybindings.json`, Chrome extensions, PowerToys, Raycast, Hex, Windows Terminal, SpaceWin / Spaceman `config.toml`, Ghostty, tmux, Hammerspoon `init.lua`, `NSUserKeyEquivalents`, macOS `SymbolicHotKeys`, and Windows `.lnk` binary HotKey headers — plus live Win32 `RegisterHotKey` occupancy probes and global/per-app collision detection.
+
+- **Interactive Muscle-Memory Trainer & Ambient Coaching:**
+  - **SM-2 Spaced Repetition Studio:** Safe keypress-capturing Live Trainer Arena (swallows dangerous chords while practicing), 4-Choice Speed Quiz (`1`–`4` & `Enter`), Guided App Tours, and Weak-Spot analytics.
+  - **Ambient Overlays:** Spatial X-Ray glowing keycap badges floated directly over active window controls, Mouse-to-Shortcut Coach (detects menu clicks that have faster hotkeys), Keystroke Echo pill, Live Modifier-Hold Chord Ribbon, and click-through Always-On Pinned Practice Strip.
+
+- **Keychron Q12 HE USB Raw HID (VIA v12) Firmware Studio:**
+  - Direct native USB Raw HID read/write (IOKit on macOS, Win32 SetupAPI/HidD on Windows; `VID 0x3434 / PID 0x0BC0`, Usage Page `0xFF60 / 0x0061`) with 8-layer visual matrix, rotary encoder CW/CCW programming, raw hex flashing, hardware macros `M0–M15`, automatic pre-flash EEPROM backups, readback verification, and cross-OS interchangeable backup JSON (macOS camelCase ↔ Windows PascalCase).
+
+---
+
+## AI Agent & MCP Integration
+
+Whenever `KeySight.app`, `KeySightWin.exe`, or `python3 mcp/keysight_mcp.py --http` is running, your shortcut catalog, conflict auditor, HUD overlay, SM-2 trainer, and Keychron QMK/VIA studio are immediately accessible over **Streamable HTTP MCP**, **stdio MCP**, or **REST + SSE**.
+
+### 1-Step MCP Connection
+
+**Option A — Embedded Streamable HTTP MCP (Recommended · Zero Dependencies):**
+Works with Antigravity, Cursor, Claude Code, Codex, Windsurf, and OpenAI Agents:
+```json
+{
+  "mcpServers": {
+    "keysight": {
+      "url": "http://127.0.0.1:18430/mcp"
+    }
+  }
+}
+```
+For **VS Code** (`.vscode/mcp.json`), use `"servers": { "keysight": { "type": "http", "url": "http://127.0.0.1:18430/mcp" } }`.
+
+**Option B — Stdio MCP (Claude Desktop / Offline Fallback / Zero-Python Windows):**
+- **Cross-platform Python 3.9+ stdlib** (proxies live `:18430/mcp`, with full real offline/config/catalog fallback):
+  ```json
+  { "mcpServers": { "keysight": { "command": "python3", "args": ["/path/to/keysight/mcp/keysight_mcp.py"] } } }
+  ```
+- **Windows native (zero Python):**
+  ```json
+  { "mcpServers": { "keysight": { "command": "C:\\path\\to\\KeySightWin.exe", "args": ["--mcp"] } } }
+  ```
+- **CLI Config Generators:** Run `python3 mcp/keysight_mcp.py --print-config [http|stdio|claude|cursor|antigravity|codex|vscode]`, `KeySightWin.exe --mcp-config [http|stdio|vscode]`, or `keysight mcp-config [http|stdio|vscode]`.
+
+### MCP Tools, Resources & Prompts
+
+| Tool | Read-Only | Controls |
+|---|---|---|
+| `keysight_status` | Yes | Active app/window, overlay visibility, catalog stats, live parsers, trainer summary, Keychron & MCP status |
+| `keysight_search_shortcuts` | Yes | Search shortcuts across apps, categories, chord/key combos, or natural-language action queries |
+| `keysight_list_apps` | Yes | List all indexed application profiles, global layers, running status & shortcut counts |
+| `keysight_audit_conflicts` | Yes | Detect duplicate/conflicting global & per-app bindings, shadowed combos & ergonomic defaults |
+| `keysight_overlay` | No | `show`, `hide`, `toggle`, `filter` live HUD overlay for any target app/scope/query, plus `xray` & `strip` |
+| `keysight_custom_shortcuts` | No | `list`, `upsert`, `delete`, `import`, `export` custom shortcuts in `~/.config/keysight/custom_shortcuts.json` |
+| `keysight_trainer` | No | Active-recall SM-2 spaced-repetition trainer (`stats`, `next_card`, `submit_answer`, `reset_deck`) |
+| `keysight_keychron` | No | Keychron Q12 HE / QMK/VIA layer studio (`status`, `list_layers`, `set_layer_binding`, `export_profile`) |
+| `keysight_config` | No | `get` (secrets redacted) and `set` preferences (`hotkey_toggle_hud`, `theme`, `overlay_opacity`, `agent_mcp_enabled`) |
+| `keysight_reload` | No | Immediately reload live config parsers, custom shortcuts, Keychron EEPROM & active app UI menus |
+
+- **4 Live Resources (`resources/read`):** `keysight://status`, `keysight://shortcuts`, `keysight://conflicts`, `keysight://config` *(secret tokens automatically redacted)*.
+- **3 Built-In Prompts (`prompts/get`):** `audit-my-shortcuts`, `learn-app-shortcuts`, `design-ergonomic-keymap`.
+
+### Local REST API v1, OpenAPI 3.1 & Real-Time SSE
+
+All tools are also exposed as standard JSON HTTP endpoints on `http://127.0.0.1:18430`:
+- **Discovery & Live Stream:** `GET /.well-known/agent.json`, `GET /openapi.json` (OpenAPI 3.1.0), `GET /api/v1/status`, `GET /api/v1/shortcuts`, `GET /api/v1/apps`, `GET /api/v1/conflicts`, `GET /api/v1/config`, `GET /api/v1/events` (`text/event-stream` SSE).
+- **Tool Execution (`POST`):** `POST /api/v1/tool/<tool_name>`.
+
+```bash
+# Inspect unified live status
+curl -s http://127.0.0.1:18430/api/v1/status
+
+# Audit cross-layer shortcut conflicts
+curl -s -X POST http://127.0.0.1:18430/api/v1/tool/keysight_audit_conflicts \
+  -H "Content-Type: application/json" \
+  -d '{"conflicts_only":true}'
+
+# Subscribe to real-time state updates (SSE)
+curl -N http://127.0.0.1:18430/api/v1/events
+```
+
+See [mcp/README.md](mcp/README.md) for full schemas, Bearer token setup, and self-test instructions (`python3 mcp/keysight_mcp.py --self-test`).
+
+---
+
+## Zero-Conflict Triggers
+
+| Action | macOS (`KeySight.app`) | Windows 11 (`KeySightWin`) |
+| --- | --- | --- |
+| Instant Context Peek | Hold Left `⌘` (`0.55s`) | Hold Left `Ctrl` (`0.55s`) |
+| Global / Tiling Layer Peek | Hold Left `⌥` (`0.65s`) | Hold Left `Alt` (`0.65s`) |
+| Toggle Pinned Interactive HUD | `⌃ ⌥ ⌘ /` | `Ctrl + Alt + Win + /` |
+| Interactive Live Trainer Arena | `⌃ ⌥ ⌘ L` | `Ctrl + Alt + Win + L` |
+| Spatial X-Ray On-UI Badges | `⌃ ⌥ ⌘ X` | `Ctrl + Alt + Win + X` |
+| Pinned Practice Strip | `⌃ ⌥ ⌘ H` | `Ctrl + Alt + Win + H` |
+| Keychron Q12 HE Firmware Studio | `⌃ ⌥ ⌘ G` | `Ctrl + Alt + Win + G` |
+
+---
+
+## Repository Layout
+
+```text
+keysight/
+├── macos/
+│   ├── KeySight/                 # Native Swift / AppKit / SwiftUI KeySight.app + KeySightCLI + Embedded MCP
+│   └── launchagents/             # us.thisness.keysight.plist LaunchAgent template
+├── windows/
+│   ├── KeySightWin/              # Native .NET 8 WPF + Win32 tray app, Named Pipe IPC, Keychron HID & Embedded MCP
+│   ├── bin/                      # keysight.ps1 and keysight.cmd CLI shims
+│   ├── raycast/                  # Windows Raycast Script Command (keysight-hud.ps1)
+│   └── build.ps1                 # Single-file .NET 8 Release publisher (supports -RestartTray)
+├── mcp/
+│   ├── keysight_mcp.py           # Universal zero-dependency Python 3.9+ stdlib MCP server (stdio + --http + --self-test)
+│   └── README.md                 # MCP client configs (Claude, Cursor, Antigravity, Codex, VS Code) & REST/SSE reference
+├── skills/
+│   └── keysight/SKILL.md         # Portable cross-agent skill definition
+├── config/
+│   └── config.example.json       # Shared ~/.config/keysight/config.json schema
+├── .github/workflows/ci.yml      # Automated Windows .NET 8 build, Python MCP self-test & zero-PII audit
+├── llms.txt                      # Machine-readable AI discovery index
+├── AGENTS.md                     # Developer / coding-agent quick context
+├── SECURITY.md                   # Security policy & threat model
+├── CONTRIBUTING.md               # Contribution & testing guide
+└── LICENSE                       # MIT License
+```
+
+---
+
+## Quick Start
+
+### Prerequisites
+
+| Platform | Required | Optional |
+|---|---|---|
+| **macOS** | macOS 14+ (Apple Silicon), Xcode Command Line Tools (`swiftc`) | Accessibility permission (live `AXMenuBar` scraping, Hold-Peek & X-Ray), Keychron Q12 HE USB keyboard |
+| **Windows 11** | Windows 11 (x64), [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) (or .NET 8 SDK to build from source) | Raycast, PowerToys, Keychron Q12 HE USB keyboard |
+| **Headless / Linux MCP** | Python 3.9+ (zero pip dependencies) | Any MCP-compatible AI agent client |
+
+### Build & Run
+
+#### macOS
+```bash
+git clone https://github.com/mischa-thisness/keysight.git
+cd keysight/macos/KeySight
+./build.sh
+open /Applications/KeySight.app
+```
+To launch automatically at login, copy `macos/launchagents/us.thisness.keysight.plist` to `~/Library/LaunchAgents/` and run:
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/us.thisness.keysight.plist
+```
+
+#### Windows 11
+```powershell
+git clone https://github.com/mischa-thisness/keysight.git
+cd keysight
+.\windows\build.ps1
+.\windows\KeySightWin\publish\KeySightWin.exe --tray
+```
+Pass `-RestartTray` to `.\windows\build.ps1 -RestartTray` when updating a running `\KeySightWin-Tray` scheduled task.
+
+#### Universal Python MCP Server (macOS / Windows / Linux)
+```bash
+# Run isolated end-to-end self-test
+python3 mcp/keysight_mcp.py --self-test
+
+# Or start standalone Streamable HTTP MCP + REST + SSE server
+python3 mcp/keysight_mcp.py --http --port 18430
+```
+
+---
+
+## Configuration (`~/.config/keysight/`)
+
+Both desktop apps and `mcp/keysight_mcp.py` share a clean, portable configuration directory at `~/.config/keysight/` (override via `KEYSIGHT_CONFIG_DIR`):
+
+- `config.json` — Preferences & AI Agent guardrails (copy from [config/config.example.json](config/config.example.json)):
+  - `agent_mcp_enabled` (default `true`): Master kill switch for `/mcp` and `/api/v1/*`.
+  - `agent_mcp_port` (default `18430`, override via `KEYSIGHT_MCP_PORT`): Loopback HTTP MCP/REST/SSE port.
+  - `agent_remote_token` (default `""`, override via `KEYSIGHT_MCP_TOKEN`): Optional shared secret for `Authorization: Bearer <token>`.
+  - `agent_allow_remote` (default `false`): Keep `false` for loopback-only `127.0.0.1`; set `true` only alongside a strong `agent_remote_token`.
+  - `agent_allow_hardware_flash` (default `false`): Opt-in guard required before `keysight_keychron` writes directly to live USB keyboard EEPROM.
+- `custom_shortcuts.json` — Portable custom user shortcuts synced automatically with both desktop apps.
+- `trainer_stats.json` — Portable SM-2 spaced-repetition mastery & review deck state.
+- `keychron_profiles.json` — Saved Keychron Q12 HE / QMK/VIA layer & rotary encoder studio profiles.
+
+---
+
+## Security Model
+
+- **Zero Cloud:** All shortcut indexing, UI Automation / Accessibility inspection, Keychron USB HID I/O, and MCP/REST/SSE traffic stays strictly local.
+- **Loopback-Only & Browser CSRF Defense:** HTTP endpoints bind to `127.0.0.1:18430` by default, reject every request containing a browser `Origin:` header (`403 Forbidden`), and send `Cache-Control: no-store` + `X-Content-Type-Options: nosniff`.
+- **Constant-Time Auth & Secret Redaction:** Optional Bearer token authentication uses constant-time comparison, and `keysight://config` / `GET /api/v1/config` / `keysight_config(action="get")` always redact tokens as `***REDACTED***`.
+- **Opt-In Hardware EEPROM Flashing:** Keychron layer edits save safely to `keychron_profiles.json` by default; direct USB Raw HID EEPROM flashing requires explicit opt-in (`agent_allow_hardware_flash: true`) and performs an automatic pre-flash backup + readback check.
+
+---
+
+## Documentation
+
+- [mcp/README.md](mcp/README.md) — MCP Streamable HTTP & stdio setup, 10 tools, 4 resources, 3 prompts, REST/SSE API & security guardrails.
+- [skills/keysight/SKILL.md](skills/keysight/SKILL.md) — Drop-in portable AI agent skill.
+- [llms.txt](llms.txt) — Machine-readable index for LLMs and autonomous coding agents.
+- [macos/KeySight/README.md](macos/KeySight/README.md) — macOS `KeySight.app` triggers, live sources & CLI reference.
+- [windows/KeySightWin/README.md](windows/KeySightWin/README.md) — Windows `KeySightWin` tray applet, live parsers & CLI reference.
+- [SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md)

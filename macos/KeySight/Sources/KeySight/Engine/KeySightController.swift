@@ -1,0 +1,1459 @@
+import AppKit
+import ApplicationServices
+import Combine
+import Foundation
+import ServiceManagement
+
+public struct RunningAppInfo: Identifiable, Hashable {
+    public let id: String        // bundleID
+    public let name: String
+    public let pid: pid_t
+    public let icon: NSImage?
+}
+
+@MainActor
+public final class KeySightController: ObservableObject {
+    // MARK: - Active Frontmost App State (tracks last non-KeySight app)
+    @Published public var activeAppBundleID: String = "com.google.antigravity"
+    @Published public var activeAppName: String = "Antigravity"
+    @Published public var activeAppPID: pid_t = 0
+    @Published public var activeAppIcon: NSImage? = nil
+    @Published public var runningApps: [RunningAppInfo] = []
+
+    // MARK: - Merged Live Shortcut Data
+    @Published public var curatedAndConfigShortcuts: [ShortcutItem] = []
+    @Published public var liveMenuShortcuts: [ShortcutItem] = []
+    @Published public var keychronFirmwareShortcuts: [ShortcutItem] = []
+    @Published public var keychronSnapshot: KeychronFirmwareSnapshot? = nil
+    @Published public var syncedConfigSources: [String] = []
+    @Published public var auditEntries: [HotkeyAuditEntry] = []
+    @Published public var spacemanRulesSummary: String = ""
+    @Published public var lastLiveSyncEvent: String = "Initial sync"
+    @Published public var isAccessibilityTrusted: Bool = AXIsProcessTrusted()
+
+    // MARK: - Overlay UI State
+    @Published public var isHUDVisible: Bool = false
+    @Published public var isHUDPeekMode: Bool = false       // True while holding Left ⌘ / Left ⌥
+    @Published public var hudScope: HUDScope = .activePlus
+    @Published public var selectedAppFilterID: String? = nil // Used in "All Apps" mode
+    @Published public var selectedCategory: String = "All"
+    @Published public var searchQuery: String = ""
+    @Published public var highlightedShortcutID: String? = nil
+    @Published public var hoveredShortcutID: String? = nil
+    @Published public var trainerLivePressedMods: KeyModifiers = []
+
+    // MARK: - Ambient Overlays State
+    @Published public var activeToast: CoachToast? = nil
+    @Published public var heldModifiers: KeyModifiers = []
+    @Published public var isXRayActive: Bool = false
+    @Published public var xrayBadges: [XRayBadge] = []
+    @Published public var xrayTargetWindowFrame: CGRect? = nil
+    @Published public var isPinnedStripVisible: Bool = false
+
+    // MARK: - Interactive Trainer State
+    @Published public var isTrainerOpen: Bool = false
+    @Published public var trainerTab: TrainerTab = .liveArena
+    @Published public var trainerScopeAppID: String = "__ACTIVE__" // "__ACTIVE__", "__ALL__", "__MISSED__", or specific appID
+    @Published public var activeTour: GuidedTour? = nil
+    @Published public var tourIndex: Int = 0
+    @Published public var currentDrillItem: ShortcutItem? = nil
+    @Published public var drillChoices: [ShortcutItem] = []
+    @Published public var quizPickedID: String? = nil
+    @Published public var arenaHintLevel: Int = 0           // 0 = none, 1 = modifiers, 2 = full reveal
+    @Published public var arenaLastWrongTokens: [String] = []
+    @Published public var arenaCorrectBanner: String? = nil
+    @Published public var arenaSessionRight: Int = 0
+    @Published public var arenaSessionTotal: Int = 0
+    @Published public var arenaSessionStreak: Int = 0
+    @Published public var isArenaListening: Bool = false
+
+    // MARK: - Modals & Settings
+    @Published public var editingShortcut: ShortcutItem? = nil
+    @Published public var isAddingCustom: Bool = false
+    @Published public var editorVM: ShortcutEditorVM? = nil
+    @Published public var isSettingsOpen: Bool = false
+
+    public func openEditor(for existing: ShortcutItem?) {
+        editorVM = ShortcutEditorVM(existing: existing, defaultAppID: canonicalActiveAppID)
+        if let ex = existing {
+            editingShortcut = ex
+        } else {
+            isAddingCustom = true
+        }
+    }
+
+    // MARK: - Persistent User State
+    @Published public var state: PersistedState
+
+    // MARK: - Subsystems
+    public let liveConfigParser = LiveConfigParser()
+    public let axMenuScraper = AXMenuScraper()
+    public let xrayInspector = XRayInspector()
+    public let persistence = PersistenceStore()
+    public let eventEngine = EventMonitorEngine()
+    public let keychronEngine = KeychronHIDEngine()
+    public let rebindEngine = ShortcutRebindEngine()
+    public let keychronStudioVM = KeychronStudioVM()
+    private var configWatcher: ConfigFileWatcher?
+    public var windowManager: OverlayWindowManager?
+
+    private struct LiveChordKey: Hashable {
+        let mods: KeyModifiers
+        let keyCode: UInt16
+    }
+
+    private var toastHideTimer: Timer?
+    private var saveDebounceTimer: Timer?
+    private var cardPresentedAt: Date = Date()
+    private var lastMouseCoachTime: Date = .distantPast
+    private var lastEchoToastTime: Date = .distantPast
+    private var liveChordIndex: [LiveChordKey: ShortcutItem] = [:]
+    private var workspaceObserver: NSObjectProtocol?
+    private var launchObserver: NSObjectProtocol?
+    private var terminateObserver: NSObjectProtocol?
+    private var configRefreshTimer: Timer?
+    private var trustPollTimer: Timer?
+
+    public init() {
+        let loaded = PersistenceStore().load()
+        self.state = loaded
+        self.isPinnedStripVisible = loaded.settings.pinnedStripVisible
+        if let savedScope = HUDScope(rawValue: loaded.settings.defaultScope) {
+            self.hudScope = savedScope
+        }
+        rebuildCatalog()
+        refreshRunningApps()
+        captureCurrentFrontmostApp()
+        setupWorkspaceObserver()
+        setupEventCallbacks()
+        setupKeychronLiveSync()
+        setupConfigFileWatcher()
+        syncSettingsToEventEngine()
+        startTimers()
+    }
+
+    public func attachWindowManager(_ wm: OverlayWindowManager) {
+        self.windowManager = wm
+        if state.settings.pinnedStripVisible {
+            wm.showPinnedStrip()
+        }
+    }
+
+    public func startMonitoring() {
+        eventEngine.start()
+        keychronEngine.startLiveSync()
+        configWatcher?.start()
+        writeLiveStatusSnapshot()
+    }
+
+    // MARK: - Catalog & Live Config Sync
+
+    public func rebuildCatalog() {
+        let live = liveConfigParser.parseAll()
+        var sources = live.syncedSources
+        if keychronSnapshot != nil && !sources.contains("Keychron Q12 HE EEPROM") {
+            sources.append("Keychron Q12 HE EEPROM")
+        }
+        self.syncedConfigSources = sources
+        self.spacemanRulesSummary = live.spacemanRulesSummary
+
+        var merged: [ShortcutItem] = []
+        var existingIDs: Set<String> = []
+        for var item in CuratedCatalog.allShortcuts {
+            if let tokOverride = live.tokenOverrides[item.id] {
+                item.tokens = tokOverride
+            }
+            if let descOverride = live.descriptionOverrides[item.id] {
+                item.description = descOverride
+            }
+            if live.disabledIDs.contains(item.id) {
+                item.isDisabledOnSystem = true
+            }
+            if let userOv = state.overrides[item.id], !userOv.isEmpty {
+                item.tokens = userOv
+                item.isOverridden = true
+            }
+            existingIDs.insert(item.id)
+            merged.append(item)
+        }
+
+        // Append live-parsed extras (init.lua new bindings, Ghostty, NSUserKeyEquivalents, Spaceman, IDE, Chrome, tmux)
+        for var extra in live.extraShortcuts {
+            if existingIDs.contains(extra.id) { continue }
+            if let userOv = state.overrides[extra.id], !userOv.isEmpty {
+                extra.tokens = userOv
+                extra.isOverridden = true
+            }
+            existingIDs.insert(extra.id)
+            merged.append(extra)
+        }
+
+        // Append live Keychron Q12 HE EEPROM firmware shortcuts
+        merged.append(contentsOf: keychronFirmwareShortcuts)
+
+        // Append user-created custom shortcuts
+        merged.append(contentsOf: state.customShortcuts)
+        self.curatedAndConfigShortcuts = merged
+
+        // Build full Audit & Conflicts list (live config audits + Carbon hotkeys + cross-layer collisions)
+        var audits = live.auditEntries
+        audits.append(contentsOf: LiveConfigParser.detectLogicalConflicts(allShortcuts: merged))
+        let ksHotkeys: [(String, String)] = [
+            ("⌃ ⌥ ⌘ /", "KeySight Context HUD"),
+            ("⌃ ⌥ ⌘ L", "KeySight Live Trainer"),
+            ("⌃ ⌥ ⌘ X", "KeySight Spatial X-Ray"),
+            ("⌃ ⌥ ⌘ H", "KeySight Practice Strip"),
+            ("⌃ ⌥ ⌘ G", "KeySight Keychron Studio")
+        ]
+        for (chord, owner) in ksHotkeys {
+            audits.append(HotkeyAuditEntry(
+                chord: chord,
+                owner: owner,
+                status: "REGISTERED (KeySight)",
+                scope: "Global Carbon",
+                notes: "Zero-permission Carbon global hotkey registered by KeySight.",
+                isConflict: false
+            ))
+        }
+        self.auditEntries = audits
+
+        rebuildLiveChordIndex()
+        writeLiveStatusSnapshot()
+    }
+
+    private func rebuildLiveChordIndex() {
+        var idx: [LiveChordKey: ShortcutItem] = [:]
+        let shiftedToBase: [String: UInt16] = ["?": 44, "+": 24, "_": 27, "~": 50, "!": 18, "@": 19, "#": 20, "|": 42]
+        let pool = shortcutsForActiveApp() + globalLayerShortcuts()
+        for item in pool where !item.isDisabledOnSystem {
+            for chord in item.playableChords {
+                if let code = chord.keyCode, EventMonitorEngine.isShortcutCandidate(modifiers: chord.modifiers, keyCode: code) {
+                    let key = LiveChordKey(mods: chord.modifiers, keyCode: code)
+                    if idx[key] == nil { idx[key] = item }
+                }
+                if let baseCode = shiftedToBase[chord.key], !chord.modifiers.contains(.shift) {
+                    var shiftedMods = chord.modifiers
+                    shiftedMods.insert(.shift)
+                    if EventMonitorEngine.isShortcutCandidate(modifiers: shiftedMods, keyCode: baseCode) {
+                        let key = LiveChordKey(mods: shiftedMods, keyCode: baseCode)
+                        if idx[key] == nil { idx[key] = item }
+                    }
+                }
+            }
+        }
+        self.liveChordIndex = idx
+    }
+
+    public func refreshRunningApps() {
+        let selfBid = Bundle.main.bundleIdentifier
+        let apps = NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular && $0.bundleIdentifier != selfBid }
+            .compactMap { app -> RunningAppInfo? in
+                guard let bid = app.bundleIdentifier else { return nil }
+                return RunningAppInfo(
+                    id: bid,
+                    name: app.localizedName ?? bid,
+                    pid: app.processIdentifier,
+                    icon: app.icon
+                )
+            }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        self.runningApps = apps
+    }
+
+    /// Inspect any currently loaded app in the HUD without stealing foreground focus from your active app!
+    public func inspectRunningApp(_ app: RunningAppInfo) {
+        activeAppBundleID = app.id
+        activeAppName = app.name
+        activeAppPID = app.pid
+        activeAppIcon = app.icon
+        selectedCategory = "All"
+        rebuildLiveChordIndex()
+        refreshLiveMenusForActiveApp(force: true)
+    }
+
+    public func refreshKeychronFirmware() {
+        keychronEngine.refreshAsync(notifyIfUnchanged: true)
+    }
+
+    public func openKeychronStudio(preselectShortcut: ShortcutItem? = nil) {
+        hideHUD()
+        if let sc = preselectShortcut {
+            keychronStudioVM.pendingBindShortcut = sc
+            keychronStudioVM.activeTab = .keymap
+        }
+        windowManager?.showKeychronStudioWindow()
+    }
+
+    public func saveRebind(for item: ShortcutItem, tokens: [String], applyToSystem: Bool) -> Result<String, Error> {
+        guard !tokens.isEmpty else {
+            return .failure(ShortcutRebindEngine.RebindError.invalidChord("No keys specified."))
+        }
+        var result: Result<String, Error> = .success("Updated in KeySight overlay.")
+        if applyToSystem {
+            result = rebindEngine.applyRealRebind(item: item, newTokens: tokens)
+        }
+        if case .success(let msg) = result {
+            saveOverride(for: item, tokens: tokens)
+            axMenuScraper.invalidateCache(forBundleID: item.appID)
+            refreshLiveMenusForActiveApp(force: true)
+            lastLiveSyncEvent = "Rebound \(item.title)"
+            showToast(CoachToast(
+                kind: .info,
+                title: "Shortcut Rebound: \(item.title)",
+                subtitle: msg,
+                tokens: tokens,
+                appName: item.appName,
+                badge: applyToSystem ? "Applied Live" : "Overlay"
+            ), duration: 3.5)
+        }
+        return result
+    }
+
+    private func setupKeychronLiveSync() {
+        keychronEngine.onSnapshotUpdated = { [weak self] snap, changed in
+            Task { @MainActor in
+                guard let self else { return }
+                self.keychronSnapshot = snap
+                if let snap {
+                    self.keychronFirmwareShortcuts = KeychronHIDEngine.buildFirmwareShortcuts(from: snap)
+                    self.keychronStudioVM.syncMacros(from: snap)
+                    self.rebuildCatalog()
+                    if changed {
+                        self.lastLiveSyncEvent = "Keychron Q12 HE firmware updated"
+                        self.showToast(CoachToast(
+                            kind: .info,
+                            title: "\(snap.productName) Firmware Synced",
+                            subtitle: "Live VIA v\(snap.viaProtocolVersion) keymap & knob changes reflected in KeySight.",
+                            tokens: ["Q12 HE", "VIA"],
+                            appName: snap.productName,
+                            badge: "Live EEPROM"
+                        ), duration: 3.0)
+                    }
+                } else {
+                    self.keychronFirmwareShortcuts = []
+                    self.rebuildCatalog()
+                }
+            }
+        }
+    }
+
+    private func setupConfigFileWatcher() {
+        configWatcher = ConfigFileWatcher { [weak self] sourceLabel in
+            Task { @MainActor in
+                guard let self else { return }
+                self.rebuildCatalog()
+                self.axMenuScraper.invalidateCache()
+                self.refreshLiveMenusForActiveApp(force: true)
+                self.lastLiveSyncEvent = "Live synced \(sourceLabel)"
+            }
+        }
+    }
+
+    public func refreshLiveMenusForActiveApp(force: Bool = false) {
+        let pid = activeAppPID
+        let bid = activeAppBundleID
+        let name = activeAppName
+        guard pid > 0, AXIsProcessTrusted() else {
+            self.liveMenuShortcuts = []
+            return
+        }
+
+        let scraper = self.axMenuScraper
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let scraped = scraper.scrapeMenus(pid: pid, bundleID: bid, appName: name, forceRefresh: force)
+            Task { @MainActor in
+                guard let self, self.activeAppPID == pid else { return }
+                self.liveMenuShortcuts = scraped
+                self.rebuildLiveChordIndex()
+            }
+        }
+    }
+
+    // MARK: - Combined Views & Queries
+
+    public var canonicalActiveAppID: String {
+        CuratedCatalog.profile(forBundleID: activeAppBundleID)?.id ?? activeAppBundleID
+    }
+
+    /// Merges curated shortcuts for the active app + live AXMenuBar items (deduplicating cleanly while preserving live menuPath for 1-click execution).
+    public func shortcutsForActiveApp() -> [ShortcutItem] {
+        let targetID = canonicalActiveAppID
+        var base = curatedAndConfigShortcuts.filter { $0.appID == targetID }
+
+        // Index live menus by normalized chord string + title
+        var liveRemaining = liveMenuShortcuts
+        for idx in base.indices {
+            let sig = base[idx].tokens.joined().lowercased()
+            if let matchIdx = liveRemaining.firstIndex(where: {
+                $0.tokens.joined().lowercased() == sig ||
+                $0.title.lowercased() == base[idx].title.lowercased()
+            }) {
+                let matched = liveRemaining.remove(at: matchIdx)
+                if base[idx].menuPath == nil, let mp = matched.menuPath {
+                    let b = base[idx]
+                    var copy = ShortcutItem(
+                        id: b.id, appID: b.appID, appName: b.appName, category: b.category,
+                        title: b.title, description: b.description, tokens: b.tokens,
+                        source: b.source, essential: b.essential, isGlobal: b.isGlobal,
+                        menuPath: mp, keywords: b.keywords,
+                        isDisabledOnSystem: b.isDisabledOnSystem, isOverridden: b.isOverridden, isCustom: b.isCustom,
+                        conflictNote: b.conflictNote
+                    )
+                    copy.defaultTokens = b.defaultTokens
+                    base[idx] = copy
+                }
+            }
+        }
+
+        // Attach tmux + Antigravity CLI seamlessly when Ghostty, Terminal, or Warp is focused!
+        if targetID == "com.mitchellh.ghostty" || targetID == "com.apple.Terminal" || targetID == "dev.warp.Warp-Stable" {
+            let termExtras = curatedAndConfigShortcuts.filter { $0.appID == "layer.tmux" || $0.appID == "layer.antigravity_cli" }
+            base.append(contentsOf: termExtras)
+        }
+
+        return base + liveRemaining
+    }
+
+    public func globalLayerShortcuts() -> [ShortcutItem] {
+        curatedAndConfigShortcuts.filter { $0.isGlobal }
+    }
+
+    public var allKnownShortcuts: [ShortcutItem] {
+        var map: [String: ShortcutItem] = [:]
+        for item in curatedAndConfigShortcuts { map[item.id] = item }
+        for item in liveMenuShortcuts where map[item.id] == nil { map[item.id] = item }
+        return Array(map.values)
+    }
+
+    public func buildAuditShortcuts() -> [ShortcutItem] {
+        auditEntries.enumerated().map { idx, a in
+            let parsed = a.chord.split(separator: " ").map(String.init)
+            let cat = a.isConflict ? "Conflicts & Gaps" : (a.status.hasPrefix("DISABLED") || a.status.contains("OFF") ? "Disabled Hotkeys" : "Active Global Claims")
+            return ShortcutItem(
+                id: "audit.\(idx)",
+                appID: "layer.audit",
+                appName: a.owner,
+                category: cat,
+                title: "\(a.owner) [\(a.status)]",
+                description: "\(a.scope) — \(a.notes)",
+                tokens: parsed.isEmpty ? [a.chord] : parsed,
+                source: a.isConflict ? .raycast : .liveConfig,
+                essential: a.isConflict,
+                isGlobal: false,
+                keywords: ["audit", a.owner.lowercased(), a.status.lowercased(), a.chord.lowercased()],
+                isDisabledOnSystem: a.status.contains("OFF") || a.status.hasPrefix("DISABLED")
+            )
+        }
+    }
+
+    public func filteredHUDShortcuts() -> [ShortcutItem] {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        // If user is actively searching, search across EVERYTHING (active app live menus + all curated apps + global layers) unless narrowed!
+        var pool: [ShortcutItem]
+        if !q.isEmpty && hudScope != .liveMenus && hudScope != .practicing && hudScope != .missed && hudScope != .auditConflicts {
+            pool = shortcutsForActiveApp() + curatedAndConfigShortcuts.filter { $0.appID != canonicalActiveAppID }
+        } else {
+            switch hudScope {
+            case .activeApp:
+                pool = shortcutsForActiveApp()
+            case .activePlus:
+                let appItems = shortcutsForActiveApp()
+                let appIDs = Set(appItems.map(\.id))
+                let globals = globalLayerShortcuts().filter { !appIDs.contains($0.id) }
+                pool = appItems + globals
+            case .globalOnly:
+                pool = globalLayerShortcuts()
+            case .liveMenus:
+                pool = liveMenuShortcuts
+            case .allApps:
+                if let appFilter = selectedAppFilterID {
+                    pool = curatedAndConfigShortcuts.filter { $0.appID == appFilter }
+                    if appFilter == canonicalActiveAppID {
+                        let ids = Set(pool.map(\.id))
+                        pool.append(contentsOf: liveMenuShortcuts.filter { !ids.contains($0.id) })
+                    }
+                } else {
+                    pool = shortcutsForActiveApp() + curatedAndConfigShortcuts.filter { $0.appID != canonicalActiveAppID }
+                }
+            case .practicing:
+                let pinSet = Set(state.pinnedIDs)
+                pool = allKnownShortcuts.filter { pinSet.contains($0.id) }
+            case .missed:
+                pool = allKnownShortcuts
+                    .filter { (state.cards[$0.id]?.mouseMisses ?? 0) > 0 }
+                    .sorted { (state.cards[$0.id]?.mouseMisses ?? 0) > (state.cards[$1.id]?.mouseMisses ?? 0) }
+            case .auditConflicts:
+                pool = buildAuditShortcuts()
+            }
+        }
+
+        // Deduplicate by ID preserving order
+        var seen: Set<String> = []
+        pool = pool.filter { seen.insert($0.id).inserted }
+
+        if state.settings.hideMasteredInHUD && q.isEmpty && hudScope != .missed && hudScope != .auditConflicts {
+            let mSet = Set(state.masteredIDs)
+            pool = pool.filter { !mSet.contains($0.id) }
+        }
+        if isHUDPeekMode && state.settings.onlyEssentialsInPeek && q.isEmpty {
+            pool = pool.filter { $0.essential }
+        }
+        if selectedCategory != "All" && q.isEmpty {
+            pool = pool.filter { $0.category == selectedCategory || $0.appName == selectedCategory }
+        }
+
+        if !q.isEmpty {
+            let terms = q.split(separator: " ").map(String.init)
+            let scored: [(ShortcutItem, Int)] = pool.compactMap { item in
+                let score = matchScore(item: item, query: q, terms: terms)
+                return score > 0 ? (item, score) : nil
+            }
+            return scored
+                .sorted { lhs, rhs in
+                    if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
+                    let lActive = lhs.0.appID == canonicalActiveAppID
+                    let rActive = rhs.0.appID == canonicalActiveAppID
+                    if lActive != rActive { return lActive }
+                    return lhs.0.essential && !rhs.0.essential
+                }
+                .map(\.0)
+        }
+
+        return pool
+    }
+
+    private func matchScore(item: ShortcutItem, query: String, terms: [String]) -> Int {
+        let titleL = item.title.lowercased()
+        let descL = item.description.lowercased()
+        let appL = item.appName.lowercased()
+        let catL = item.category.lowercased()
+        let keysL = item.keyString.lowercased()
+        let kwL = item.keywords.joined(separator: " ").lowercased()
+        let hay = "\(titleL) \(descL) \(appL) \(catL) \(keysL) \(kwL)"
+
+        for term in terms {
+            if !hay.contains(term) { return 0 }
+        }
+
+        var score = 10
+        if titleL == query { score += 120 }
+        else if titleL.hasPrefix(query) { score += 80 }
+        else if titleL.contains(query) { score += 50 }
+        if appL.contains(query) { score += 35 }
+        if kwL.contains(query) { score += 30 }
+        if keysL.contains(query) { score += 25 }
+        if descL.contains(query) { score += 15 }
+        if item.appID == canonicalActiveAppID { score += 20 }
+        if item.essential { score += 8 }
+        return score
+    }
+
+    /// Shortcuts matching currently held modifiers (for the Live Modifier-Hold Chord Ribbon!)
+    public func shortcutsMatchingHeldModifiers(_ mods: KeyModifiers) -> [ShortcutItem] {
+        guard !mods.isEmpty else { return [] }
+        let combined = shortcutsForActiveApp() + globalLayerShortcuts()
+        var seen: Set<String> = []
+        return combined.filter { item in
+            guard seen.insert(item.id).inserted else { return false }
+            return item.matchesHeldModifiers(mods)
+        }
+    }
+
+    // MARK: - Overlay Visibility & Actions
+
+    public func toggleHUD(forceOpen: Bool = false, scope: HUDScope? = nil, initialQuery: String? = nil) {
+        if let s = scope {
+            hudScope = s
+            selectedCategory = "All"
+        }
+        if let q = initialQuery {
+            searchQuery = q
+        }
+        if isHUDVisible && !isHUDPeekMode && !forceOpen {
+            hideHUD()
+        } else {
+            isHUDPeekMode = false
+            isHUDVisible = true
+            refreshRunningApps()
+            refreshLiveMenusForActiveApp()
+            windowManager?.showMainHUD(activateForSearch: true)
+        }
+    }
+
+    public func showPeekHUD(trigger: EventMonitorEngine.HoldPeekTrigger) {
+        isHUDPeekMode = true
+        searchQuery = ""
+        selectedCategory = "All"
+        switch trigger {
+        case .leftCommand:
+            hudScope = state.settings.showGlobalLayersInPeek ? .activePlus : .activeApp
+        case .leftOption:
+            hudScope = .globalOnly
+            selectedCategory = "Spaceman"
+        }
+        isHUDVisible = true
+        refreshLiveMenusForActiveApp()
+        windowManager?.showMainHUD(activateForSearch: false)
+    }
+
+    public func hideHUD() {
+        isHUDVisible = false
+        isHUDPeekMode = false
+        windowManager?.hideMainHUD()
+    }
+
+    public func pinPeekHUD() {
+        isHUDPeekMode = false
+        windowManager?.showMainHUD(activateForSearch: true)
+    }
+
+    public func openTrainer(tab: TrainerTab = .liveArena, tour: GuidedTour? = nil) {
+        hideHUD()
+        if let t = tour {
+            activeTour = t
+            tourIndex = 0
+            trainerTab = .liveArena
+        } else {
+            activeTour = nil
+            trainerTab = tab
+        }
+        isTrainerOpen = true
+        isArenaListening = (trainerTab == .liveArena)
+        eventEngine.isTrainerCapturing = isArenaListening
+        pickNextDrillCard()
+        windowManager?.showTrainerWindow()
+    }
+
+    public func closeTrainer() {
+        isTrainerOpen = false
+        isArenaListening = false
+        eventEngine.isTrainerCapturing = false
+        trainerLivePressedMods = []
+        windowManager?.hideTrainerWindow()
+    }
+
+    public func toggleXRay() {
+        if isXRayActive {
+            hideXRay()
+            return
+        }
+        guard AXIsProcessTrusted() else {
+            showToast(CoachToast(
+                kind: .info,
+                title: "Enable Accessibility for Spatial X-Ray",
+                subtitle: "Open KeySight Settings → Grant Accessibility to float keycaps over window buttons.",
+                tokens: ["⌃", "⌥", "⌘", "/"],
+                appName: "KeySight",
+                badge: "Permission"
+            ))
+            return
+        }
+        let pid = activeAppPID
+        let pool = shortcutsForActiveApp() + globalLayerShortcuts()
+        let inspector = xrayInspector
+        let primaryHeight = NSScreen.screens.first(where: { $0.frame.origin == .zero })?.frame.height
+            ?? NSScreen.main?.frame.height ?? 1080
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let res = inspector.inspectFrontmostWindow(pid: pid, shortcuts: pool, primaryHeight: primaryHeight)
+            Task { @MainActor in
+                guard let self else { return }
+                self.xrayBadges = res.badges
+                self.xrayTargetWindowFrame = res.windowFrame
+                self.isXRayActive = true
+                self.windowManager?.showXRayOverlay()
+            }
+        }
+    }
+
+    public func hideXRay() {
+        isXRayActive = false
+        xrayBadges = []
+        xrayTargetWindowFrame = nil
+        windowManager?.hideXRayOverlay()
+    }
+
+    public func togglePinnedStrip() {
+        isPinnedStripVisible.toggle()
+        state.settings.pinnedStripVisible = isPinnedStripVisible
+        saveState()
+        if isPinnedStripVisible {
+            windowManager?.showPinnedStrip()
+        } else {
+            windowManager?.hidePinnedStrip()
+        }
+    }
+
+    public func openSettings() {
+        isSettingsOpen = true
+        windowManager?.showSettingsWindow()
+    }
+
+    /// Execute a shortcut's live menu action directly via Accessibility AXPress!
+    public func executeShortcut(_ item: ShortcutItem) {
+        guard let mp = item.menuPath, activeAppPID > 0 else { return }
+        hideHUD()
+        let pid = activeAppPID
+        let scraper = axMenuScraper
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = scraper.executeMenuItem(pid: pid, menuPath: mp)
+        }
+    }
+
+    // MARK: - Pin / Master / Edit / Custom Mutations
+
+    public func isPinned(_ id: String) -> Bool {
+        state.pinnedIDs.contains(id)
+    }
+
+    public func isMastered(_ id: String) -> Bool {
+        state.masteredIDs.contains(id)
+    }
+
+    public func togglePin(_ id: String) {
+        if let idx = state.pinnedIDs.firstIndex(of: id) {
+            state.pinnedIDs.remove(at: idx)
+        } else {
+            state.pinnedIDs.append(id)
+        }
+        saveState()
+    }
+
+    public func toggleMastered(_ id: String) {
+        if let idx = state.masteredIDs.firstIndex(of: id) {
+            state.masteredIDs.remove(at: idx)
+        } else {
+            state.masteredIDs.append(id)
+        }
+        saveState()
+    }
+
+    public func saveOverride(for item: ShortcutItem, tokens: [String]) {
+        guard !tokens.isEmpty else { return }
+        if item.isCustom {
+            if let idx = state.customShortcuts.firstIndex(where: { $0.id == item.id }) {
+                state.customShortcuts[idx].tokens = tokens
+            }
+        } else {
+            state.overrides[item.id] = tokens
+        }
+        rebuildCatalog()
+        saveState()
+    }
+
+    public func updateCustomShortcut(
+        id: String, appID: String, appName: String,
+        category: String, title: String, description: String,
+        tokens: [String], isGlobal: Bool
+    ) {
+        guard let idx = state.customShortcuts.firstIndex(where: { $0.id == id }) else { return }
+        state.customShortcuts[idx].appID = appID
+        state.customShortcuts[idx].appName = appName
+        state.customShortcuts[idx].category = category.isEmpty ? "Custom" : category
+        state.customShortcuts[idx].title = title
+        state.customShortcuts[idx].description = description.isEmpty ? "Custom user shortcut." : description
+        state.customShortcuts[idx].tokens = tokens
+        state.customShortcuts[idx].isGlobal = isGlobal
+        rebuildCatalog()
+        saveState()
+    }
+
+    public func resetOverride(for id: String) {
+        if let existing = curatedAndConfigShortcuts.first(where: { $0.id == id }) {
+            _ = rebindEngine.resetRealRebind(item: existing)
+        }
+        state.overrides.removeValue(forKey: id)
+        rebuildCatalog()
+        saveState()
+    }
+
+    public func addCustomShortcut(appID: String, appName: String, category: String, title: String, description: String, tokens: [String], isGlobal: Bool) {
+        let item = ShortcutItem(
+            id: "custom.\(UUID().uuidString.prefix(8))",
+            appID: appID,
+            appName: appName,
+            category: category.isEmpty ? "Custom" : category,
+            title: title,
+            description: description.isEmpty ? "Custom user shortcut." : description,
+            tokens: tokens,
+            source: .custom,
+            essential: false,
+            isGlobal: isGlobal,
+            keywords: [title.lowercased(), appName.lowercased(), "custom"],
+            isCustom: true
+        )
+        state.customShortcuts.append(item)
+        rebuildCatalog()
+        saveState()
+    }
+
+    public func deleteCustomShortcut(_ id: String) {
+        state.customShortcuts.removeAll { $0.id == id }
+        state.pinnedIDs.removeAll { $0 == id }
+        state.masteredIDs.removeAll { $0 == id }
+        state.cards.removeValue(forKey: id)
+        rebuildCatalog()
+        saveState()
+    }
+
+    public func updateSettings(_ transform: (inout KeySightSettings) -> Void) {
+        let prevLaunch = state.settings.launchAtLogin
+        let prevOpacity = state.settings.hudOpacity
+        transform(&state.settings)
+        syncSettingsToEventEngine()
+        if state.settings.pinnedStripVisible != isPinnedStripVisible {
+            isPinnedStripVisible = state.settings.pinnedStripVisible
+            if isPinnedStripVisible { windowManager?.showPinnedStrip() }
+            else { windowManager?.hidePinnedStrip() }
+        }
+        windowManager?.refreshStripClickThrough(state.settings.pinnedStripClickThrough)
+        if state.settings.hudOpacity != prevOpacity {
+            windowManager?.updateHUDOpacity(state.settings.hudOpacity)
+        }
+        if state.settings.launchAtLogin != prevLaunch {
+            applyLaunchAtLogin(state.settings.launchAtLogin)
+        }
+        scheduleSaveState()
+    }
+
+    public func requestAccessibilityPermission() {
+        let opts: NSDictionary = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as NSString: true]
+        _ = AXIsProcessTrustedWithOptions(opts)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    // MARK: - Interactive Trainer & SM-2 Engine
+
+    public func trainerPool() -> [ShortcutItem] {
+        if let tour = activeTour {
+            let map = Dictionary(uniqueKeysWithValues: allKnownShortcuts.map { ($0.id, $0) })
+            return tour.shortcutIDs.compactMap { map[$0] }
+        }
+
+        let base: [ShortcutItem]
+        switch trainerScopeAppID {
+        case "__ACTIVE__":
+            base = shortcutsForActiveApp() + globalLayerShortcuts()
+        case "__ALL__":
+            base = curatedAndConfigShortcuts
+        case "__MISSED__":
+            let missed = allKnownShortcuts.filter { (state.cards[$0.id]?.mouseMisses ?? 0) > 0 }
+            base = missed.isEmpty ? shortcutsForActiveApp() + globalLayerShortcuts() : missed
+        case "__PINNED__":
+            let pSet = Set(state.pinnedIDs)
+            let pinned = allKnownShortcuts.filter { pSet.contains($0.id) }
+            base = pinned.isEmpty ? shortcutsForActiveApp() + globalLayerShortcuts() : pinned
+        default:
+            base = curatedAndConfigShortcuts.filter { $0.appID == trainerScopeAppID }
+        }
+
+        // For Live Arena, prefer shortcuts with physically pressable chords
+        if trainerTab == .liveArena {
+            let playable = base.filter { !$0.playableChords.isEmpty }
+            return playable.isEmpty ? base : playable
+        }
+        return base
+    }
+
+    public func pickNextDrillCard() {
+        arenaHintLevel = 0
+        arenaLastWrongTokens = []
+        arenaCorrectBanner = nil
+        quizPickedID = nil
+        cardPresentedAt = Date()
+
+        let pool = trainerPool()
+        guard !pool.isEmpty else {
+            currentDrillItem = nil
+            drillChoices = []
+            return
+        }
+
+        let chosen: ShortcutItem
+        if activeTour != nil {
+            let safeIdx = tourIndex % pool.count
+            chosen = pool[safeIdx]
+        } else {
+            // Prioritize: (1) Mouse Misses, (2) Due SM-2 cards, (3) Pinned unmastered, (4) Unmastered essentials
+            let mSet = Set(state.masteredIDs)
+            let pSet = Set(state.pinnedIDs)
+            let weighted = pool.filter { $0.id != currentDrillItem?.id }.sorted { a, b in
+                let ca = state.cards[a.id] ?? SM2CardState()
+                let cb = state.cards[b.id] ?? SM2CardState()
+                let sa = (ca.mouseMisses * 40) + (ca.isDue ? 20 : 0) + (pSet.contains(a.id) ? 18 : 0) + (!mSet.contains(a.id) ? 12 : 0) + (a.essential ? 6 : 0)
+                let sb = (cb.mouseMisses * 40) + (cb.isDue ? 20 : 0) + (pSet.contains(b.id) ? 18 : 0) + (!mSet.contains(b.id) ? 12 : 0) + (b.essential ? 6 : 0)
+                return sa > sb
+            }
+            let topSlice = Array(weighted.prefix(min(6, weighted.count)))
+            chosen = topSlice.randomElement() ?? pool.randomElement()!
+        }
+
+        currentDrillItem = chosen
+
+        // Build 4 distinct choices for 4-Choice Quiz
+        let targetKey = chosen.keyString
+        var distractors: [ShortcutItem] = []
+        for candidate in pool.shuffled() {
+            if candidate.id == chosen.id { continue }
+            if candidate.keyString == targetKey { continue }
+            if distractors.contains(where: { $0.keyString == candidate.keyString }) { continue }
+            distractors.append(candidate)
+            if distractors.count == 3 { break }
+        }
+        drillChoices = ([chosen] + distractors).shuffled()
+    }
+
+    private func advanceTourIfCompleted() {
+        guard let tour = activeTour else { return }
+        tourIndex += 1
+        let poolCount = max(1, trainerPool().count)
+        if tourIndex >= poolCount {
+            activeTour = nil
+            tourIndex = 0
+            showToast(CoachToast(
+                kind: .masteryUnlocked,
+                title: "Tour Completed: \(tour.title)!",
+                subtitle: "Practiced all \(poolCount) shortcuts in this Guided Tour.",
+                tokens: ["★", "DONE"],
+                appName: "KeySight",
+                badge: "Tour ✓"
+            ), duration: 4.0)
+        }
+    }
+
+    /// Evaluate a physical keypress captured safely in Live Trainer Arena
+    public func handleTrainerPhysicalKey(modifiers: KeyModifiers, keyCode: UInt16, characters: String?) -> Bool {
+        guard isTrainerOpen, trainerTab == .liveArena, isArenaListening,
+              arenaCorrectBanner == nil, let target = currentDrillItem else {
+            return false
+        }
+
+        // Plain Esc without modifiers reveals progressive hint — UNLESS target itself is Esc!
+        let targetIsEsc = target.playableChords.contains { $0.keyCode == 53 && $0.modifiers.isEmpty }
+        if keyCode == 53 && modifiers.isEmpty && !targetIsEsc {
+            if arenaHintLevel < 2 {
+                arenaHintLevel += 1
+            } else {
+                pickNextDrillCard()
+            }
+            return true
+        }
+
+        // Check if pressed chord matches any playable chord of target
+        let matched = target.playableChords.contains { chord in
+            chord.matches(modifiers: modifiers, keyCode: keyCode, characters: characters)
+        }
+
+        if matched {
+            let elapsedMs = Date().timeIntervalSince(cardPresentedAt) * 1000
+            let quality = arenaHintLevel == 0 ? (elapsedMs < 2400 ? 5 : 4) : (arenaHintLevel == 1 ? 3 : 2)
+            recordDrillResult(for: target, correct: true, quality: quality, reactionMs: elapsedMs)
+            arenaLastWrongTokens = []
+            arenaCorrectBanner = String(format: "Nailed it in %.1fs!", elapsedMs / 1000.0)
+            let capturedID = target.id
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.72) { [weak self] in
+                guard let self, self.isTrainerOpen, self.currentDrillItem?.id == capturedID else { return }
+                self.advanceTourIfCompleted()
+                self.pickNextDrillCard()
+            }
+            return true
+        } else {
+            let keyLabel = KeyCodeMap.label(forKeyCode: keyCode)
+            arenaLastWrongTokens = modifiers.symbols + [keyLabel]
+            arenaSessionTotal += 1
+            arenaSessionStreak = 0
+            var card = state.cards[target.id] ?? SM2CardState()
+            card.recordDrill(quality: 1)
+            state.cards[target.id] = card
+            scheduleSaveState()
+            return true
+        }
+    }
+
+    public func submitQuizChoice(_ chosen: ShortcutItem) {
+        guard let target = currentDrillItem, quizPickedID == nil else { return }
+        quizPickedID = chosen.id
+        let ok = chosen.id == target.id
+        recordDrillResult(for: target, correct: ok, quality: ok ? 4 : 1, reactionMs: Date().timeIntervalSince(cardPresentedAt) * 1000)
+    }
+
+    public func markCurrentArenaSelfConfirm(knewIt: Bool) {
+        guard let target = currentDrillItem else { return }
+        recordDrillResult(for: target, correct: knewIt, quality: knewIt ? 4 : 1, reactionMs: nil)
+        if knewIt {
+            advanceTourIfCompleted()
+        }
+        pickNextDrillCard()
+    }
+
+    private func recordDrillResult(for item: ShortcutItem, correct: Bool, quality: Int, reactionMs: Double?) {
+        arenaSessionTotal += 1
+        var card = state.cards[item.id] ?? SM2CardState()
+        card.recordDrill(quality: quality, reactionMs: reactionMs)
+        if correct {
+            arenaSessionRight += 1
+            arenaSessionStreak += 1
+            if card.streak >= 3 && !state.masteredIDs.contains(item.id) {
+                state.masteredIDs.append(item.id)
+                showToast(CoachToast(
+                    kind: .masteryUnlocked,
+                    title: "Mastered: \(item.title)",
+                    subtitle: "3× clean recall streak achieved!",
+                    tokens: item.tokens,
+                    appName: item.appName,
+                    badge: "Mastered ✓"
+                ))
+            }
+        } else {
+            arenaSessionStreak = 0
+        }
+        state.cards[item.id] = card
+        scheduleSaveState()
+    }
+
+    // MARK: - Passive Real-World Usage & Mouse-to-Shortcut Coach
+
+    private func handleLiveRealWorldKey(modifiers: KeyModifiers, keyCode: UInt16, characters: String?) {
+        guard !isHUDVisible && !isTrainerOpen else { return }
+        guard EventMonitorEngine.isShortcutCandidate(modifiers: modifiers, keyCode: keyCode) else { return }
+
+        // Normalize auto-Fn flag on arrows / F-keys for O(1) lookup
+        var lookupMods = modifiers
+        let matched: ShortcutItem?
+        if let hit = liveChordIndex[LiveChordKey(mods: lookupMods, keyCode: keyCode)] {
+            matched = hit
+        } else if lookupMods.contains(.fn) {
+            lookupMods.remove(.fn)
+            matched = liveChordIndex[LiveChordKey(mods: lookupMods, keyCode: keyCode)]
+        } else {
+            matched = nil
+        }
+
+        guard let matched, !matched.isDisabledOnSystem else {
+            // Respect Keystroke Echo for unknown shortcuts when user turns off "Only known shortcuts"
+            if state.settings.keystrokeEchoEnabled && !state.settings.keystrokeEchoOnlyKnownShortcuts {
+                let now = Date()
+                if now.timeIntervalSince(lastEchoToastTime) >= 0.6 {
+                    lastEchoToastTime = now
+                    let toks = modifiers.symbols + [KeyCodeMap.label(forKeyCode: keyCode)]
+                    showToast(CoachToast(
+                        kind: .keystrokeEcho,
+                        title: toks.joined(separator: " "),
+                        subtitle: "Unmapped chord pressed in \(activeAppName)",
+                        tokens: toks,
+                        appName: activeAppName,
+                        badge: "Key Echo"
+                    ), duration: 1.8)
+                }
+            }
+            return
+        }
+
+        var card = state.cards[matched.id] ?? SM2CardState()
+        card.recordRealWorldUse()
+        state.cards[matched.id] = card
+        state.totalShortcutsUsedLive += 1
+
+        let wasAlreadyMastered = state.masteredIDs.contains(matched.id)
+        var justMastered = false
+        if card.realWorldUses >= state.settings.autoMasterAfterUses && !wasAlreadyMastered {
+            state.masteredIDs.append(matched.id)
+            justMastered = true
+        }
+        scheduleSaveState()
+
+        if justMastered {
+            lastEchoToastTime = Date()
+            showToast(CoachToast(
+                kind: .masteryUnlocked,
+                title: "Mastered in Real Use: \(matched.title)",
+                subtitle: "Used \(card.realWorldUses)× naturally in \(matched.appName)",
+                tokens: matched.tokens,
+                appName: matched.appName,
+                badge: "Mastered ✓"
+            ))
+        } else if state.settings.keystrokeEchoEnabled && !wasAlreadyMastered {
+            let now = Date()
+            if now.timeIntervalSince(lastEchoToastTime) >= 0.6 {
+                lastEchoToastTime = now
+                showToast(CoachToast(
+                    kind: .keystrokeEcho,
+                    title: matched.title,
+                    subtitle: matched.description,
+                    tokens: matched.tokens,
+                    appName: matched.appName,
+                    badge: "\(card.realWorldUses)× used"
+                ), duration: 2.2)
+            }
+        }
+    }
+
+    private func handleMouseClickCoach(element: AXUIElement) {
+        guard Date().timeIntervalSince(lastMouseCoachTime) > 1.8 else { return }
+
+        var roleRef: CFTypeRef?
+        AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef)
+        let role = (roleRef as? String) ?? ""
+
+        // Case 1: User clicked a macOS Menu Item that literally carries a shortcut!
+        if role == "AXMenuItem" {
+            var titleRef: CFTypeRef?
+            var cmdCharRef: CFTypeRef?
+            var cmdModsRef: CFTypeRef?
+            var cmdGlyphRef: CFTypeRef?
+            AXUIElementCopyAttributeValue(element, kAXTitleAttribute as CFString, &titleRef)
+            AXUIElementCopyAttributeValue(element, "AXMenuItemCmdChar" as CFString, &cmdCharRef)
+            AXUIElementCopyAttributeValue(element, "AXMenuItemCmdModifiers" as CFString, &cmdModsRef)
+            AXUIElementCopyAttributeValue(element, "AXMenuItemCmdGlyph" as CFString, &cmdGlyphRef)
+
+            let title = (titleRef as? String) ?? ""
+            let cmdChar = (cmdCharRef as? String) ?? ""
+            let cmdGlyph = (cmdGlyphRef as? Int) ?? 0
+            let cmdMods = (cmdModsRef as? Int) ?? 0
+
+            let keyLabel: String?
+            if cmdGlyph != 0, let mapped = KeyCodeMap.axGlyphToLabel[cmdGlyph] {
+                keyLabel = mapped
+            } else if !cmdChar.trimmingCharacters(in: .whitespaces).isEmpty {
+                keyLabel = KeyCodeMap.normalizeKeyLabel(cmdChar)
+            } else {
+                keyLabel = nil
+            }
+
+            if let kl = keyLabel, !title.isEmpty {
+                let tokens = KeyModifiers(axMenuModifiers: cmdMods).symbols + [kl]
+                recordAndShowMouseCoach(title: title, tokens: tokens)
+                return
+            }
+        }
+
+        // Case 2: User clicked a window traffic light or labeled toolbar button that matches a shortcut!
+        if role == "AXButton" {
+            var subroleRef: CFTypeRef?
+            var titleRef: CFTypeRef?
+            var descRef: CFTypeRef?
+            AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subroleRef)
+            AXUIElementCopyAttributeValue(element, kAXTitleAttribute as CFString, &titleRef)
+            AXUIElementCopyAttributeValue(element, kAXDescriptionAttribute as CFString, &descRef)
+
+            let subrole = (subroleRef as? String) ?? ""
+            if subrole == "AXMinimizeButton" {
+                recordAndShowMouseCoach(title: "Minimize Window", tokens: ["⌘", "M"], matchID: "mac.minimize")
+            } else if subrole == "AXFullScreenButton" {
+                recordAndShowMouseCoach(title: "Toggle Full Screen", tokens: ["⌃", "⌘", "F"], matchID: "mac.fullscreen_space")
+            } else {
+                let label = ((titleRef as? String) ?? (descRef as? String) ?? "").trimmingCharacters(in: .whitespaces)
+                if label.count >= 3 {
+                    let low = label.lowercased()
+                    if let hit = shortcutsForActiveApp().first(where: { $0.title.lowercased() == low || $0.menuPath?.last?.lowercased() == low }) {
+                        recordAndShowMouseCoach(title: hit.title, tokens: hit.tokens, matchID: hit.id)
+                    }
+                }
+            }
+        }
+    }
+
+    private func recordAndShowMouseCoach(title: String, tokens: [String], matchID: String? = nil) {
+        lastMouseCoachTime = Date()
+        let pool = shortcutsForActiveApp() + globalLayerShortcuts()
+        let matched = (matchID.flatMap { id in pool.first(where: { $0.id == id }) })
+            ?? pool.first(where: { $0.tokens == tokens || $0.title.caseInsensitiveCompare(title) == .orderedSame })
+
+        let targetID = matched?.id ?? "missed.\(canonicalActiveAppID).\(title.lowercased())"
+        var card = state.cards[targetID] ?? SM2CardState()
+        card.recordMouseMiss()
+        state.cards[targetID] = card
+        state.totalMouseMissesCaught += 1
+        scheduleSaveState()
+
+        showToast(CoachToast(
+            kind: .mouseCoach,
+            title: "Shortcut Tip: \(matched?.title ?? title)",
+            subtitle: matched?.description ?? "Use this key combo instead of clicking in \(activeAppName).",
+            tokens: tokens,
+            appName: activeAppName,
+            badge: "Clicked \(card.mouseMisses)×"
+        ), duration: 3.6)
+    }
+
+    public func showToast(_ toast: CoachToast, duration: TimeInterval = 3.0) {
+        toastHideTimer?.invalidate()
+        activeToast = toast
+        windowManager?.showToastPill()
+        toastHideTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                self?.activeToast = nil
+                self?.windowManager?.hideToastPill()
+            }
+        }
+    }
+
+    // MARK: - Frontmost App & Event Wiring
+
+    private func captureCurrentFrontmostApp() {
+        if let app = NSWorkspace.shared.frontmostApplication,
+           app.bundleIdentifier != Bundle.main.bundleIdentifier {
+            updateActiveApp(app)
+        }
+    }
+
+    private func setupWorkspaceObserver() {
+        let nc = NSWorkspace.shared.notificationCenter
+        workspaceObserver = nc.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            Task { @MainActor in
+                guard let self else { return }
+                if app.bundleIdentifier == Bundle.main.bundleIdentifier { return }
+                self.updateActiveApp(app)
+                if self.isXRayActive {
+                    self.hideXRay()
+                }
+            }
+        }
+        launchObserver = nc.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshRunningApps()
+                self?.lastLiveSyncEvent = "App launched — live list refreshed"
+            }
+        }
+        terminateObserver = nc.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let bid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+            Task { @MainActor in
+                self?.refreshRunningApps()
+                if let bid { self?.axMenuScraper.invalidateCache(forBundleID: bid) }
+            }
+        }
+    }
+
+    private func updateActiveApp(_ app: NSRunningApplication) {
+        let bid = app.bundleIdentifier ?? "unknown.app"
+        let name = app.localizedName ?? bid
+        let pid = app.processIdentifier
+        if bid != activeAppBundleID || pid != activeAppPID {
+            activeAppBundleID = bid
+            activeAppName = name
+            activeAppPID = pid
+            activeAppIcon = app.icon
+            rebuildLiveChordIndex()
+            refreshLiveMenusForActiveApp()
+        }
+    }
+
+    private func setupEventCallbacks() {
+        eventEngine.onCarbonHotKey = { [weak self] id in
+            guard let self else { return }
+            switch id {
+            case EventMonitorEngine.hkToggleHUD:      self.toggleHUD()
+            case EventMonitorEngine.hkOpenTrainer:    self.openTrainer()
+            case EventMonitorEngine.hkToggleXRay:     self.toggleXRay()
+            case EventMonitorEngine.hkToggleStrip:    self.togglePinnedStrip()
+            case EventMonitorEngine.hkKeychronStudio: self.openKeychronStudio()
+            default: break
+            }
+        }
+
+        eventEngine.onHoldPeekStart = { [weak self] trigger in
+            self?.showPeekHUD(trigger: trigger)
+        }
+
+        eventEngine.onHoldPeekEnd = { [weak self] in
+            guard let self, self.isHUDPeekMode else { return }
+            self.hideHUD()
+        }
+
+        eventEngine.onPinPeekRequested = { [weak self] in
+            self?.pinPeekHUD()
+        }
+
+        eventEngine.shouldIgnoreMouseDownAtPoint = { [weak self] cgPt in
+            self?.windowManager?.isCGPointInsideHUD(cgPt) ?? false
+        }
+
+        eventEngine.onHeldModifiersChanged = { [weak self] mods in
+            guard let self else { return }
+            self.heldModifiers = mods
+            if mods.isEmpty || self.isHUDVisible || self.isTrainerOpen {
+                self.windowManager?.hideModifierRibbon()
+            } else if !self.shortcutsMatchingHeldModifiers(mods).isEmpty {
+                self.windowManager?.showModifierRibbon()
+            } else {
+                self.windowManager?.hideModifierRibbon()
+            }
+        }
+
+        eventEngine.onTrainerModifiersChanged = { [weak self] mods in
+            self?.trainerLivePressedMods = mods
+        }
+
+        eventEngine.onLiveKeyChordPressed = { [weak self] mods, code, chars in
+            self?.handleLiveRealWorldKey(modifiers: mods, keyCode: code, characters: chars)
+        }
+
+        eventEngine.onMouseClickedAXElement = { [weak self] el, _ in
+            self?.handleMouseClickCoach(element: el)
+        }
+
+        eventEngine.onTrainerCapturedKey = { [weak self] mods, code, chars in
+            self?.handleTrainerPhysicalKey(modifiers: mods, keyCode: code, characters: chars) ?? false
+        }
+    }
+
+    private func syncSettingsToEventEngine() {
+        eventEngine.holdLeftCmdEnabled = state.settings.holdLeftCmdPeekEnabled
+        eventEngine.holdLeftCmdDelay = state.settings.holdLeftCmdDelay
+        eventEngine.holdLeftOptEnabled = state.settings.holdLeftOptPeekEnabled
+        eventEngine.holdLeftOptDelay = state.settings.holdLeftOptDelay
+        eventEngine.liveModifierRibbonEnabled = state.settings.liveModifierRibbonEnabled
+        eventEngine.mouseCoachEnabled = state.settings.mouseToShortcutCoachEnabled
+    }
+
+    private func startTimers() {
+        trustPollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                let nowTrusted = AXIsProcessTrusted()
+                if nowTrusted != self.isAccessibilityTrusted {
+                    self.isAccessibilityTrusted = nowTrusted
+                    if nowTrusted {
+                        self.eventEngine.tryStartEventTap()
+                        self.refreshLiveMenusForActiveApp(force: true)
+                    }
+                    self.writeLiveStatusSnapshot()
+                }
+            }
+        }
+
+        configRefreshTimer = Timer.scheduledTimer(withTimeInterval: 90.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.rebuildCatalog()
+            }
+        }
+    }
+
+    private func applyLaunchAtLogin(_ enabled: Bool) {
+        if #available(macOS 13.0, *) {
+            do {
+                if enabled { try SMAppService.mainApp.register() }
+                else { try SMAppService.mainApp.unregister() }
+            } catch {
+                // Non-fatal on unsigned ad-hoc dev bundles
+            }
+        }
+    }
+
+    public func scheduleSaveState() {
+        saveDebounceTimer?.invalidate()
+        saveDebounceTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, let data = self.persistence.serializeState(self.state) else { return }
+                let store = self.persistence
+                DispatchQueue.global(qos: .utility).async {
+                    store.saveRawData(data)
+                }
+            }
+        }
+    }
+
+    public func saveState() {
+        saveDebounceTimer?.invalidate()
+        saveDebounceTimer = nil
+        persistence.save(state)
+    }
+
+    public func writeLiveStatusSnapshot() {
+        let auditPayload: [[String: Any]] = auditEntries.map { a in
+            [
+                "chord": a.chord,
+                "owner": a.owner,
+                "status": a.status,
+                "scope": a.scope,
+                "notes": a.notes,
+                "isConflict": a.isConflict
+            ]
+        }
+        let payload: [String: Any] = [
+            "running": true,
+            "pid": ProcessInfo.processInfo.processIdentifier,
+            "active_app": activeAppName,
+            "shortcuts_loaded": curatedAndConfigShortcuts.count,
+            "live_menu_items": liveMenuShortcuts.count,
+            "synced_sources": syncedConfigSources,
+            "keychron_connected": keychronSnapshot != nil,
+            "keychron_product": keychronSnapshot?.productName ?? "",
+            "via_version": keychronSnapshot?.viaProtocolVersion ?? 0,
+            "accessibility_trusted": isAccessibilityTrusted,
+            "event_tap_active": eventEngine.isEventTapActive,
+            "mastered": state.masteredIDs.count,
+            "live_uses": state.totalShortcutsUsedLive,
+            "mouse_misses": state.totalMouseMissesCaught,
+            "conflicts": auditEntries.filter(\.isConflict).count,
+            "entries": auditPayload,
+            "state_path": persistence.stateURL.path
+        ]
+        let store = persistence
+        DispatchQueue.global(qos: .utility).async {
+            store.writeStatusSnapshot(payload)
+        }
+    }
+
+    // MARK: - URL Scheme Routing (`keysight://...`)
+
+    public func handleURL(_ url: URL) {
+        guard url.scheme == "keysight" else { return }
+        let host = (url.host ?? "").lowercased()
+        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let query = comps?.queryItems?.first(where: { $0.name == "q" })?.value
+
+        switch host {
+        case "toggle", "hud":
+            toggleHUD(initialQuery: query)
+        case "show", "open":
+            toggleHUD(forceOpen: true, initialQuery: query)
+        case "hide":
+            hideHUD()
+        case "search":
+            toggleHUD(forceOpen: true, scope: .allApps, initialQuery: query ?? "")
+        case "audit", "conflicts":
+            rebuildCatalog()
+            toggleHUD(forceOpen: true, scope: .auditConflicts)
+        case "status":
+            writeLiveStatusSnapshot()
+        case "train", "drill":
+            openTrainer(tab: .liveArena)
+        case "quiz":
+            openTrainer(tab: .speedQuiz)
+        case "tours":
+            openTrainer(tab: .guidedTours)
+        case "xray":
+            toggleXRay()
+        case "strip":
+            togglePinnedStrip()
+        case "keychron", "q12", "firmware":
+            openKeychronStudio()
+        case "settings":
+            openSettings()
+        case "refresh":
+            rebuildCatalog()
+            refreshRunningApps()
+            refreshKeychronFirmware()
+            refreshLiveMenusForActiveApp(force: true)
+        default:
+            toggleHUD(forceOpen: true)
+        }
+    }
+}

@@ -1,0 +1,245 @@
+import AppKit
+import Foundation
+
+@MainActor
+final class KeySightAppDelegate: NSObject, NSApplicationDelegate {
+    private var controller: KeySightController!
+    private var windowManager: OverlayWindowManager!
+    private var menuBar: MenuBarManager!
+    private var agentServer: KeySightAgentServer!
+    private var distObserver: NSObjectProtocol?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Single-instance check: if another KeySight is running, tell it to open the HUD and exit cleanly
+        if let bundleID = Bundle.main.bundleIdentifier {
+            let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            if running.count > 1 {
+                DistributedNotificationCenter.default().postNotificationName(
+                    NSNotification.Name("us.thisness.keysight.command"),
+                    object: "keysight://toggle",
+                    userInfo: nil,
+                    deliverImmediately: true
+                )
+                NSApp.terminate(nil)
+                return
+            }
+        }
+
+        // Menu-bar agent app (no Dock icon clutter, floats cleanly over Full-Screen Spaces & Spaceman workspaces)
+        NSApp.setActivationPolicy(.accessory)
+
+        controller = KeySightController()
+        windowManager = OverlayWindowManager(controller: controller)
+        controller.attachWindowManager(windowManager)
+        menuBar = MenuBarManager(controller: controller)
+        controller.startMonitoring()
+
+        agentServer = KeySightAgentServer(controller: controller)
+        agentServer.start()
+
+        // Listen for CLI commands via DistributedNotificationCenter
+        distObserver = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("us.thisness.keysight.command"),
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let urlStr = note.object as? String, let url = URL(string: urlStr) else { return }
+            Task { @MainActor in
+                self?.controller.handleURL(url)
+            }
+        }
+
+        // Handle optional launch argument like --show, --train, --xray, --audit
+        let args = CommandLine.arguments
+        if args.contains("--train") {
+            controller.openTrainer(tab: .liveArena)
+        } else if args.contains("--xray") {
+            controller.toggleXRay()
+        } else if args.contains("--keychron") {
+            controller.openKeychronStudio()
+        } else if args.contains("--audit") {
+            controller.toggleHUD(forceOpen: true, scope: .auditConflicts)
+        } else if args.contains("--show") || !args.contains("--background") {
+            // Show welcoming HUD immediately on first interactive launch so user sees it work right away!
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                self?.controller.toggleHUD(forceOpen: true)
+            }
+        }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            controller?.handleURL(url)
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        controller?.toggleHUD(forceOpen: true)
+        return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        agentServer?.stop()
+        controller?.eventEngine.stop()
+        controller?.saveState()
+    }
+}
+
+@MainActor
+func runSelfTest() -> Int32 {
+    var passed = 0
+    var failed = 0
+    func check(_ name: String, _ cond: Bool, _ detail: String = "") {
+        if cond {
+            passed += 1
+            print("  [PASS] \(name)\(detail.isEmpty ? "" : " — \(detail)")")
+        } else {
+            failed += 1
+            print("  [FAIL] \(name)\(detail.isEmpty ? "" : " — \(detail)")")
+        }
+    }
+
+    print("=== KeySight Built-In Self-Test ===")
+
+    // 1. KeyCodeMap chord parsing, literal "/" keycaps, ranges & non-chords
+    let altArrows = KeyCodeMap.parseChords(from: ["⌥", "↑", "/", "↓"])
+    check("Parse ⌥ ↑ / ↓", altArrows.count == 2 && altArrows[0].matches(modifiers: [.option, .fn], keyCode: 126, characters: nil) && altArrows[1].matches(modifiers: [.option], keyCode: 125, characters: nil), "\(altArrows.count) chords")
+
+    let lockChords = KeyCodeMap.parseChords(from: ["⌃", "⌘", "Q"])
+    check("Parse & Match ⌃ ⌘ Q (Lock Screen)", lockChords.count == 1 && lockChords[0].matches(modifiers: [.control, .command], keyCode: 12, characters: "q"))
+
+    let spacemanWS = KeyCodeMap.parseChords(from: ["⌥", "1", "–", "0"])
+    check("Parse Spaceman ⌥ 1 – 0 range", spacemanWS.count == 10 && spacemanWS.contains { $0.matches(modifiers: [.option], keyCode: 19, characters: "2") }, "\(spacemanWS.count) workspace chords")
+
+    let finderViews = KeyCodeMap.parseChords(from: ["⌘", "1", "–", "4"])
+    check("Parse Finder ⌘ 1 – 4 range", finderViews.count == 4, "\(finderViews.count) chords")
+
+    let hudSlash = KeyCodeMap.parseChords(from: ["⌃", "⌥", "⌘", "/"])
+    check("Parse literal slash ⌃ ⌥ ⌘ /", hudSlash.count == 1 && hudSlash[0].key == "/" && hudSlash[0].modifiers == .hyper3 && !KeyCodeMap.isSeparatorToken(["⌃", "⌥", "⌘", "/"], at: 3))
+
+    let optSlash = KeyCodeMap.parseChords(from: ["⌥", "/"])
+    check("Parse literal slash ⌥ /", optSlash.count == 1 && optSlash[0].key == "/" && optSlash[0].modifiers == [.option])
+
+    let bareSlash = KeyCodeMap.parseChords(from: ["/"])
+    check("Parse standalone /", bareSlash.count == 1 && bareSlash[0].key == "/" && !KeyCodeMap.isSeparatorToken(["/"], at: 0))
+
+    let ytMute = KeyCodeMap.parseChords(from: ["M", "or", "/", "or", "F"])
+    check("Parse M or / or F", ytMute.count == 3 && ytMute[1].key == "/", "\(ytMute.map(\.key))")
+
+    let gesture = KeyCodeMap.parseChords(from: ["Hold Titlebar", "then", "⌃", "←", "/", "→"])
+    check("Reject multi-step gesture phrase", gesture.isEmpty)
+
+    let hyperB = KeyCodeMap.parseChords(from: ["⌃", "⌥", "⌘", "B"])
+    check("Parse Hammerspoon ⌃ ⌥ ⌘ B", hyperB.count == 1 && hyperB[0].matches(modifiers: .hyper3, keyCode: 11, characters: "b"))
+
+    // 2. LiveConfigParser on local machine configs (informational when configs aren't installed on this Mac)
+    let parser = LiveConfigParser()
+    let live = parser.parseAll()
+    print("  [INFO] LiveConfigParser synced sources (\(live.syncedSources.count)): \(live.syncedSources.joined(separator: ", "))")
+
+    // 3. Controller catalog uniqueness, search ranking & Guided Tours integrity
+    let ctrl = KeySightController()
+    let allCuratedIDs = CuratedCatalog.allShortcuts.map(\.id)
+    check("No duplicate curated shortcut IDs", allCuratedIDs.count == Set(allCuratedIDs).count, "\(allCuratedIDs.count) unique curated shortcuts across \(CuratedCatalog.allProfiles.count) profiles")
+    check("Exhaustive catalog populated", ctrl.curatedAndConfigShortcuts.count >= 250, "\(ctrl.curatedAndConfigShortcuts.count) shortcuts")
+
+    ctrl.hudScope = .allApps
+    ctrl.searchQuery = "switch conversation"
+    let convHits = ctrl.filteredHUDShortcuts()
+    check("Search 'switch conversation' finds Antigravity ⌥↑/↓ & ⌘K", convHits.contains { $0.id == "agy.prev_next_conversation" } && convHits.contains { $0.id == "agy.search_conversations" }, "top: \(convHits.first?.title ?? "none")")
+
+    ctrl.searchQuery = "spaceman move window"
+    let smHits = ctrl.filteredHUDShortcuts()
+    check("Search 'spaceman move window' finds ⌥⇧1–0 & ⌥⇧H/J/K/L", smHits.contains { $0.id == "sm.move_window_workspace" } && smHits.contains { $0.id == "sm.move_tile_left" }, "top: \(smHits.first?.title ?? "none")")
+
+    ctrl.searchQuery = "lock screen"
+    let lockHits = ctrl.filteredHUDShortcuts()
+    check("Search 'lock screen' finds ⌃⌘Q", lockHits.first?.id == "sys.lock_screen", "top: \(lockHits.first?.title ?? "none")")
+
+    ctrl.searchQuery = "sleep"
+    let sleepHits = ctrl.filteredHUDShortcuts()
+    check("Search 'sleep' finds Display Sleep, Mac Sleep & Raycast", sleepHits.contains { $0.id == "sys.sleep_display" } && sleepHits.contains { $0.id == "sys.sleep_mac" } && sleepHits.contains { $0.id == "ray.system_sleep_lock" }, "\(sleepHits.count) matches")
+
+    // 4. SM-2 Spaced Repetition math
+    var card = SM2CardState()
+    card.recordDrill(quality: 5, reactionMs: 950)
+    card.recordDrill(quality: 4, reactionMs: 1100)
+    check("SM-2 progression & streak", card.repetitions == 2 && card.streak == 2 && card.intervalDays >= 4, "interval=\(card.intervalDays)d ease=\(String(format: "%.2f", card.easeFactor))")
+    card.recordMouseMiss()
+    check("SM-2 mouse miss prioritizes card immediately", card.mouseMisses == 1 && card.streak == 0 && card.isDue)
+
+    // 5. Guided Tours integrity (every tour shortcut ID exists in catalog!)
+    let idSet = Set(ctrl.curatedAndConfigShortcuts.map(\.id))
+    let missingTourIDs = CuratedCatalog.guidedTours.flatMap(\.shortcutIDs).filter { !idSet.contains($0) }
+    check("All Guided Tour shortcut IDs valid", missingTourIDs.isEmpty, missingTourIDs.isEmpty ? "\(CuratedCatalog.guidedTours.count) tours verified" : "missing: \(missingTourIDs)")
+
+    // 6. Cross-layer logical conflict detector
+    let syntheticConflictA = ShortcutItem(id: "test.a", appID: "layer.testA", appName: "TestA", category: "Test", title: "Action A", description: "A", tokens: ["⌃", "⌥", "⌘", "Z"], isGlobal: true)
+    let syntheticConflictB = ShortcutItem(id: "test.b", appID: "layer.testB", appName: "TestB", category: "Test", title: "Action B", description: "B", tokens: ["⌃", "⌥", "⌘", "Z"], isGlobal: true)
+    let detected = LiveConfigParser.detectLogicalConflicts(allShortcuts: [syntheticConflictA, syntheticConflictB])
+    check("Logical cross-layer conflict detection", detected.count == 1 && detected[0].isConflict, detected.first?.owner ?? "none")
+
+    // 7. Accessibility live menu scraping check (if trusted in current context)
+    if AXIsProcessTrusted() {
+        if let finder = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first {
+            let scraped = ctrl.axMenuScraper.scrapeMenus(pid: finder.processIdentifier, bundleID: "com.apple.finder", appName: "Finder", forceRefresh: true)
+            check("Live AXMenuScraper on Finder", scraped.count >= 20, "\(scraped.count) live Finder menu shortcuts scraped")
+        }
+    } else {
+        print("  [INFO] Accessibility not yet granted to KeySight.app — live AX menu check deferred.")
+    }
+
+    // 8. QMK / VIA Keycode Codec round-trip & edge cases
+    let lockEncoded = QMKKeycodeCodec.encode(chord: KeyChord(modifiers: [.control, .command], key: "Q"))
+    let lockDecoded = lockEncoded.map { QMKKeycodeCodec.decode($0) }
+    check("QMK Codec round-trip ⌃⌘Q -> 0x0914", lockEncoded == 0x0914 && lockDecoded?.tokens == ["⌃", "⌘", "Q"])
+
+    let ksEncoded = QMKKeycodeCodec.encode(chord: KeyChord(modifiers: .hyper3, key: "/"))
+    let ksDecoded = ksEncoded.map { QMKKeycodeCodec.decode($0) }
+    check("QMK Codec round-trip ⌃⌥⌘/ -> 0x0D38", ksEncoded == 0x0D38 && ksDecoded?.tokens == ["⌃", "⌥", "⌘", "/"])
+
+    let fnEncoded = QMKKeycodeCodec.encode(chord: KeyChord(modifiers: [.fn, .control], key: "F"))
+    check("QMK Codec rejects non-USB .fn modifier", fnEncoded == nil)
+
+    let shiftedQ = QMKKeycodeCodec.encode(chord: KeyChord(modifiers: [.command], key: "?"))
+    check("QMK Codec encodes shifted ? with Shift bit", shiftedQ == 0x0A38, String(format: "0x%04X", shiftedQ ?? 0))
+
+    let osmDecoded = QMKKeycodeCodec.decode(0x52A2)
+    check("QMK Codec decodes QK_ONE_SHOT_MOD (0x52A2)", osmDecoded.category == "Layer" && osmDecoded.shortLabel.hasPrefix("OS") && osmDecoded.fullName.contains("One-Shot"), osmDecoded.shortLabel)
+
+    let l2FactoryOk = QMKKeycodeCodec.q12HELayout.first(where: { $0.row == 5 && $0.col == 5 })?.factoryCode(forLayer: 2) == 0x00E3
+                   && QMKKeycodeCodec.q12HELayout.first(where: { $0.row == 5 && $0.col == 6 })?.factoryCode(forLayer: 2) == 0x00E2
+    check("Q12PhysicalKey Layer 2 Windows factory codes", l2FactoryOk)
+
+    // 9. Cross-platform Keychron backup JSON decoding (Windows PascalCase -> macOS)
+    let winBackupJSON = """
+    {"SyncedAtUtc":"2026-11-28T12:00:00Z","ProductName":"Keychron Q12 HE","VendorId":13364,"ProductId":3008,"ViaProtocolVersion":12,"LayerCount":1,"Layers":[[[41]]],"EncodersCw":[169],"EncodersCcw":[170],"MacroCount":16,"MacroBufferSize":1024,"Macros":["hello"]}
+    """
+    let decodedCross = KeychronFirmwareSnapshot.decodeCrossPlatform(from: Data(winBackupJSON.utf8))
+    check("Cross-OS Windows PascalCase Q12 backup decode", decodedCross?.productName == "Keychron Q12 HE" && decodedCross?.keycode(layer: 0, row: 0, col: 0) == 41 && decodedCross?.encodersCW.first == 169 && decodedCross?.macros.first == "hello")
+
+    // 10. ShortcutRebindEngine backend target resolution (read-only)
+    if let smItem = ctrl.curatedAndConfigShortcuts.first(where: { $0.id == "sm.flip_split" }),
+       let hsItem = ctrl.curatedAndConfigShortcuts.first(where: { $0.id == "hs.sonos_toggle" }),
+       let chrItem = ctrl.curatedAndConfigShortcuts.first(where: { $0.id == "chr.split_view" }),
+       let vscItem = ctrl.curatedAndConfigShortcuts.first(where: { $0.id == "vsc.palette" }) {
+        let b1 = ctrl.rebindEngine.backend(for: smItem)
+        let b2 = ctrl.rebindEngine.backend(for: hsItem)
+        let b3 = ctrl.rebindEngine.backend(for: chrItem)
+        let b4 = ctrl.rebindEngine.backend(for: vscItem)
+        check("ShortcutRebindEngine real backends resolved", b1.isRealSystemWrite && b2.isRealSystemWrite && b3.isRealSystemWrite && b4.isRealSystemWrite)
+    }
+
+    print("=== Summary: \(passed) passed, \(failed) failed ===")
+    return failed == 0 ? 0 : 1
+}
+
+MainActor.assumeIsolated {
+    if CommandLine.arguments.contains("--self-test") {
+        exit(runSelfTest())
+    }
+    let app = NSApplication.shared
+    let delegate = KeySightAppDelegate()
+    app.delegate = delegate
+    app.run()
+}

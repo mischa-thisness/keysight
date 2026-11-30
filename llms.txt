@@ -1,0 +1,43 @@
+# KeySight — Cross-OS Native Shortcut Overlay, Auditor, Trainer & Keychron QMK/VIA Studio (v1.2.0)
+
+> Zero-cloud, native macOS (SwiftUI/AppKit) and Windows 11 (.NET 8 WPF/Win32) shortcut overlay HUD, live menu/UI Automation scraper, conflict auditor, SM-2 muscle-memory trainer, Keychron Q12 HE USB Raw HID (VIA v12) studio, and embedded MCP/REST/OpenAPI/SSE AI agent server.
+
+## Quick AI Agent Connection
+
+- **Streamable HTTP MCP (embedded in KeySight.app & KeySightWin.exe):** `http://127.0.0.1:18430/mcp`
+- **Stdio MCP (cross-platform Python 3 stdlib, zero deps):** `python3 mcp/keysight_mcp.py`
+- **Standalone HTTP MCP (headless / Linux / macOS / Windows):** `python3 mcp/keysight_mcp.py --http --port 18430`
+- **Stdio MCP (Windows native, zero Python):** `KeySightWin.exe --mcp`
+- **OpenAPI 3.1 Schema:** `http://127.0.0.1:18430/openapi.json`
+- **Live SSE State Stream:** `http://127.0.0.1:18430/api/v1/events`
+- **Agent Discovery Manifest:** `http://127.0.0.1:18430/.well-known/agent.json`
+
+## MCP Tools (10)
+- `keysight_status` (read-only): Active app/window, overlay visibility, catalog stats, live config parsers, SM-2 trainer summary, Keychron status, and MCP state
+- `keysight_search_shortcuts` (read-only): Search shortcuts across apps, categories, chord/key combos, or natural-language queries
+- `keysight_list_apps` (read-only): List all indexed application profiles, global layers, running state, and shortcut counts
+- `keysight_audit_conflicts` (read-only): Detect duplicate/conflicting global & per-app bindings, shadowed combos, OS hotkey occupancy, and ergonomic gaps
+- `keysight_overlay`: Show, hide, toggle, or filter the live HUD overlay, Spatial X-Ray badges, or Pinned Practice Strip
+- `keysight_custom_shortcuts`: List, upsert, delete, import, or export custom user shortcuts in `~/.config/keysight/custom_shortcuts.json`
+- `keysight_trainer`: Active-recall SM-2 spaced-repetition trainer (`stats`, `next_card`, `submit_answer`, `reset_deck`)
+- `keysight_keychron`: Keychron Q12 HE / QMK/VIA layer studio (`status`, `list_layers`, `set_layer_binding` with opt-in EEPROM flash guard, `export_profile`)
+- `keysight_config`: Get (secrets redacted) or update `~/.config/keysight/config.json` preferences (`hotkey`, `theme`, `overlay_opacity`, `agent_mcp_enabled`, `agent_allow_hardware_flash`)
+- `keysight_reload`: Immediately reload live config parsers, custom shortcuts, Keychron EEPROM, and live app menus
+
+## MCP Resources (4)
+- `keysight://status`
+- `keysight://shortcuts`
+- `keysight://conflicts`
+- `keysight://config` (secrets redacted)
+
+## MCP Prompts (3)
+- `audit-my-shortcuts`
+- `learn-app-shortcuts`
+- `design-ergonomic-keymap`
+
+## Key Documentation
+- [README.md](README.md): Overview, quickstart, triggers, configuration, and security model
+- [mcp/README.md](mcp/README.md): MCP client configs, REST/SSE API, and safety guardrails
+- [skills/keysight/SKILL.md](skills/keysight/SKILL.md): Portable cross-agent skill instructions
+- [config/config.example.json](config/config.example.json): Shared `~/.config/keysight/config.json` schema
+- [SECURITY.md](SECURITY.md): Threat model, loopback/CSRF/Bearer auth, and opt-in EEPROM flash guard

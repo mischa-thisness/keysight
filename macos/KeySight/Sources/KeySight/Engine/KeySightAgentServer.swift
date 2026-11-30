@@ -1,0 +1,1830 @@
+import AppKit
+import Darwin
+import Foundation
+
+// MARK: - Shared Cross-OS Configuration Store (~/.config/keysight/)
+
+public enum KeySightSharedConfig {
+    public static let defaultPort: UInt16 = 18430
+    private static let fileLock = NSLock()
+
+    public static var configDir: URL {
+        if let envDir = ProcessInfo.processInfo.environment["KEYSIGHT_CONFIG_DIR"],
+           !envDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return URL(fileURLWithPath: (envDir as NSString).expandingTildeInPath, isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/keysight", isDirectory: true)
+    }
+
+    public static var configURL: URL { configDir.appendingPathComponent("config.json") }
+    public static var customShortcutsURL: URL { configDir.appendingPathComponent("custom_shortcuts.json") }
+    public static var trainerStatsURL: URL { configDir.appendingPathComponent("trainer_stats.json") }
+    public static var keychronProfilesURL: URL { configDir.appendingPathComponent("keychron_profiles.json") }
+    public static var keychronBackupsDir: URL { configDir.appendingPathComponent("keychron-backups", isDirectory: true) }
+
+    public static func defaultConfig() -> [String: Any] {
+        [
+            "hotkey_toggle_hud": "Ctrl+Alt+Win+/",
+            "hotkey_toggle_hud_macos": "Ctrl+Opt+Cmd+/",
+            "theme": "obsidian",
+            "overlay_opacity": 0.94,
+            "default_scope": HUDScope.activePlus.rawValue,
+            "hold_left_cmd_peek_enabled": true,
+            "hold_left_cmd_delay": 0.55,
+            "hold_left_opt_peek_enabled": true,
+            "hold_left_opt_delay": 0.65,
+            "live_modifier_ribbon_enabled": true,
+            "mouse_to_shortcut_coach_enabled": true,
+            "keystroke_echo_enabled": true,
+            "keystroke_echo_only_known_shortcuts": true,
+            "hide_mastered_in_hud": false,
+            "only_essentials_in_peek": false,
+            "auto_master_after_uses": 5,
+            "agent_mcp_enabled": true,
+            "agent_mcp_port": Int(defaultPort),
+            "agent_allow_remote": false,
+            "agent_remote_token": "",
+            "agent_allow_hardware_flash": false
+        ]
+    }
+
+    public static func loadConfig() -> [String: Any] {
+        var merged = defaultConfig()
+        fileLock.lock()
+        defer { fileLock.unlock() }
+        if let data = try? Data(contentsOf: configURL),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            for (k, v) in obj { merged[k] = v }
+        }
+        return merged
+    }
+
+    public static func saveConfig(_ cfg: [String: Any]) {
+        saveJSONObject(cfg, to: configURL)
+    }
+
+    public static func saveJSONObject(_ obj: Any, to url: URL) {
+        fileLock.lock()
+        defer { fileLock.unlock() }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) else { return }
+        var out = data
+        out.append(0x0A)
+        let tmp = url.deletingLastPathComponent().appendingPathComponent("\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        do {
+            try out.write(to: tmp, options: .atomic)
+            _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
+        } catch {
+            try? out.write(to: url, options: .atomic)
+            try? FileManager.default.removeItem(at: tmp)
+        }
+    }
+
+    public static func resolvePort(cfg: [String: Any]? = nil) -> UInt16 {
+        if let envPort = ProcessInfo.processInfo.environment["KEYSIGHT_MCP_PORT"],
+           let p = UInt16(envPort.trimmingCharacters(in: .whitespacesAndNewlines)), p >= 1024 {
+            return p
+        }
+        let c = cfg ?? loadConfig()
+        if let p = c["agent_mcp_port"] as? Int, p >= 1024, p <= 65535 {
+            return UInt16(p)
+        }
+        return defaultPort
+    }
+
+    public static func resolveEffectiveToken(cfg: [String: Any]? = nil) -> String {
+        if let envTok = ProcessInfo.processInfo.environment["KEYSIGHT_MCP_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envTok.isEmpty {
+            return envTok
+        }
+        let c = cfg ?? loadConfig()
+        return (c["agent_remote_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    public static func isMcpEnabled(cfg: [String: Any]? = nil) -> Bool {
+        let c = cfg ?? loadConfig()
+        return (c["agent_mcp_enabled"] as? Bool) ?? true
+    }
+
+    public static func isHardwareFlashAllowed(cfg: [String: Any]? = nil) -> Bool {
+        let c = cfg ?? loadConfig()
+        return (c["agent_allow_hardware_flash"] as? Bool) ?? false
+    }
+
+    public static func isRemoteAllowed(cfg: [String: Any]? = nil) -> Bool {
+        let c = cfg ?? loadConfig()
+        return ((c["agent_allow_remote"] as? Bool) ?? false) && !resolveEffectiveToken(cfg: c).isEmpty
+    }
+
+    public static func redactConfig(_ cfg: [String: Any]) -> [String: Any] {
+        var copy = cfg
+        if let tok = copy["agent_remote_token"] as? String, !tok.isEmpty {
+            copy["agent_remote_token"] = "***REDACTED***"
+        }
+        if let envTok = ProcessInfo.processInfo.environment["KEYSIGHT_MCP_TOKEN"], !envTok.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            copy["env_token_override"] = "***REDACTED***"
+        }
+        copy["config_dir"] = configDir.path
+        copy["config_path"] = configURL.path
+        return copy
+    }
+
+    public static func loadCustomShortcuts() -> [ShortcutItem] {
+        fileLock.lock()
+        let rawData = try? Data(contentsOf: customShortcutsURL)
+        fileLock.unlock()
+        guard let data = rawData, let obj = try? JSONSerialization.jsonObject(with: data) else { return [] }
+        let arr: [[String: Any]]
+        if let a = obj as? [[String: Any]] { arr = a }
+        else if let d = obj as? [String: Any], let a = d["shortcuts"] as? [[String: Any]] { arr = a }
+        else { return [] }
+
+        return arr.compactMap { dict in
+            guard let title = dict["title"] as? String, !title.isEmpty else { return nil }
+            let id = (dict["id"] as? String) ?? "custom.\(UUID().uuidString.prefix(8))"
+            let appID = (dict["app_id"] as? String) ?? "layer.custom"
+            let appName = (dict["app_name"] as? String) ?? appID
+            let category = (dict["category"] as? String) ?? "Custom"
+            let desc = (dict["description"] as? String) ?? "Custom user shortcut."
+            let isGlobal = (dict["is_global"] as? Bool) ?? false
+            let tokens: [String]
+            if let tArr = dict["tokens"] as? [String], !tArr.isEmpty {
+                tokens = tArr
+            } else if let keysStr = dict["keys"] as? String, !keysStr.isEmpty {
+                tokens = KeySightAgentServer.parseChordString(keysStr)
+            } else {
+                return nil
+            }
+            let kws = (dict["keywords"] as? [String]) ?? [title.lowercased(), appName.lowercased(), "custom"]
+            return ShortcutItem(
+                id: id, appID: appID, appName: appName, category: category,
+                title: title, description: desc, tokens: tokens,
+                source: .custom, essential: false, isGlobal: isGlobal,
+                keywords: kws, isCustom: true
+            )
+        }
+    }
+
+    public static func saveCustomShortcuts(_ items: [ShortcutItem]) {
+        let iso = ISO8601DateFormatter().string(from: Date())
+        let arr: [[String: Any]] = items.map { it in
+            [
+                "id": it.id,
+                "app_id": it.appID,
+                "app_name": it.appName,
+                "category": it.category,
+                "title": it.title,
+                "description": it.description,
+                "tokens": it.tokens,
+                "key_string": it.keyString,
+                "is_global": it.isGlobal,
+                "keywords": it.keywords,
+                "updated_utc": iso
+            ]
+        }
+        saveJSONObject(["schema_version": 1, "updated_utc": iso, "shortcuts": arr], to: customShortcutsURL)
+    }
+
+    public static func saveTrainerStats(from state: PersistedState, sessionRight: Int, sessionTotal: Int, sessionStreak: Int) {
+        let isoFmt = ISO8601DateFormatter()
+        var cardsDict: [String: Any] = [:]
+        for (id, card) in state.cards {
+            cardsDict[id] = [
+                "repetitions": card.repetitions,
+                "interval_days": card.intervalDays,
+                "ease_factor": (card.easeFactor * 1000).rounded() / 1000,
+                "next_review_utc": isoFmt.string(from: card.nextReviewDate),
+                "streak": card.streak,
+                "total_correct": card.totalCorrect,
+                "total_wrong": card.totalWrong,
+                "real_world_uses": card.realWorldUses,
+                "mouse_misses": card.mouseMisses,
+                "mastery_score": (card.masteryScore * 1000).rounded() / 1000
+            ]
+        }
+        let payload: [String: Any] = [
+            "cards": cardsDict,
+            "mastered_ids": state.masteredIDs,
+            "pinned_ids": state.pinnedIDs,
+            "total_shortcuts_used_live": state.totalShortcutsUsedLive,
+            "total_mouse_misses_caught": state.totalMouseMissesCaught,
+            "daily_streak_days": state.dailyStreakDays,
+            "session_right": sessionRight,
+            "session_total": sessionTotal,
+            "session_streak": sessionStreak,
+            "updated_utc": isoFmt.string(from: Date())
+        ]
+        saveJSONObject(payload, to: trainerStatsURL)
+    }
+
+    public static func loadKeychronProfiles() -> [String: Any] {
+        fileLock.lock()
+        let rawData = try? Data(contentsOf: keychronProfilesURL)
+        fileLock.unlock()
+        if let data = rawData, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return obj
+        }
+        let layerNames = ["L0: Mac Base", "L1: Mac Fn", "L2: Win Base", "L3: Win Fn", "L4: Custom 1", "L5: Custom 2", "L6: Custom 3", "L7: Custom 4"]
+        let layers: [[String: Any]] = layerNames.enumerated().map { idx, name in
+            ["index": idx, "name": name, "bindings": [String: String](), "encoder_cw": "0x00A9", "encoder_ccw": "0x00AA"]
+        }
+        return [
+            "product_name": "Keychron Q12 HE",
+            "vendor_id": 0x3434,
+            "product_id": 0x0BC0,
+            "via_protocol_version": 12,
+            "layer_count": 8,
+            "layers": layers,
+            "macros": [String](),
+            "updated_utc": ISO8601DateFormatter().string(from: Date())
+        ]
+    }
+}
+
+// MARK: - Embedded Streamable HTTP MCP + REST API v1 + OpenAPI 3.1 + SSE Server (:18430)
+
+public final class KeySightAgentServer: @unchecked Sendable {
+    public static let serverVersion = "1.2.0"
+    public static let supportedProtocols: Set<String> = [
+        "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"
+    ]
+
+    private weak var controller: KeySightController?
+    private let sessionId = "keysightmac-" + UUID().uuidString.prefix(12).lowercased()
+    private let stateLock = NSLock()
+    private var listenFD: Int32 = -1
+    private var running = false
+    private let sseLock = NSLock()
+    private var sseClients: [Int32] = []
+    public private(set) var port: UInt16
+
+    public init(controller: KeySightController) {
+        self.controller = controller
+        self.port = KeySightSharedConfig.resolvePort()
+        syncSharedCustomShortcutsOnStartup()
+    }
+
+    private func syncSharedCustomShortcutsOnStartup() {
+        let shared = KeySightSharedConfig.loadCustomShortcuts()
+        runOnMain { ctrl in
+            let existing = Set(ctrl.state.customShortcuts.map { $0.id.lowercased() })
+            var added = false
+            for sc in shared where !existing.contains(sc.id.lowercased()) {
+                ctrl.state.customShortcuts.append(sc)
+                added = true
+            }
+            if added {
+                ctrl.rebuildCatalog()
+                ctrl.saveState()
+            } else if !ctrl.state.customShortcuts.isEmpty && !FileManager.default.fileExists(atPath: KeySightSharedConfig.customShortcutsURL.path) {
+                KeySightSharedConfig.saveCustomShortcuts(ctrl.state.customShortcuts)
+            }
+        }
+    }
+
+    public func start() {
+        stateLock.lock()
+        if running { stateLock.unlock(); return }
+        running = true
+        stateLock.unlock()
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.serveLoop()
+        }
+    }
+
+    public func stop() {
+        stateLock.lock()
+        running = false
+        let fd = listenFD
+        listenFD = -1
+        stateLock.unlock()
+        if fd >= 0 { Darwin.close(fd) }
+
+        sseLock.lock()
+        let clients = sseClients
+        sseClients.removeAll()
+        sseLock.unlock()
+        for cfd in clients { Darwin.close(cfd) }
+    }
+
+    // MARK: - Main-Thread Helper
+
+    private func runOnMain<T>(_ block: @MainActor (KeySightController) -> T) -> T? {
+        guard let ctrl = controller else { return nil }
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated { block(ctrl) }
+        } else {
+            return DispatchQueue.main.sync {
+                MainActor.assumeIsolated { block(ctrl) }
+            }
+        }
+    }
+
+    // MARK: - Security & Auth
+
+    public static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+        let ab = Array(a.utf8)
+        let bb = Array(b.utf8)
+        guard ab.count == bb.count, !ab.isEmpty else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<ab.count { diff |= ab[i] ^ bb[i] }
+        return diff == 0
+    }
+
+    public static func authorizeRequest(remoteIP: String, bearerToken: String?) -> Bool {
+        let cfg = KeySightSharedConfig.loadConfig()
+        let envTok = ProcessInfo.processInfo.environment["KEYSIGHT_MCP_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let expected = KeySightSharedConfig.resolveEffectiveToken(cfg: cfg)
+        let isLoopback = (remoteIP == "127.0.0.1" || remoteIP == "::1")
+
+        if !isLoopback {
+            guard !expected.isEmpty, let tok = bearerToken?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty else {
+                return false
+            }
+            return constantTimeEquals(tok, expected)
+        }
+
+        if !envTok.isEmpty {
+            guard let tok = bearerToken?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty else {
+                return false
+            }
+            return constantTimeEquals(tok, envTok)
+        }
+        if !expected.isEmpty, let tok = bearerToken?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty {
+            return constantTimeEquals(tok, expected)
+        }
+        return true
+    }
+
+    // MARK: - POSIX TCP HTTP Server (127.0.0.1:18430 by default)
+
+    private func serveLoop() {
+        let cfg = KeySightSharedConfig.loadConfig()
+        let targetPort = KeySightSharedConfig.resolvePort(cfg: cfg)
+        let bindAll = KeySightSharedConfig.isRemoteAllowed(cfg: cfg)
+
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return }
+
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = targetPort.bigEndian
+        if bindAll {
+            addr.sin_addr.s_addr = INADDR_ANY.bigEndian
+        } else {
+            inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+        }
+
+        let bindRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if bindRes != 0 {
+            // Fallback to ephemeral loopback port if preferred port is busy
+            addr.sin_port = 0
+            inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+            let fallbackRes = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard fallbackRes == 0 else { Darwin.close(fd); return }
+        }
+
+        var actualAddr = sockaddr_in()
+        var actualLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &actualAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &actualLen)
+            }
+        }
+        self.port = UInt16(bigEndian: actualAddr.sin_port)
+
+        guard Darwin.listen(fd, 32) == 0 else { Darwin.close(fd); return }
+
+        stateLock.lock()
+        listenFD = fd
+        stateLock.unlock()
+
+        while true {
+            stateLock.lock()
+            let stillRunning = running
+            stateLock.unlock()
+            if !stillRunning { break }
+
+            var clientAddr = sockaddr_in()
+            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let cfd = withUnsafeMutablePointer(to: &clientAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.accept(fd, $0, &clientLen)
+                }
+            }
+            if cfd < 0 { continue }
+
+            var noPipe: Int32 = 1
+            setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noPipe, socklen_t(MemoryLayout<Int32>.size))
+            var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            var sinAddr = clientAddr.sin_addr
+            inet_ntop(AF_INET, &sinAddr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
+            let remoteIP = String(cString: ipBuf)
+
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.handleConnection(fd: cfd, remoteIP: remoteIP)
+            }
+        }
+    }
+
+    private func handleConnection(fd: Int32, remoteIP: String) {
+        var keepOpenForSSE = false
+        defer { if !keepOpenForSSE { Darwin.close(fd) } }
+
+        var tv = timeval(tv_sec: 10, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        let sep = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        var raw = Data()
+        var buf = [UInt8](repeating: 0, count: 8192)
+        var headerRange: Range<Data.Index>? = nil
+        var contentLength = 0
+        let maxBytes = 524288
+
+        while raw.count < maxBytes {
+            let n = Darwin.recv(fd, &buf, buf.count, 0)
+            if n <= 0 { break }
+            raw.append(contentsOf: buf[0..<n])
+            if headerRange == nil, let r = raw.range(of: sep) {
+                headerRange = r
+                let hdrStr = String(data: raw[..<r.lowerBound], encoding: .utf8) ?? ""
+                for line in hdrStr.components(separatedBy: "\r\n").dropFirst() {
+                    if line.lowercased().hasPrefix("content-length:") {
+                        let val = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
+                        if let cl = Int(val) { contentLength = min(max(0, cl), maxBytes) }
+                        break
+                    }
+                }
+            }
+            if let r = headerRange, raw.count >= r.upperBound + contentLength { break }
+        }
+
+        guard let r = headerRange else { return }
+        let headerText = String(data: raw[..<r.lowerBound], encoding: .utf8) ?? ""
+        let bodyEnd = min(raw.count, r.upperBound + contentLength)
+        let reqBody = bodyEnd > r.upperBound ? Data(raw[r.upperBound..<bodyEnd]) : Data()
+
+        let lines = headerText.components(separatedBy: "\r\n")
+        guard let first = lines.first else { return }
+        let parts = first.split(separator: " ")
+        guard parts.count >= 2 else { return }
+
+        let method = String(parts[0]).uppercased()
+        let rawPath = String(parts[1])
+        let qParts = rawPath.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        let routeKey = String(qParts[0]).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let queryString = qParts.count > 1 ? String(qParts[1]) : ""
+
+        var hasOrigin = false
+        var bearerToken: String? = nil
+        for line in lines.dropFirst() where !line.isEmpty {
+            let low = line.lowercased()
+            if low.hasPrefix("origin:") {
+                hasOrigin = true
+            } else if low.hasPrefix("authorization:") {
+                let val = line.dropFirst("authorization:".count).trimmingCharacters(in: .whitespaces)
+                if val.lowercased().hasPrefix("bearer ") {
+                    bearerToken = String(val.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+                }
+            }
+        }
+
+        if hasOrigin {
+            sendHTTP(fd: fd, status: 403, contentType: "application/json",
+                     body: Data("{\"ok\":false,\"error\":\"browser_origin_forbidden\"}".utf8),
+                     extraHeaders: [:], isHead: method == "HEAD")
+            return
+        }
+
+        if !Self.authorizeRequest(remoteIP: remoteIP, bearerToken: bearerToken) {
+            sendHTTP(fd: fd, status: 403, contentType: "application/json",
+                     body: Data("{\"ok\":false,\"error\":\"unauthorized_or_loopback_required\"}".utf8),
+                     extraHeaders: [:], isHead: method == "HEAD")
+            return
+        }
+
+        if routeKey == "api/v1/events" && method == "GET" {
+            if !KeySightSharedConfig.isMcpEnabled() {
+                sendHTTP(fd: fd, status: 503, contentType: "application/json",
+                         body: Data("{\"ok\":false,\"error\":\"agent_mcp_disabled\"}".utf8),
+                         extraHeaders: [:], isHead: false)
+                return
+            }
+            keepOpenForSSE = true
+            serveSSE(fd: fd)
+            return
+        }
+
+        let (status, contentType, bodyData, extra) = handleHTTP(method: method, routeKey: routeKey, queryString: queryString, body: reqBody)
+        sendHTTP(fd: fd, status: status, contentType: contentType, body: bodyData, extraHeaders: extra, isHead: method == "HEAD")
+    }
+
+    private func sendAll(fd: Int32, data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return true }
+            var sent = 0
+            while sent < data.count {
+                let n = Darwin.send(fd, base.advanced(by: sent), data.count - sent, 0)
+                if n <= 0 { return false }
+                sent += n
+            }
+            return true
+        }
+    }
+
+    private func sendHTTP(fd: Int32, status: Int, contentType: String, body: Data, extraHeaders: [String: String], isHead: Bool) {
+        let reason: String
+        switch status {
+        case 200: reason = "OK"
+        case 202: reason = "Accepted"
+        case 204: reason = "No Content"
+        case 400: reason = "Bad Request"
+        case 403: reason = "Forbidden"
+        case 404: reason = "Not Found"
+        case 405: reason = "Method Not Allowed"
+        case 503: reason = "Service Unavailable"
+        default: reason = "OK"
+        }
+        var hdr = "HTTP/1.1 \(status) \(reason)\r\n"
+        if !contentType.isEmpty { hdr += "Content-Type: \(contentType); charset=utf-8\r\n" }
+        hdr += "Cache-Control: no-store\r\n"
+        hdr += "X-Content-Type-Options: nosniff\r\n"
+        hdr += "Content-Length: \(body.count)\r\n"
+        for (k, v) in extraHeaders { hdr += "\(k): \(v)\r\n" }
+        hdr += "Connection: close\r\n\r\n"
+        _ = sendAll(fd: fd, data: Data(hdr.utf8))
+        if !isHead && !body.isEmpty { _ = sendAll(fd: fd, data: body) }
+    }
+
+    private func serveSSE(fd: Int32) {
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-transform\r\nX-Content-Type-Options: nosniff\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n"
+        guard sendAll(fd: fd, data: Data(hdr.utf8)) else { Darwin.close(fd); return }
+        let initStr = Self.encodeJSONString(buildStatusPayload(includeSources: true), pretty: false)
+        let initEvt = "event: status\ndata: \(initStr.replacingOccurrences(of: "\n", with: " "))\n\n"
+        guard sendAll(fd: fd, data: Data(initEvt.utf8)) else { Darwin.close(fd); return }
+
+        sseLock.lock()
+        if sseClients.count >= 16 {
+            sseLock.unlock()
+            Darwin.close(fd)
+            return
+        }
+        sseClients.append(fd)
+        sseLock.unlock()
+
+        while true {
+            Thread.sleep(forTimeInterval: 20.0)
+            stateLock.lock()
+            let active = running
+            stateLock.unlock()
+            if !active { break }
+            if !sendAll(fd: fd, data: Data(": ping\n\n".utf8)) { break }
+        }
+
+        sseLock.lock()
+        sseClients.removeAll { $0 == fd }
+        sseLock.unlock()
+        Darwin.close(fd)
+    }
+
+    public func broadcastSSE(event: String, payload: [String: Any]) {
+        sseLock.lock()
+        let clients = sseClients
+        sseLock.unlock()
+        guard !clients.isEmpty else { return }
+        let jsonStr = Self.encodeJSONString(payload, pretty: false).replacingOccurrences(of: "\n", with: " ")
+        let frame = Data("event: \(event)\ndata: \(jsonStr)\n\n".utf8)
+        var dead: [Int32] = []
+        for cfd in clients {
+            if !sendAll(fd: cfd, data: frame) { dead.append(cfd) }
+        }
+        if !dead.isEmpty {
+            sseLock.lock()
+            sseClients.removeAll { dead.contains($0) }
+            sseLock.unlock()
+            for d in dead { Darwin.close(d) }
+        }
+    }
+
+    // MARK: - HTTP Dispatcher
+
+    public func handleHTTP(method: String, routeKey: String, queryString: String, body: Data) -> (Int, String, Data, [String: String]) {
+        let cfg = KeySightSharedConfig.loadConfig()
+
+        if routeKey == ".well-known/agent.json" {
+            guard method == "GET" || method == "HEAD" else { return jsonResp(405, ["ok": false, "error": "method_not_allowed"]) }
+            return jsonResp(200, buildAgentManifest(cfg: cfg))
+        }
+        if routeKey == "openapi.json" {
+            guard method == "GET" || method == "HEAD" else { return jsonResp(405, ["ok": false, "error": "method_not_allowed"]) }
+            return jsonResp(200, buildOpenApiSchema())
+        }
+
+        guard KeySightSharedConfig.isMcpEnabled(cfg: cfg) else {
+            return jsonResp(503, [
+                "ok": false,
+                "error": "agent_mcp_disabled",
+                "hint": "Set agent_mcp_enabled=true in ~/.config/keysight/config.json to re-enable AI agent & MCP access."
+            ])
+        }
+
+        if routeKey == "mcp" {
+            let extra = ["Mcp-Session-Id": sessionId]
+            if method == "DELETE" { return (204, "", Data(), extra) }
+            if method == "GET" {
+                return (200, "application/json", Self.encodeJSON([
+                    "name": "keysight",
+                    "version": Self.serverVersion,
+                    "platform": "macos",
+                    "transport": "streamable-http",
+                    "endpoint": "http://127.0.0.1:\(port)/mcp",
+                    "events_sse": "http://127.0.0.1:\(port)/api/v1/events",
+                    "openapi": "http://127.0.0.1:\(port)/openapi.json"
+                ], pretty: false), extra)
+            }
+            guard method == "POST" else {
+                return (405, "application/json", Data("{\"ok\":false,\"error\":\"method_not_allowed\"}".utf8), extra)
+            }
+            return handleMcpRpcHTTP(body: body, extraHeaders: extra)
+        }
+
+        if method == "GET" || method == "HEAD" {
+            let qp = Self.parseQuery(queryString)
+            switch routeKey {
+            case "api/v1/status":
+                return jsonResp(200, buildStatusPayload(includeSources: true))
+            case "api/v1/config":
+                return jsonResp(200, ["ok": true, "config": KeySightSharedConfig.redactConfig(cfg)])
+            case "api/v1/apps":
+                var args: [String: Any] = [:]
+                if let ro = qp["running_only"] { args["running_only"] = (ro.lowercased() == "true") }
+                return jsonResp(200, executeTool(name: "keysight_list_apps", args: args).1)
+            case "api/v1/conflicts":
+                var args: [String: Any] = [:]
+                if let a = qp["app"] { args["app"] = a }
+                if let co = qp["conflicts_only"] { args["conflicts_only"] = (co.lowercased() == "true") }
+                return jsonResp(200, executeTool(name: "keysight_audit_conflicts", args: args).1)
+            case "api/v1/shortcuts":
+                var args: [String: Any] = [:]
+                if let q = qp["q"] ?? qp["query"] { args["query"] = q }
+                if let a = qp["app"] { args["app"] = a }
+                if let c = qp["category"] { args["category"] = c }
+                if let k = qp["keys"] { args["keys"] = k }
+                if let l = qp["limit"], let li = Int(l) { args["limit"] = li }
+                return jsonResp(200, executeTool(name: "keysight_search_shortcuts", args: args).1)
+            default:
+                break
+            }
+        }
+
+        if method == "POST" && routeKey.hasPrefix("api/v1/tool/") {
+            let toolName = String(routeKey.dropFirst("api/v1/tool/".count))
+            var args: [String: Any] = [:]
+            if !body.isEmpty {
+                guard let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+                    return jsonResp(400, ["ok": false, "error": "invalid_json"])
+                }
+                args = obj
+            }
+            let (ok, payload) = executeTool(name: toolName, args: args)
+            return jsonResp(ok ? 200 : 400, payload)
+        }
+
+        return jsonResp(404, ["ok": false, "error": "not_found", "path": "/" + routeKey])
+    }
+
+    // MARK: - MCP JSON-RPC 2.0
+
+    private func handleMcpRpcHTTP(body: Data, extraHeaders: [String: String]) -> (Int, String, Data, [String: String]) {
+        guard !body.isEmpty, let req = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+            return (400, "application/json", rpcErrorData(id: nil, code: -32700, message: "Parse error"), extraHeaders)
+        }
+        let method = req["method"] as? String ?? ""
+        let id = req["id"]
+        let params = req["params"] as? [String: Any] ?? [:]
+
+        if id == nil || method.hasPrefix("notifications/") {
+            return (202, "", Data(), extraHeaders)
+        }
+
+        switch method {
+        case "initialize":
+            let reqVer = params["protocolVersion"] as? String ?? "2025-11-25"
+            let negotiated = Self.supportedProtocols.contains(reqVer) ? reqVer : "2025-11-25"
+            return (200, "application/json", rpcResultData(id: id, result: [
+                "protocolVersion": negotiated,
+                "capabilities": [
+                    "tools": ["listChanged": false],
+                    "resources": ["subscribe": false, "listChanged": false],
+                    "prompts": ["listChanged": false]
+                ],
+                "serverInfo": [
+                    "name": "keysight",
+                    "title": "KeySight — Shortcut Overlay, Auditor, Trainer & Keychron QMK/VIA Studio",
+                    "version": Self.serverVersion
+                ],
+                "instructions": "Controls macOS KeySight overlay, searches curated + live AXMenuBar + config + custom shortcuts, audits conflicts, drives SM-2 spaced repetition, and manages Keychron Q12 HE QMK/VIA layers."
+            ]), extraHeaders)
+
+        case "ping":
+            return (200, "application/json", rpcResultData(id: id, result: [:]), extraHeaders)
+
+        case "tools/list":
+            return (200, "application/json", rpcResultData(id: id, result: ["tools": Self.toolsSpec]), extraHeaders)
+
+        case "tools/call":
+            let toolName = params["name"] as? String ?? ""
+            let args = params["arguments"] as? [String: Any] ?? [:]
+            let (ok, payload) = executeTool(name: toolName, args: args)
+            let prettyText = Self.encodeJSONString(payload, pretty: true)
+            return (200, "application/json", rpcResultData(id: id, result: [
+                "content": [["type": "text", "text": prettyText]],
+                "structuredContent": payload,
+                "isError": !ok
+            ]), extraHeaders)
+
+        case "resources/list":
+            return (200, "application/json", rpcResultData(id: id, result: ["resources": Self.resourcesSpec]), extraHeaders)
+
+        case "resources/read":
+            let uri = params["uri"] as? String ?? ""
+            guard let text = readResource(uri: uri) else {
+                return (200, "application/json", rpcErrorData(id: id, code: -32602, message: "Unknown resource URI: \(uri)"), extraHeaders)
+            }
+            return (200, "application/json", rpcResultData(id: id, result: [
+                "contents": [["uri": uri, "mimeType": "application/json", "text": text]]
+            ]), extraHeaders)
+
+        case "prompts/list":
+            return (200, "application/json", rpcResultData(id: id, result: ["prompts": Self.promptsSpec]), extraHeaders)
+
+        case "prompts/get":
+            let pname = params["name"] as? String ?? ""
+            let pargs = params["arguments"] as? [String: Any] ?? [:]
+            guard let prompt = getPrompt(name: pname, args: pargs) else {
+                return (200, "application/json", rpcErrorData(id: id, code: -32602, message: "Unknown prompt: \(pname)"), extraHeaders)
+            }
+            return (200, "application/json", rpcResultData(id: id, result: prompt), extraHeaders)
+
+        default:
+            return (200, "application/json", rpcErrorData(id: id, code: -32601, message: "Method not found: \(method)"), extraHeaders)
+        }
+    }
+
+    // MARK: - 10 MCP Tools Execution
+
+    public func executeTool(name: String, args: [String: Any]) -> (Bool, [String: Any]) {
+        switch name {
+        case "keysight_status":
+            let inc = (args["include_sources"] as? Bool) ?? true
+            return (true, buildStatusPayload(includeSources: inc))
+        case "keysight_search_shortcuts":
+            return executeSearchShortcuts(args)
+        case "keysight_list_apps":
+            return executeListApps(args)
+        case "keysight_audit_conflicts":
+            return executeAuditConflicts(args)
+        case "keysight_overlay":
+            return executeOverlay(args)
+        case "keysight_custom_shortcuts":
+            return executeCustomShortcuts(args)
+        case "keysight_trainer":
+            return executeTrainer(args)
+        case "keysight_keychron":
+            return executeKeychron(args)
+        case "keysight_config":
+            return executeConfig(args)
+        case "keysight_reload":
+            return executeReload(args)
+        default:
+            return (false, ["ok": false, "error": "unknown_tool", "tool": name, "hint": "Call tools/list to inspect supported KeySight tools."])
+        }
+    }
+
+    private func buildStatusPayload(includeSources: Bool) -> [String: Any] {
+        let cfg = KeySightSharedConfig.loadConfig()
+        let p = port
+        return runOnMain { ctrl -> [String: Any] in
+            let dueCards = ctrl.curatedAndConfigShortcuts.filter { s in
+                guard let card = ctrl.state.cards[s.id] else { return true }
+                return card.isDue
+            }.count
+            var out: [String: Any] = [
+                "ok": true,
+                "platform": "macos",
+                "version": Self.serverVersion,
+                "mode": "embedded_live",
+                "running": true,
+                "pid": Int(ProcessInfo.processInfo.processIdentifier),
+                "active_app": [
+                    "name": ctrl.activeAppName,
+                    "bundle_id": ctrl.activeAppBundleID,
+                    "canonical_id": ctrl.canonicalActiveAppID,
+                    "pid": Int(ctrl.activeAppPID)
+                ],
+                "overlay": [
+                    "hud_visible": ctrl.isHUDVisible,
+                    "peek_mode": ctrl.isHUDPeekMode,
+                    "scope": ctrl.hudScope.rawValue,
+                    "search_query": ctrl.searchQuery,
+                    "selected_app_filter": ctrl.selectedAppFilterID ?? "",
+                    "xray_active": ctrl.isXRayActive,
+                    "pinned_strip_visible": ctrl.isPinnedStripVisible,
+                    "trainer_open": ctrl.isTrainerOpen
+                ],
+                "catalog": [
+                    "total_shortcuts": ctrl.curatedAndConfigShortcuts.count,
+                    "apps_count": CuratedCatalog.allProfiles.count,
+                    "custom_shortcuts": ctrl.state.customShortcuts.count,
+                    "live_menu_items": ctrl.liveMenuShortcuts.count,
+                    "keychron_shortcuts": ctrl.keychronFirmwareShortcuts.count
+                ],
+                "conflicts_count": ctrl.auditEntries.filter(\.isConflict).count,
+                "audit_entries_count": ctrl.auditEntries.count,
+                "accessibility_trusted": ctrl.isAccessibilityTrusted,
+                "trainer": [
+                    "mastered": ctrl.state.masteredIDs.count,
+                    "pinned": ctrl.state.pinnedIDs.count,
+                    "tracked_cards": ctrl.state.cards.count,
+                    "due_cards": dueCards,
+                    "live_uses": ctrl.state.totalShortcutsUsedLive,
+                    "mouse_misses": ctrl.state.totalMouseMissesCaught,
+                    "daily_streak_days": ctrl.state.dailyStreakDays
+                ],
+                "keychron": [
+                    "connected": ctrl.keychronSnapshot != nil,
+                    "product": ctrl.keychronSnapshot?.productName ?? "Keychron Q12 HE",
+                    "via_version": ctrl.keychronSnapshot?.viaProtocolVersion ?? 0,
+                    "layers": ctrl.keychronSnapshot?.layerCount ?? 8,
+                    "hardware_flash_enabled": KeySightSharedConfig.isHardwareFlashAllowed(cfg: cfg)
+                ],
+                "mcp": [
+                    "enabled": KeySightSharedConfig.isMcpEnabled(cfg: cfg),
+                    "port": Int(p),
+                    "endpoint": "http://127.0.0.1:\(p)/mcp",
+                    "sse_endpoint": "http://127.0.0.1:\(p)/api/v1/events",
+                    "openapi_endpoint": "http://127.0.0.1:\(p)/openapi.json",
+                    "auth_configured": !KeySightSharedConfig.resolveEffectiveToken(cfg: cfg).isEmpty
+                ],
+                "config_dir": KeySightSharedConfig.configDir.path
+            ]
+            if includeSources { out["live_parsers"] = ctrl.syncedConfigSources }
+            return out
+        } ?? ["ok": false, "error": "controller_unavailable"]
+    }
+
+    private func serializeShortcut(_ s: ShortcutItem) -> [String: Any] {
+        var d: [String: Any] = [
+            "id": s.id,
+            "app_id": s.appID,
+            "app_name": s.appName,
+            "category": s.category,
+            "title": s.title,
+            "description": s.description,
+            "tokens": s.tokens,
+            "key_string": s.keyString,
+            "source": s.source.rawValue,
+            "essential": s.essential,
+            "is_global": s.isGlobal,
+            "is_custom": s.isCustom,
+            "is_overridden": s.isOverridden,
+            "is_disabled": s.isDisabledOnSystem
+        ]
+        if let cn = s.conflictNote { d["conflict_note"] = cn }
+        return d
+    }
+
+    private func executeSearchShortcuts(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        let query = ((args["query"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let app = ((args["app"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let category = ((args["category"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let keys = ((args["keys"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let globalOnly = (args["global_only"] as? Bool) ?? false
+        let essentialOnly = (args["essential_only"] as? Bool) ?? false
+        let includeDisabled = (args["include_disabled"] as? Bool) ?? true
+        let limit = max(1, min(200, Self.intArg(args, "limit") ?? 25))
+
+        guard let (all, activeID) = runOnMain({ ($0.allKnownShortcuts, $0.canonicalActiveAppID) }) else {
+            return (false, ["ok": false, "error": "controller_unavailable"])
+        }
+
+        var filtered = all
+        if globalOnly { filtered = filtered.filter(\.isGlobal) }
+        if essentialOnly { filtered = filtered.filter(\.essential) }
+        if !includeDisabled { filtered = filtered.filter { !$0.isDisabledOnSystem } }
+        if !app.isEmpty {
+            filtered = filtered.filter {
+                $0.appID.localizedCaseInsensitiveContains(app) || $0.appName.localizedCaseInsensitiveContains(app)
+            }
+        }
+        if !category.isEmpty {
+            filtered = filtered.filter { $0.category.localizedCaseInsensitiveContains(category) }
+        }
+        if !keys.isEmpty {
+            let normKeys = Self.parseChordString(keys).joined(separator: " ")
+            filtered = filtered.filter {
+                $0.keyString.localizedCaseInsensitiveContains(keys) ||
+                (!normKeys.isEmpty && $0.keyString.localizedCaseInsensitiveContains(normKeys)) ||
+                $0.tokens.joined(separator: "+").localizedCaseInsensitiveContains(keys)
+            }
+        }
+
+        let matched: [ShortcutItem]
+        if !query.isEmpty {
+            let qLow = query.lowercased()
+            let terms = qLow.split(separator: " ").map(String.init)
+            matched = filtered.compactMap { it -> (ShortcutItem, Int)? in
+                let hay = "\(it.title) \(it.description) \(it.appName) \(it.appID) \(it.category) \(it.keyString) \(it.keywords.joined(separator: " "))".lowercased()
+                for t in terms where !hay.contains(t) { return nil }
+                var sc = 10
+                let tl = it.title.lowercased()
+                if tl == qLow { sc += 120 }
+                else if tl.hasPrefix(qLow) { sc += 80 }
+                else if tl.contains(qLow) { sc += 50 }
+                if it.appName.localizedCaseInsensitiveContains(qLow) { sc += 35 }
+                if it.keyString.localizedCaseInsensitiveContains(qLow) { sc += 30 }
+                if it.appID == activeID { sc += 20 }
+                if it.essential { sc += 8 }
+                return (it, sc)
+            }.sorted { $0.1 > $1.1 }.map(\.0)
+        } else {
+            matched = filtered.sorted { a, b in
+                if (a.appID == activeID) != (b.appID == activeID) { return a.appID == activeID }
+                if a.essential != b.essential { return a.essential }
+                return a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending
+            }
+        }
+
+        let items = matched.prefix(limit).map { serializeShortcut($0) }
+        return (true, ["ok": true, "total_matches": matched.count, "returned": items.count, "query": query, "app": app, "shortcuts": items])
+    }
+
+    private func executeListApps(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        let includeGlobal = (args["include_global_layers"] as? Bool) ?? true
+        let runningOnly = (args["running_only"] as? Bool) ?? false
+
+        guard let (all, runningSet) = runOnMain({ ctrl -> ([ShortcutItem], Set<String>) in
+            ctrl.refreshRunningApps()
+            var rset = Set<String>()
+            for r in ctrl.runningApps {
+                rset.insert(r.id)
+                if let prof = CuratedCatalog.profile(forBundleID: r.id) { rset.insert(prof.id) }
+            }
+            return (ctrl.allKnownShortcuts, rset)
+        }) else { return (false, ["ok": false, "error": "controller_unavailable"]) }
+
+        var byApp: [String: [ShortcutItem]] = [:]
+        for it in all { byApp[it.appID, default: []].append(it) }
+
+        var apps: [[String: Any]] = []
+        var covered = Set<String>()
+        for prof in CuratedCatalog.allProfiles {
+            if !includeGlobal && prof.isGlobalLayer { continue }
+            let isRunning = prof.isGlobalLayer || runningSet.contains(prof.id) || prof.bundleIDs.contains { runningSet.contains($0) }
+            if runningOnly && !isRunning { continue }
+            covered.insert(prof.id)
+            let lst = byApp[prof.id] ?? []
+            apps.append([
+                "id": prof.id,
+                "display_name": prof.displayName,
+                "short_name": prof.shortName,
+                "is_global_layer": prof.isGlobalLayer,
+                "running": isRunning,
+                "shortcut_count": lst.count,
+                "essential_count": lst.filter(\.essential).count,
+                "summary": prof.summary
+            ])
+        }
+        for (aid, lst) in byApp where !covered.contains(aid) && !runningOnly {
+            let first = lst[0]
+            apps.append([
+                "id": aid,
+                "display_name": first.appName,
+                "short_name": first.appName,
+                "is_global_layer": lst.allSatisfy(\.isGlobal),
+                "running": false,
+                "shortcut_count": lst.count,
+                "essential_count": lst.filter(\.essential).count,
+                "summary": "User custom or live-synced application profile."
+            ])
+        }
+        return (true, ["ok": true, "count": apps.count, "apps": apps])
+    }
+
+    private func executeAuditConflicts(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        let appFilter = ((args["app"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let conflictsOnly = (args["conflicts_only"] as? Bool) ?? false
+        let includeErg = (args["include_ergonomic_suggestions"] as? Bool) ?? true
+
+        guard let (audits, all) = runOnMain({ ctrl -> ([HotkeyAuditEntry], [ShortcutItem]) in
+            ctrl.rebuildCatalog()
+            return (ctrl.auditEntries, ctrl.allKnownShortcuts)
+        }) else { return (false, ["ok": false, "error": "controller_unavailable"]) }
+
+        var combined = audits
+        // Also detect per-app duplicate chords
+        var byApp: [String: [ShortcutItem]] = [:]
+        for it in all where !it.isGlobal && !it.isDisabledOnSystem { byApp[it.appID, default: []].append(it) }
+        for (_, items) in byApp {
+            var byChord: [String: [ShortcutItem]] = [:]
+            for it in items {
+                let chords = it.playableChords
+                guard chords.count <= 2 else { continue }
+                for ch in chords where !ch.modifiers.isEmpty {
+                    let k = "\(ch.modifiers.rawValue):\(ch.key.uppercased())"
+                    if !(byChord[k]?.contains(where: { $0.id == it.id }) ?? false) {
+                        byChord[k, default: []].append(it)
+                    }
+                }
+            }
+            for (_, grp) in byChord where grp.count > 1 {
+                let names = grp.map(\.title).joined(separator: " vs ")
+                combined.append(HotkeyAuditEntry(
+                    chord: grp[0].keyString,
+                    owner: "\(grp[0].appName): \(names)",
+                    status: "APP SHADOW",
+                    scope: grp[0].appName,
+                    notes: "Multiple active shortcuts inside \(grp[0].appName) share chord (\(grp[0].keyString)).",
+                    isConflict: true
+                ))
+            }
+        }
+
+        if !appFilter.isEmpty {
+            combined = combined.filter {
+                $0.owner.localizedCaseInsensitiveContains(appFilter) || $0.scope.localizedCaseInsensitiveContains(appFilter)
+            }
+        }
+        if conflictsOnly { combined = combined.filter(\.isConflict) }
+
+        var suggestions: [[String: Any]] = []
+        if includeErg {
+            if all.filter(\.isCustom).isEmpty {
+                suggestions.append(["area": "custom_shortcuts", "suggestion": "No custom shortcuts saved yet. Use keysight_custom_shortcuts(action='upsert') to index personal macros."])
+            }
+            if combined.filter(\.isConflict).isEmpty {
+                suggestions.append(["area": "conflict_hygiene", "suggestion": "Zero cross-layer chord collisions detected."])
+            }
+        }
+
+        let entriesOut: [[String: Any]] = combined.map { e in
+            ["chord": e.chord, "owner": e.owner, "status": e.status, "scope": e.scope, "notes": e.notes, "is_conflict": e.isConflict]
+        }
+        return (true, [
+            "ok": true,
+            "total_entries": entriesOut.count,
+            "conflicts_count": combined.filter(\.isConflict).count,
+            "entries": entriesOut,
+            "ergonomic_suggestions": suggestions
+        ])
+    }
+
+    private func executeOverlay(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        let action = ((args["action"] as? String) ?? "toggle").lowercased()
+        let app = (args["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = args["query"] as? String
+        let scopeStr = (args["scope"] as? String)?.lowercased()
+
+        let parsedScope: HUDScope?
+        switch scopeStr {
+        case "active_app", "activeapp": parsedScope = .activeApp
+        case "active_plus", "activeplus": parsedScope = .activePlus
+        case "global_only", "globalonly": parsedScope = .globalOnly
+        case "live_menus", "livemenus": parsedScope = .liveMenus
+        case "all_apps", "allapps": parsedScope = .allApps
+        case "practicing": parsedScope = .practicing
+        case "missed": parsedScope = .missed
+        case "audit_conflicts", "auditconflicts": parsedScope = .auditConflicts
+        default: parsedScope = nil
+        }
+
+        guard let res = runOnMain({ ctrl -> (Bool, [String: Any]) in
+            var scope = parsedScope
+            if let a = app, !a.isEmpty {
+                let prof = CuratedCatalog.allProfiles.first {
+                    $0.id.caseInsensitiveCompare(a) == .orderedSame ||
+                    $0.displayName.localizedCaseInsensitiveContains(a) ||
+                    $0.shortName.caseInsensitiveCompare(a) == .orderedSame
+                }
+                ctrl.selectedAppFilterID = prof?.id ?? a
+                if scope == nil { scope = .allApps }
+            }
+            switch action {
+            case "show": ctrl.toggleHUD(forceOpen: true, scope: scope, initialQuery: query)
+            case "hide": ctrl.hideHUD()
+            case "toggle": ctrl.toggleHUD(forceOpen: false, scope: scope, initialQuery: query)
+            case "filter": ctrl.toggleHUD(forceOpen: true, scope: scope ?? .allApps, initialQuery: query ?? "")
+            case "xray": ctrl.toggleXRay()
+            case "strip": ctrl.togglePinnedStrip()
+            default:
+                return (false, ["ok": false, "error": "invalid_action", "action": action])
+            }
+            return (true, [
+                "ok": true,
+                "action": action,
+                "hud_visible": ctrl.isHUDVisible,
+                "scope": ctrl.hudScope.rawValue,
+                "selected_app_filter": ctrl.selectedAppFilterID ?? "",
+                "search_query": ctrl.searchQuery,
+                "xray_active": ctrl.isXRayActive,
+                "pinned_strip_visible": ctrl.isPinnedStripVisible
+            ])
+        }) else { return (false, ["ok": false, "error": "controller_unavailable"]) }
+
+        if res.0 { broadcastSSE(event: "overlay", payload: res.1) }
+        return res
+    }
+
+    private func executeCustomShortcuts(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        let action = ((args["action"] as? String) ?? "list").lowercased()
+        switch action {
+        case "list", "export":
+            let list = runOnMain { $0.state.customShortcuts } ?? KeySightSharedConfig.loadCustomShortcuts()
+            return (true, [
+                "ok": true,
+                "action": action,
+                "path": KeySightSharedConfig.customShortcutsURL.path,
+                "count": list.count,
+                "shortcuts": list.map { serializeShortcut($0) }
+            ])
+
+        case "upsert":
+            let title = ((args["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty else { return (false, ["ok": false, "error": "missing_title"]) }
+            let tokens = Self.parseTokensArg(args["tokens"] ?? args["keys"])
+            guard !tokens.isEmpty else { return (false, ["ok": false, "error": "missing_tokens"]) }
+            let id = ((args["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "custom.\(UUID().uuidString.prefix(8))"
+            let appID = ((args["app_id"] as? String) ?? "layer.custom").trimmingCharacters(in: .whitespacesAndNewlines)
+            let appName = ((args["app_name"] as? String) ?? appID).trimmingCharacters(in: .whitespacesAndNewlines)
+            let cat = ((args["category"] as? String) ?? "Custom").trimmingCharacters(in: .whitespacesAndNewlines)
+            let desc = ((args["description"] as? String) ?? "Custom user shortcut.").trimmingCharacters(in: .whitespacesAndNewlines)
+            let isGlobal = (args["is_global"] as? Bool) ?? appID.lowercased().hasPrefix("layer.")
+            let kws = (args["keywords"] as? [String]) ?? [title.lowercased(), appName.lowercased(), "custom"]
+
+            let item = ShortcutItem(id: id, appID: appID, appName: appName, category: cat, title: title, description: desc, tokens: tokens, source: .custom, essential: false, isGlobal: isGlobal, keywords: kws, isCustom: true)
+            let (created, total) = runOnMain { ctrl -> (Bool, Int) in
+                var isNew = true
+                if let idx = ctrl.state.customShortcuts.firstIndex(where: { $0.id.caseInsensitiveCompare(id) == .orderedSame }) {
+                    ctrl.state.customShortcuts[idx] = item
+                    isNew = false
+                } else {
+                    ctrl.state.customShortcuts.append(item)
+                }
+                ctrl.rebuildCatalog()
+                ctrl.saveState()
+                KeySightSharedConfig.saveCustomShortcuts(ctrl.state.customShortcuts)
+                return (isNew, ctrl.state.customShortcuts.count)
+            } ?? (true, 1)
+            broadcastSSE(event: "custom_shortcuts", payload: ["action": "upsert", "id": id, "count": total])
+            return (true, ["ok": true, "created": created, "shortcut": serializeShortcut(item), "total_custom": total])
+
+        case "delete":
+            let id = ((args["id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty else { return (false, ["ok": false, "error": "missing_id"]) }
+            let result = runOnMain { ctrl -> (Bool, Int) in
+                let before = ctrl.state.customShortcuts.count
+                ctrl.deleteCustomShortcut(id)
+                KeySightSharedConfig.saveCustomShortcuts(ctrl.state.customShortcuts)
+                return (ctrl.state.customShortcuts.count < before, ctrl.state.customShortcuts.count)
+            } ?? (false, 0)
+            guard result.0 else { return (false, ["ok": false, "error": "not_found", "id": id]) }
+            broadcastSSE(event: "custom_shortcuts", payload: ["action": "delete", "id": id, "count": result.1])
+            return (true, ["ok": true, "deleted": id, "remaining_custom": result.1])
+
+        case "import":
+            guard let arr = args["shortcuts"] as? [[String: Any]] else {
+                return (false, ["ok": false, "error": "missing_shortcuts_array"])
+            }
+            let merge = (args["merge"] as? Bool) ?? true
+            let res = runOnMain { ctrl -> (Int, Int) in
+                if !merge { ctrl.state.customShortcuts.removeAll() }
+                var count = 0
+                for dict in arr {
+                    guard let title = dict["title"] as? String, !title.isEmpty else { continue }
+                    let toks = Self.parseTokensArg(dict["tokens"] ?? dict["keys"])
+                    guard !toks.isEmpty else { continue }
+                    let id = (dict["id"] as? String) ?? "custom.\(UUID().uuidString.prefix(8))"
+                    let appID = (dict["app_id"] as? String) ?? "layer.custom"
+                    let appName = (dict["app_name"] as? String) ?? appID
+                    let item = ShortcutItem(
+                        id: id, appID: appID, appName: appName,
+                        category: (dict["category"] as? String) ?? "Custom",
+                        title: title, description: (dict["description"] as? String) ?? "Imported custom shortcut.",
+                        tokens: toks, source: .custom, isGlobal: (dict["is_global"] as? Bool) ?? false,
+                        keywords: (dict["keywords"] as? [String]) ?? [], isCustom: true
+                    )
+                    if let idx = ctrl.state.customShortcuts.firstIndex(where: { $0.id.caseInsensitiveCompare(id) == .orderedSame }) {
+                        ctrl.state.customShortcuts[idx] = item
+                    } else {
+                        ctrl.state.customShortcuts.append(item)
+                    }
+                    count += 1
+                }
+                ctrl.rebuildCatalog()
+                ctrl.saveState()
+                KeySightSharedConfig.saveCustomShortcuts(ctrl.state.customShortcuts)
+                return (count, ctrl.state.customShortcuts.count)
+            } ?? (0, 0)
+            return (true, ["ok": true, "imported": res.0, "total_custom": res.1, "merge": merge])
+
+        default:
+            return (false, ["ok": false, "error": "invalid_action", "action": action])
+        }
+    }
+
+    private func executeTrainer(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        let action = ((args["action"] as? String) ?? "stats").lowercased()
+        let appFilter = ((args["app"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard let out = runOnMain({ ctrl -> (Bool, [String: Any]) in
+            var pool = ctrl.allKnownShortcuts.filter { !$0.isDisabledOnSystem && !$0.tokens.isEmpty }
+            if !appFilter.isEmpty {
+                let sub = pool.filter { $0.appID.localizedCaseInsensitiveContains(appFilter) || $0.appName.localizedCaseInsensitiveContains(appFilter) }
+                if !sub.isEmpty { pool = sub }
+            }
+
+            switch action {
+            case "stats":
+                let tc = ctrl.state.cards.values.reduce(0) { $0 + $1.totalCorrect }
+                let tw = ctrl.state.cards.values.reduce(0) { $0 + $1.totalWrong }
+                let acc = (tc + tw) > 0 ? (Double(tc) * 1000.0 / Double(tc + tw)).rounded() / 10.0 : 100.0
+                let due = pool.filter { ctrl.state.cards[$0.id]?.isDue ?? true }.count
+                return (true, [
+                    "ok": true, "action": "stats", "deck_size": pool.count,
+                    "tracked_cards": ctrl.state.cards.count, "due_cards": due,
+                    "mastered_count": ctrl.state.masteredIDs.count, "pinned_count": ctrl.state.pinnedIDs.count,
+                    "total_correct": tc, "total_wrong": tw, "accuracy_pct": acc,
+                    "live_uses": ctrl.state.totalShortcutsUsedLive, "mouse_misses": ctrl.state.totalMouseMissesCaught,
+                    "daily_streak_days": ctrl.state.dailyStreakDays
+                ])
+
+            case "next_card":
+                guard !pool.isEmpty else { return (false, ["ok": false, "error": "empty_deck"]) }
+                let mSet = Set(ctrl.state.masteredIDs)
+                let pSet = Set(ctrl.state.pinnedIDs)
+                let ranked = pool.sorted { a, b in
+                    let ca = ctrl.state.cards[a.id] ?? SM2CardState()
+                    let cb = ctrl.state.cards[b.id] ?? SM2CardState()
+                    let sa = (ca.mouseMisses * 40) + (ca.isDue ? 20 : 0) + (pSet.contains(a.id) ? 18 : 0) + (!mSet.contains(a.id) ? 12 : 0) + (a.essential ? 6 : 0)
+                    let sb = (cb.mouseMisses * 40) + (cb.isDue ? 20 : 0) + (pSet.contains(b.id) ? 18 : 0) + (!mSet.contains(b.id) ? 12 : 0) + (b.essential ? 6 : 0)
+                    return sa > sb
+                }
+                let chosen = ranked[0]
+                let distractors = Array(pool.filter { $0.id != chosen.id && $0.keyString != chosen.keyString }.prefix(3))
+                let choices: [[String: Any]] = (distractors + [chosen]).sorted { $0.id < $1.id }.map {
+                    ["shortcut_id": $0.id, "key_string": $0.keyString, "tokens": $0.tokens]
+                }
+                let card = ctrl.state.cards[chosen.id] ?? SM2CardState()
+                return (true, [
+                    "ok": true, "action": "next_card",
+                    "card": [
+                        "shortcut_id": chosen.id, "app_id": chosen.appID, "app_name": chosen.appName,
+                        "category": chosen.category, "title": chosen.title, "description": chosen.description,
+                        "essential": chosen.essential, "repetitions": card.repetitions, "streak": card.streak,
+                        "ease_factor": (card.easeFactor * 100).rounded() / 100
+                    ],
+                    "choices": choices
+                ])
+
+            case "submit_answer":
+                let sid = ((args["shortcut_id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !sid.isEmpty else { return (false, ["ok": false, "error": "missing_shortcut_id"]) }
+                guard let target = pool.first(where: { $0.id.caseInsensitiveCompare(sid) == .orderedSame }) else {
+                    return (false, ["ok": false, "error": "shortcut_not_found", "shortcut_id": sid])
+                }
+                let expCorrect = args["correct"] as? Bool
+                let expQuality = Self.intArg(args, "quality")
+                let reactionMs = args["reaction_ms"] as? Double
+                let isCorrect: Bool
+                if let c = expCorrect { isCorrect = c }
+                else if let ans = args["answer"] {
+                    let toks = Self.parseTokensArg(ans)
+                    isCorrect = toks.joined(separator: " ").caseInsensitiveCompare(target.keyString) == .orderedSame ||
+                                toks.joined(separator: "+").caseInsensitiveCompare(target.tokens.joined(separator: "+")) == .orderedSame
+                } else if let q = expQuality { isCorrect = q >= 3 }
+                else { return (false, ["ok": false, "error": "missing_answer"]) }
+
+                let quality = expQuality ?? (isCorrect ? ((reactionMs ?? 3000) < 2500 ? 5 : 4) : 1)
+                var card = ctrl.state.cards[target.id] ?? SM2CardState()
+                card.recordDrill(quality: quality, reactionMs: reactionMs)
+                ctrl.state.cards[target.id] = card
+                var newlyMastered = false
+                if isCorrect && card.streak >= 3 && !ctrl.state.masteredIDs.contains(target.id) {
+                    ctrl.state.masteredIDs.append(target.id)
+                    newlyMastered = true
+                }
+                ctrl.saveState()
+                KeySightSharedConfig.saveTrainerStats(from: ctrl.state, sessionRight: ctrl.arenaSessionRight, sessionTotal: ctrl.arenaSessionTotal, sessionStreak: ctrl.arenaSessionStreak)
+                return (true, [
+                    "ok": true, "action": "submit_answer", "shortcut_id": target.id, "correct": isCorrect,
+                    "quality": quality, "expected_tokens": target.tokens, "expected_key_string": target.keyString,
+                    "newly_mastered": newlyMastered,
+                    "card": [
+                        "repetitions": card.repetitions, "interval_days": card.intervalDays,
+                        "ease_factor": (card.easeFactor * 100).rounded() / 100, "streak": card.streak,
+                        "next_review_utc": ISO8601DateFormatter().string(from: card.nextReviewDate),
+                        "mastery_score": (card.masteryScore * 100).rounded() / 100
+                    ]
+                ])
+
+            case "reset_deck":
+                if !appFilter.isEmpty {
+                    let ids = Set(pool.map(\.id))
+                    for id in ids { ctrl.state.cards.removeValue(forKey: id) }
+                    ctrl.state.masteredIDs.removeAll { ids.contains($0) }
+                } else {
+                    ctrl.state.cards.removeAll()
+                    ctrl.state.masteredIDs.removeAll()
+                }
+                ctrl.saveState()
+                KeySightSharedConfig.saveTrainerStats(from: ctrl.state, sessionRight: 0, sessionTotal: 0, sessionStreak: 0)
+                return (true, ["ok": true, "action": "reset_deck", "scope": appFilter.isEmpty ? "all" : appFilter, "remaining_cards": ctrl.state.cards.count])
+
+            default:
+                return (false, ["ok": false, "error": "invalid_action", "action": action])
+            }
+        }) else { return (false, ["ok": false, "error": "controller_unavailable"]) }
+        return out
+    }
+
+    private func executeKeychron(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        let action = ((args["action"] as? String) ?? "status").lowercased()
+        let cfg = KeySightSharedConfig.loadConfig()
+        let flashAllowed = KeySightSharedConfig.isHardwareFlashAllowed(cfg: cfg)
+        let liveSnap = runOnMain { $0.keychronSnapshot } ?? nil
+        var profile = KeySightSharedConfig.loadKeychronProfiles()
+        let layerNames = ["L0: Mac Base", "L1: Mac Fn", "L2: Win Base", "L3: Win Fn", "L4: Custom 1", "L5: Custom 2", "L6: Custom 3", "L7: Custom 4"]
+
+        switch action {
+        case "status":
+            return (true, [
+                "ok": true,
+                "connected": liveSnap != nil,
+                "product_name": liveSnap?.productName ?? (profile["product_name"] as? String) ?? "Keychron Q12 HE",
+                "vendor_id": String(format: "0x%04X", liveSnap?.vendorID ?? 0x3434),
+                "product_id": String(format: "0x%04X", liveSnap?.productID ?? 0x0BC0),
+                "via_protocol_version": liveSnap?.viaProtocolVersion ?? 12,
+                "layer_count": liveSnap?.layerCount ?? 8,
+                "macro_count": liveSnap?.macroCount ?? 16,
+                "hardware_flash_enabled": flashAllowed,
+                "profiles_path": KeySightSharedConfig.keychronProfilesURL.path
+            ])
+
+        case "list_layers":
+            let count = liveSnap?.layerCount ?? 8
+            let savedLayers = profile["layers"] as? [[String: Any]] ?? []
+            var layersOut: [[String: Any]] = []
+            for l in 0..<count {
+                let lname = l < layerNames.count ? layerNames[l] : "Layer \(l)"
+                var remapped: [[String: Any]] = []
+                if let snap = liveSnap {
+                    for phys in QMKKeycodeCodec.q12HELayout {
+                        let code = snap.keycode(layer: l, row: phys.row, col: phys.col)
+                        let fac = phys.factoryCode(forLayer: l)
+                        if code != fac && code != 0x0000 && code != 0x0001 {
+                            let dec = QMKKeycodeCodec.decode(code)
+                            remapped.append(["key": phys.id, "legend": phys.physicalLegend, "row": phys.row, "col": phys.col, "code": String(format: "0x%04X", code), "label": dec.shortLabel, "name": dec.fullName])
+                        }
+                    }
+                } else if l < savedLayers.count, let bMap = savedLayers[l]["bindings"] as? [String: String] {
+                    for (k, rawCode) in bMap.sorted(by: { $0.key < $1.key }) {
+                        let code = Self.parseHexKeycode(rawCode) ?? 0
+                        let dec = QMKKeycodeCodec.decode(code)
+                        remapped.append(["key": k, "code": String(format: "0x%04X", code), "label": dec.shortLabel, "name": dec.fullName])
+                    }
+                }
+                let cw = (liveSnap != nil && l < liveSnap!.encodersCW.count) ? liveSnap!.encodersCW[l] : 0x00A9
+                let ccw = (liveSnap != nil && l < liveSnap!.encodersCCW.count) ? liveSnap!.encodersCCW[l] : 0x00AA
+                layersOut.append([
+                    "layer": l, "name": lname, "source": liveSnap != nil ? "live_eeprom" : "saved_profile",
+                    "custom_bindings_count": remapped.count, "custom_bindings": remapped,
+                    "encoder_cw": ["code": String(format: "0x%04X", cw), "label": QMKKeycodeCodec.decode(cw).shortLabel],
+                    "encoder_ccw": ["code": String(format: "0x%04X", ccw), "label": QMKKeycodeCodec.decode(ccw).shortLabel]
+                ])
+            }
+            return (true, ["ok": true, "connected": liveSnap != nil, "layers": layersOut])
+
+        case "set_layer_binding":
+            let layer = max(0, min(7, Self.intArg(args, "layer") ?? 0))
+            let encDir = (args["encoder_direction"] as? String)?.lowercased()
+            let rawKc = (args["keycode"] as? String) ?? (Self.intArg(args, "keycode").map { String($0) } ?? "")
+            guard !rawKc.isEmpty else { return (false, ["ok": false, "error": "missing_keycode"]) }
+
+            var codeOpt = Self.parseHexKeycode(rawKc)
+            if codeOpt == nil {
+                let toks = Self.parseChordString(rawKc)
+                let chords = KeyCodeMap.parseChords(from: toks)
+                if let first = chords.first { codeOpt = QMKKeycodeCodec.encode(chord: first) }
+            }
+            guard let code = codeOpt else { return (false, ["ok": false, "error": "invalid_keycode", "raw": rawKc]) }
+            let dec = QMKKeycodeCodec.decode(code)
+            let flashEeprom = (args["flash_eeprom"] as? Bool) ?? false
+            if flashEeprom && !flashAllowed {
+                return (false, [
+                    "ok": false,
+                    "error": "hardware_flash_disabled",
+                    "hint": "Set agent_allow_hardware_flash=true in ~/.config/keysight/config.json to allow direct USB EEPROM flashing, or omit flash_eeprom to save cleanly to keychron_profiles.json."
+                ])
+            }
+
+            var row = Self.intArg(args, "row") ?? -1
+            var col = Self.intArg(args, "col") ?? -1
+            if encDir == nil {
+                if (row < 0 || col < 0), let keyRef = (args["key"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !keyRef.isEmpty {
+                    if let phys = QMKKeycodeCodec.q12HELayout.first(where: { $0.id.caseInsensitiveCompare(keyRef) == .orderedSame || $0.physicalLegend.caseInsensitiveCompare(keyRef) == .orderedSame }) {
+                        row = phys.row; col = phys.col
+                    }
+                }
+                guard row >= 0, row < QMKKeycodeCodec.matrixRows, col >= 0, col < QMKKeycodeCodec.matrixCols else {
+                    return (false, ["ok": false, "error": "invalid_key_position"])
+                }
+            }
+
+            var layersArr = (profile["layers"] as? [[String: Any]]) ?? []
+            while layersArr.count <= layer {
+                let idx = layersArr.count
+                layersArr.append(["index": idx, "name": idx < layerNames.count ? layerNames[idx] : "Layer \(idx)", "bindings": [String: String](), "encoder_cw": "0x00A9", "encoder_ccw": "0x00AA"])
+            }
+            var layerObj = layersArr[layer]
+            let slotLabel: String
+            if let ed = encDir {
+                layerObj[ed == "cw" ? "encoder_cw" : "encoder_ccw"] = String(format: "0x%04X", code)
+                slotLabel = "encoder_\(ed)"
+            } else {
+                var bMap = (layerObj["bindings"] as? [String: String]) ?? [:]
+                slotLabel = "r\(row)c\(col)"
+                bMap[slotLabel] = String(format: "0x%04X", code)
+                layerObj["bindings"] = bMap
+            }
+            layersArr[layer] = layerObj
+            profile["layers"] = layersArr
+            profile["updated_utc"] = ISO8601DateFormatter().string(from: Date())
+            KeySightSharedConfig.saveJSONObject(profile, to: KeySightSharedConfig.keychronProfilesURL)
+
+            var flashed = false
+            var msg = "Saved to keychron_profiles.json."
+            if flashEeprom, let ctrl = controller {
+                let sem = DispatchSemaphore(value: 0)
+                if let ed = encDir {
+                    ctrl.keychronEngine.writeEncoder(layer: layer, clockwise: ed == "cw", keycode: code) { res in
+                        switch res {
+                        case .success: flashed = true; msg = "Flashed encoder \(ed.uppercased()) to Q12 HE EEPROM."
+                        case .failure(let err): msg = err.localizedDescription
+                        }
+                        sem.signal()
+                    }
+                } else {
+                    ctrl.keychronEngine.writeKeycode(layer: layer, row: row, col: col, keycode: code) { res in
+                        switch res {
+                        case .success: flashed = true; msg = "Flashed 0x\(String(format: "%04X", code)) to L\(layer) (\(row),\(col)) & verified."
+                        case .failure(let err): msg = err.localizedDescription
+                        }
+                        sem.signal()
+                    }
+                }
+                _ = sem.wait(timeout: .now() + 4.0)
+            }
+
+            return (true, [
+                "ok": true, "layer": layer, "slot": slotLabel,
+                "keycode": String(format: "0x%04X", code), "decoded_label": dec.shortLabel, "decoded_name": dec.fullName,
+                "saved_profile": KeySightSharedConfig.keychronProfilesURL.path,
+                "flashed_eeprom": flashed, "message": msg
+            ])
+
+        case "export_profile":
+            try? FileManager.default.createDirectory(at: KeySightSharedConfig.keychronBackupsDir, withIntermediateDirectories: true)
+            let df = DateFormatter(); df.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+            let outURL = KeySightSharedConfig.keychronBackupsDir.appendingPathComponent("keychron_profile_\(df.string(from: Date())).json")
+            KeySightSharedConfig.saveJSONObject(profile, to: outURL)
+            return (true, ["ok": true, "source": liveSnap != nil ? "live_eeprom" : "saved_profile", "export_path": outURL.path, "profile": profile])
+
+        default:
+            return (false, ["ok": false, "error": "invalid_action", "action": action])
+        }
+    }
+
+    private func executeConfig(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        let action = ((args["action"] as? String) ?? "get").lowercased()
+        var cfg = KeySightSharedConfig.loadConfig()
+
+        if action == "get" {
+            runOnMain { ctrl in
+                let s = ctrl.state.settings
+                cfg["overlay_opacity"] = (s.hudOpacity * 100).rounded() / 100
+                cfg["default_scope"] = s.defaultScope
+                cfg["hold_left_cmd_peek_enabled"] = s.holdLeftCmdPeekEnabled
+                cfg["hold_left_opt_peek_enabled"] = s.holdLeftOptPeekEnabled
+                cfg["live_modifier_ribbon_enabled"] = s.liveModifierRibbonEnabled
+                cfg["mouse_to_shortcut_coach_enabled"] = s.mouseToShortcutCoachEnabled
+                cfg["keystroke_echo_enabled"] = s.keystrokeEchoEnabled
+                cfg["hide_mastered_in_hud"] = s.hideMasteredInHUD
+                cfg["auto_master_after_uses"] = s.autoMasterAfterUses
+            }
+            return (true, ["ok": true, "config": KeySightSharedConfig.redactConfig(cfg)])
+        }
+
+        if action == "set" {
+            let values = (args["values"] as? [String: Any]) ?? args
+            let allowed: Set<String> = [
+                "hotkey_toggle_hud", "hotkey_toggle_hud_macos", "theme", "overlay_opacity", "default_scope",
+                "hold_left_cmd_peek_enabled", "hold_left_cmd_delay", "hold_left_opt_peek_enabled", "hold_left_opt_delay",
+                "live_modifier_ribbon_enabled", "mouse_to_shortcut_coach_enabled", "keystroke_echo_enabled",
+                "keystroke_echo_only_known_shortcuts", "hide_mastered_in_hud", "only_essentials_in_peek",
+                "auto_master_after_uses", "agent_mcp_enabled", "agent_mcp_port", "agent_allow_hardware_flash"
+            ]
+            var applied: [String: Any] = [:]
+            for (k, v) in values {
+                let kl = k.lowercased()
+                guard allowed.contains(kl) else { continue }
+                if kl == "overlay_opacity", let d = v as? Double {
+                    let cl = max(0.4, min(1.0, d)); cfg[kl] = cl; applied[kl] = cl
+                } else if kl == "auto_master_after_uses", let i = v as? Int {
+                    let cl = max(1, min(50, i)); cfg[kl] = cl; applied[kl] = cl
+                } else {
+                    cfg[kl] = v; applied[kl] = v
+                }
+            }
+            KeySightSharedConfig.saveConfig(cfg)
+            runOnMain { ctrl in
+                ctrl.updateSettings { s in
+                    if let d = cfg["overlay_opacity"] as? Double { s.hudOpacity = max(0.4, min(1.0, d)) }
+                    if let ds = cfg["default_scope"] as? String { s.defaultScope = ds }
+                    if let b = cfg["hold_left_cmd_peek_enabled"] as? Bool { s.holdLeftCmdPeekEnabled = b }
+                    if let b = cfg["hold_left_opt_peek_enabled"] as? Bool { s.holdLeftOptPeekEnabled = b }
+                    if let b = cfg["live_modifier_ribbon_enabled"] as? Bool { s.liveModifierRibbonEnabled = b }
+                    if let b = cfg["mouse_to_shortcut_coach_enabled"] as? Bool { s.mouseToShortcutCoachEnabled = b }
+                    if let b = cfg["keystroke_echo_enabled"] as? Bool { s.keystrokeEchoEnabled = b }
+                    if let b = cfg["hide_mastered_in_hud"] as? Bool { s.hideMasteredInHUD = b }
+                    if let i = cfg["auto_master_after_uses"] as? Int { s.autoMasterAfterUses = max(1, min(50, i)) }
+                }
+            }
+            broadcastSSE(event: "config", payload: ["applied": applied])
+            return (true, ["ok": true, "applied": applied, "config": KeySightSharedConfig.redactConfig(cfg)])
+        }
+
+        return (false, ["ok": false, "error": "invalid_action", "action": action])
+    }
+
+    private func executeReload(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        let includeKeychron = (args["include_keychron"] as? Bool) ?? true
+        let includeLiveMenus = (args["include_live_menus"] as? Bool) ?? true
+        guard let res = runOnMain({ ctrl -> [String: Any] in
+            let sharedCustom = KeySightSharedConfig.loadCustomShortcuts()
+            if !sharedCustom.isEmpty { ctrl.state.customShortcuts = sharedCustom }
+            ctrl.rebuildCatalog()
+            ctrl.refreshRunningApps()
+            if includeKeychron { ctrl.refreshKeychronFirmware() }
+            if includeLiveMenus { ctrl.refreshLiveMenusForActiveApp(force: true) }
+            return [
+                "ok": true,
+                "reloaded": true,
+                "total_shortcuts": ctrl.curatedAndConfigShortcuts.count,
+                "custom_shortcuts": ctrl.state.customShortcuts.count,
+                "synced_sources": ctrl.syncedConfigSources,
+                "conflicts_count": ctrl.auditEntries.filter(\.isConflict).count
+            ]
+        }) else { return (false, ["ok": false, "error": "controller_unavailable"]) }
+        broadcastSSE(event: "reload", payload: res)
+        return (true, res)
+    }
+
+    // MARK: - Resources, Prompts, OpenAPI & Manifest
+
+    private func readResource(uri: String) -> String? {
+        switch uri {
+        case "keysight://status": return Self.encodeJSONString(buildStatusPayload(includeSources: true), pretty: true)
+        case "keysight://shortcuts": return Self.encodeJSONString(executeSearchShortcuts(["limit": 200]).1, pretty: true)
+        case "keysight://conflicts": return Self.encodeJSONString(executeAuditConflicts([:]).1, pretty: true)
+        case "keysight://config": return Self.encodeJSONString(executeConfig(["action": "get"]).1, pretty: true)
+        default: return nil
+        }
+    }
+
+    private func getPrompt(name: String, args: [String: Any]) -> [String: Any]? {
+        let text: String
+        switch name {
+        case "audit-my-shortcuts":
+            text = "1. Call keysight_status to inspect active apps and synced config parsers.\n2. Call keysight_audit_conflicts(include_ergonomic_suggestions=true) to find global/per-app collisions.\n3. Propose clean, zero-conflict fixes via keysight_custom_shortcuts."
+        case "learn-app-shortcuts":
+            let app = (args["app"] as? String) ?? ""
+            text = "1. Call keysight_list_apps and keysight_trainer(action='stats')\(app.isEmpty ? "" : " for \(app)").\n2. Call keysight_trainer(action='next_card') and quiz the user.\n3. Grade answers with keysight_trainer(action='submit_answer')."
+        case "design-ergonomic-keymap":
+            let wf = (args["workflow"] as? String) ?? "developer"
+            text = "1. Call keysight_keychron(action='status') and keysight_keychron(action='list_layers').\n2. Call keysight_audit_conflicts to ensure candidate bindings for workflow '\(wf)' do not collide.\n3. Save ergonomic layer/encoder bindings with keysight_keychron(action='set_layer_binding')."
+        default:
+            return nil
+        }
+        return [
+            "description": "KeySight AI workflow: \(name)",
+            "messages": [["role": "user", "content": ["type": "text", "text": text]]]
+        ]
+    }
+
+    private func buildAgentManifest(cfg: [String: Any]) -> [String: Any] {
+        [
+            "schema_version": "1.0",
+            "name": "keysight",
+            "title": "KeySight — Cross-OS Native Shortcut Overlay, Auditor, Trainer & Keychron QMK/VIA Studio",
+            "version": Self.serverVersion,
+            "platform": "macos",
+            "mcp": [
+                "enabled": KeySightSharedConfig.isMcpEnabled(cfg: cfg),
+                "transport": "streamable-http",
+                "url": "http://127.0.0.1:\(port)/mcp",
+                "protocols": Array(Self.supportedProtocols).sorted()
+            ],
+            "rest": [
+                "openapi": "http://127.0.0.1:\(port)/openapi.json",
+                "status": "http://127.0.0.1:\(port)/api/v1/status",
+                "events_sse": "http://127.0.0.1:\(port)/api/v1/events",
+                "tool_invoke_template": "http://127.0.0.1:\(port)/api/v1/tool/{tool_name}"
+            ],
+            "security": [
+                "loopback_only_default": true,
+                "browser_origin_csrf_rejected": true,
+                "bearer_auth_supported": true,
+                "secret_redaction": true,
+                "hardware_flash_opt_in": true
+            ]
+        ]
+    }
+
+    private func buildOpenApiSchema() -> [String: Any] {
+        [
+            "openapi": "3.1.0",
+            "info": [
+                "title": "KeySight Local Agent & MCP API",
+                "version": Self.serverVersion,
+                "description": "Loopback-only REST, SSE, and Streamable HTTP MCP API for KeySight macOS."
+            ],
+            "servers": [["url": "http://127.0.0.1:\(port)"]],
+            "paths": [
+                "/mcp": ["post": ["summary": "Streamable HTTP MCP JSON-RPC 2.0 endpoint"], "get": ["summary": "MCP transport metadata"]],
+                "/api/v1/status": ["get": ["summary": "Unified live KeySight status snapshot"]],
+                "/api/v1/shortcuts": ["get": ["summary": "Search shortcuts across apps, categories, and key chords"]],
+                "/api/v1/apps": ["get": ["summary": "List indexed application profiles and counts"]],
+                "/api/v1/conflicts": ["get": ["summary": "Run cross-layer shortcut conflict audit"]],
+                "/api/v1/config": ["get": ["summary": "Read sanitized ~/.config/keysight/config.json"]],
+                "/api/v1/events": ["get": ["summary": "Real-time Server-Sent Events (SSE) state stream"]],
+                "/api/v1/tool/{tool_name}": ["post": ["summary": "Invoke any of the 10 KeySight MCP tools via REST JSON"]]
+            ]
+        ]
+    }
+
+    // MARK: - Static Specs & Parsing Helpers
+
+    private static func toolSpec(_ name: String, _ title: String, _ desc: String, _ props: [String: Any], required: [String] = [], readOnly: Bool = false, idempotent: Bool = true) -> [String: Any] {
+        var schema: [String: Any] = ["type": "object", "properties": props]
+        if !required.isEmpty { schema["required"] = required }
+        return [
+            "name": name, "title": title, "description": desc, "inputSchema": schema,
+            "annotations": ["title": title, "readOnlyHint": readOnly, "destructiveHint": false, "idempotentHint": idempotent, "openWorldHint": false]
+        ]
+    }
+
+    private static let toolsSpec: [[String: Any]] = [
+        toolSpec("keysight_status", "Get KeySight Live Status", "Inspect active app, overlay visibility, catalog stats, live parsers, trainer summary, and MCP status.", ["include_sources": ["type": "boolean"]], readOnly: true),
+        toolSpec("keysight_search_shortcuts", "Search Keyboard Shortcuts", "Search shortcuts across apps, categories, key chords, or natural-language queries.", [
+            "query": ["type": "string"], "app": ["type": "string"], "category": ["type": "string"], "keys": ["type": "string"],
+            "global_only": ["type": "boolean"], "essential_only": ["type": "boolean"], "include_disabled": ["type": "boolean"], "limit": ["type": "integer"]
+        ], readOnly: true),
+        toolSpec("keysight_list_apps", "List Indexed Applications & Layers", "List indexed apps, global layers, running state, and shortcut counts.", [
+            "include_global_layers": ["type": "boolean"], "running_only": ["type": "boolean"]
+        ], readOnly: true),
+        toolSpec("keysight_audit_conflicts", "Audit Shortcut Conflicts & Occupancy", "Detect duplicate/conflicting global & per-app bindings, shadowed combos, and ergonomic gaps.", [
+            "app": ["type": "string"], "conflicts_only": ["type": "boolean"], "include_ergonomic_suggestions": ["type": "boolean"]
+        ], readOnly: true),
+        toolSpec("keysight_overlay", "Control Live HUD Overlay", "Show, hide, toggle, or filter the live KeySight HUD overlay, Spatial X-Ray, or Practice Strip.", [
+            "action": ["type": "string", "enum": ["show", "hide", "toggle", "filter", "xray", "strip"]],
+            "app": ["type": "string"], "query": ["type": "string"],
+            "scope": ["type": "string", "enum": ["active_app", "active_plus", "global_only", "live_menus", "all_apps", "practicing", "missed", "audit_conflicts"]]
+        ], required: ["action"], idempotent: false),
+        toolSpec("keysight_custom_shortcuts", "Manage Custom User Shortcuts", "List, upsert, delete, import, or export custom shortcuts in ~/.config/keysight/custom_shortcuts.json.", [
+            "action": ["type": "string", "enum": ["list", "upsert", "delete", "import", "export"]],
+            "id": ["type": "string"], "app_id": ["type": "string"], "app_name": ["type": "string"],
+            "category": ["type": "string"], "title": ["type": "string"], "description": ["type": "string"],
+            "tokens": ["type": "array", "items": ["type": "string"]], "keys": ["type": "string"],
+            "is_global": ["type": "boolean"], "keywords": ["type": "array", "items": ["type": "string"]],
+            "shortcuts": ["type": "array"], "merge": ["type": "boolean"]
+        ], required: ["action"], idempotent: false),
+        toolSpec("keysight_trainer", "Interactive SM-2 Spaced-Repetition Trainer", "Check mastery stats, draw due card, submit recall answers, or reset SM-2 deck progress.", [
+            "action": ["type": "string", "enum": ["stats", "next_card", "submit_answer", "reset_deck"]],
+            "app": ["type": "string"], "shortcut_id": ["type": "string"], "answer": ["type": "string"],
+            "correct": ["type": "boolean"], "quality": ["type": "integer"], "reaction_ms": ["type": "number"]
+        ], required: ["action"], idempotent: false),
+        toolSpec("keysight_keychron", "Keychron Q12 HE / QMK/VIA Layer Studio", "Inspect live/saved Keychron QMK/VIA layers, update bindings (opt-in EEPROM flash), and export profiles.", [
+            "action": ["type": "string", "enum": ["status", "list_layers", "set_layer_binding", "export_profile"]],
+            "layer": ["type": "integer"], "row": ["type": "integer"], "col": ["type": "integer"],
+            "key": ["type": "string"], "keycode": ["type": "string"],
+            "encoder_direction": ["type": "string", "enum": ["cw", "ccw"]], "flash_eeprom": ["type": "boolean"]
+        ], required: ["action"], idempotent: false),
+        toolSpec("keysight_config", "Get or Update KeySight Configuration", "Read ~/.config/keysight/config.json (secrets redacted) or update preferences.", [
+            "action": ["type": "string", "enum": ["get", "set"]], "values": ["type": "object"]
+        ], required: ["action"]),
+        toolSpec("keysight_reload", "Reload Live Config Parsers & Custom Shortcuts", "Immediately rescan live OS/app configs, custom shortcuts, Keychron EEPROM, and live menus.", [
+            "include_keychron": ["type": "boolean"], "include_live_menus": ["type": "boolean"]
+        ])
+    ]
+
+    private static let resourcesSpec: [[String: Any]] = [
+        ["uri": "keysight://status", "name": "KeySight Live Status", "mimeType": "application/json"],
+        ["uri": "keysight://shortcuts", "name": "Indexed Shortcuts Catalog", "mimeType": "application/json"],
+        ["uri": "keysight://conflicts", "name": "Shortcut Conflict Audit", "mimeType": "application/json"],
+        ["uri": "keysight://config", "name": "Sanitized KeySight Configuration", "mimeType": "application/json"]
+    ]
+
+    private static let promptsSpec: [[String: Any]] = [
+        ["name": "audit-my-shortcuts", "description": "Audit live shortcut conflicts and propose zero-conflict ergonomic fixes."],
+        ["name": "learn-app-shortcuts", "description": "Run an interactive SM-2 spaced-repetition shortcut drill session.", "arguments": [["name": "app", "required": false]]],
+        ["name": "design-ergonomic-keymap", "description": "Design a conflict-free Keychron Q12 HE / QMK/VIA layer layout.", "arguments": [["name": "workflow", "required": false]]]
+    ]
+
+    public static func parseChordString(_ expr: String) -> [String] {
+        let trimmed = expr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let parts = trimmed.split(whereSeparator: { $0 == "+" || $0 == " " }).map { String($0).trimmingCharacters(in: .whitespaces) }
+        var mods: [String] = []
+        var keys: [String] = []
+        for p in parts where !p.isEmpty {
+            switch p.lowercased() {
+            case "ctrl", "control", "⌃": if !mods.contains("⌃") { mods.append("⌃") }
+            case "alt", "opt", "option", "⌥": if !mods.contains("⌥") { mods.append("⌥") }
+            case "shift", "⇧": if !mods.contains("⇧") { mods.append("⇧") }
+            case "cmd", "command", "super", "meta", "win", "⌘": if !mods.contains("⌘") { mods.append("⌘") }
+            default: keys.append(KeyCodeMap.normalizeKeyLabel(p))
+            }
+        }
+        return mods + keys
+    }
+
+    private static func parseTokensArg(_ val: Any?) -> [String] {
+        if let arr = val as? [String] { return arr.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } }
+        if let s = val as? String { return parseChordString(s) }
+        return []
+    }
+
+    private static func parseHexKeycode(_ raw: String) -> UInt16? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.lowercased().hasPrefix("0x") { return UInt16(s.dropFirst(2), radix: 16) }
+        return UInt16(s, radix: 10)
+    }
+
+    private static func intArg(_ args: [String: Any], _ key: String) -> Int? {
+        if let i = args[key] as? Int { return i }
+        if let d = args[key] as? Double { return Int(d.rounded()) }
+        if let s = args[key] as? String { return Int(s) }
+        return nil
+    }
+
+    private static func parseQuery(_ qs: String) -> [String: String] {
+        var map: [String: String] = [:]
+        guard !qs.isEmpty else { return map }
+        for part in qs.split(separator: "&") {
+            let kv = part.split(separator: "=", maxSplits: 1)
+            if kv.count == 2 {
+                let k = String(kv[0]).removingPercentEncoding ?? String(kv[0])
+                let v = String(kv[1]).removingPercentEncoding ?? String(kv[1])
+                map[k.lowercased()] = v
+            }
+        }
+        return map
+    }
+
+    private func jsonResp(_ status: Int, _ obj: Any) -> (Int, String, Data, [String: String]) {
+        (status, "application/json", Self.encodeJSON(obj, pretty: false), [:])
+    }
+
+    private func rpcResultData(id: Any?, result: Any) -> Data {
+        Self.encodeJSON(["jsonrpc": "2.0", "id": id ?? NSNull(), "result": result], pretty: false)
+    }
+
+    private func rpcErrorData(id: Any?, code: Int, message: String) -> Data {
+        Self.encodeJSON(["jsonrpc": "2.0", "id": id ?? NSNull(), "error": ["code": code, "message": message]], pretty: false)
+    }
+
+    private static func encodeJSON(_ obj: Any, pretty: Bool) -> Data {
+        let opts: JSONSerialization.WritingOptions = pretty ? [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes] : [.withoutEscapingSlashes]
+        return (try? JSONSerialization.data(withJSONObject: obj, options: opts)) ?? Data("{}".utf8)
+    }
+
+    private static func encodeJSONString(_ obj: Any, pretty: Bool) -> String {
+        String(data: encodeJSON(obj, pretty: pretty), encoding: .utf8) ?? "{}"
+    }
+}
