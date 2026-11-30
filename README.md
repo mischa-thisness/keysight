@@ -1,6 +1,7 @@
 # KeySight — Cross-OS Native Shortcut Overlay, Auditor, Trainer & Keychron Studio (v1.2.0)
 
 [![Release](https://img.shields.io/github/v/release/mischa-thisness/keysight?style=flat-square)](https://github.com/mischa-thisness/keysight/releases)
+[![CI](https://github.com/mischa-thisness/keysight/actions/workflows/ci.yml/badge.svg)](https://github.com/mischa-thisness/keysight/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%2011%20%7C%20Linux%20MCP-222222?style=flat-square)](#quick-start)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20Stdio-6E56CF?style=flat-square)](#ai-agent--mcp-integration)
@@ -84,6 +85,14 @@ For **VS Code** (`.vscode/mcp.json`), use `"servers": { "keysight": { "type": "h
 
 - **4 Live Resources (`resources/read`):** `keysight://status`, `keysight://shortcuts`, `keysight://conflicts`, `keysight://config` *(secret tokens automatically redacted)*.
 - **3 Built-In Prompts (`prompts/get`):** `audit-my-shortcuts`, `learn-app-shortcuts`, `design-ergonomic-keymap`.
+
+### What Your AI Agent Can Do (Example Prompts)
+
+- **Audit cross-layer hotkey collisions (Read):** *"Find every shortcut conflict across my VS Code, Raycast, PowerToys, Hammerspoon, and OS global layers and recommend collision-free replacements."* → calls `keysight_audit_conflicts` and `keysight_search_shortcuts`.
+- **Pop open a filtered HUD overlay (Write):** *"Show the KeySight HUD filtered to window-tiling shortcuts for my active app, then toggle Spatial X-Ray badges."* → calls `keysight_overlay(action="show", ...)` and `keysight_overlay(action="xray")`.
+- **Manage custom shortcuts & reload live (Write):** *"Add my new custom Ghostty split-pane shortcuts to `~/.config/keysight/custom_shortcuts.json` and immediately reload KeySight's catalog."* → calls `keysight_custom_shortcuts(action="upsert", ...)` followed by `keysight_reload`.
+- **Run an SM-2 muscle-memory drill (Read + Write):** *"Quiz me on my 5 weakest terminal and IDE shortcuts using spaced repetition and record my scores."* → calls `keysight_trainer(action="next_card")` and `keysight_trainer(action="submit_answer", ...)`.
+- **Design & safely guard Keychron Q12 HE QMK/VIA layers (Write + Guardrail):** *"Inspect Layer 2 of my Keychron Q12 HE profile and bind the rotary knob click to mute."* → calls `keysight_keychron(action="list_layers")` and `keysight_keychron(action="set_layer_binding", ...)` (saved safely to `keychron_profiles.json`; live USB EEPROM flashing stays locked behind `agent_allow_hardware_flash: true` with pre-flash backup).
 
 ### Local REST API v1, OpenAPI 3.1 & Real-Time SSE
 
@@ -223,8 +232,12 @@ Both desktop apps and `mcp/keysight_mcp.py` share a clean, portable configuratio
 ## Documentation
 
 - [mcp/README.md](mcp/README.md) — MCP Streamable HTTP & stdio setup, 10 tools, 4 resources, 3 prompts, REST/SSE API & security guardrails.
-- [skills/keysight/SKILL.md](skills/keysight/SKILL.md) — Drop-in portable AI agent skill.
 - [llms.txt](llms.txt) — Machine-readable index for LLMs and autonomous coding agents.
+- [AGENTS.md](AGENTS.md) — Developer & coding-agent quick workspace context.
+- [skills/keysight/SKILL.md](skills/keysight/SKILL.md) — Drop-in portable AI agent skill.
 - [macos/KeySight/README.md](macos/KeySight/README.md) — macOS `KeySight.app` triggers, live sources & CLI reference.
 - [windows/KeySightWin/README.md](windows/KeySightWin/README.md) — Windows `KeySightWin` tray applet, live parsers & CLI reference.
-- [SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
+- [config/config.example.json](config/config.example.json) — Shared `~/.config/keysight/config.json` schema.
+- [SECURITY.md](SECURITY.md) — Security architecture, EEPROM flash guardrails & vulnerability reporting.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Contribution workflow & parity verification checklist.
+- [LICENSE](LICENSE) — MIT License.
