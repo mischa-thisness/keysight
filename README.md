@@ -1,3 +1,9 @@
+<!-- sovereign-studio:hero:start -->
+<p align="center">
+  <img src="docs/assets/hero-banner.png" alt="KeySight — SHORTCUT INTELLIGENCE & HID" width="100%" />
+</p>
+<!-- sovereign-studio:hero:end -->
+
 # KeySight — Cross-OS Native Shortcut Overlay, Auditor, Trainer & Keychron Studio (v1.2.0)
 
 [![Release](https://img.shields.io/github/v/release/mischa-thisness/keysight?style=flat-square)](https://github.com/mischa-thisness/keysight/releases)
@@ -12,6 +18,16 @@ Zero-cloud, ultra-responsive cross-platform keyboard shortcut HUD overlay, live 
 [Highlights](#highlights) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Zero-Conflict Triggers](#zero-conflict-triggers) · [Quick Start](#quick-start) · [Configuration](#configuration-configkeysight) · [Security Model](#security-model) · [Repository Layout](#repository-layout) · [Documentation](#documentation)
 
 Licensed under the [MIT License](LICENSE).
+
+---
+
+<!-- sovereign-studio:showcase:start -->
+## Visual Showcase
+
+<p align="center">
+  <img src="docs/assets/showcase-desktop.png" alt="KeySight Visual Showcase" width="100%" />
+</p>
+<!-- sovereign-studio:showcase:end -->
 
 ---
 
@@ -128,6 +144,16 @@ See [mcp/README.md](mcp/README.md) for full schemas, Bearer token setup, and sel
 | Spatial X-Ray On-UI Badges | `⌃ ⌥ ⌘ X` | `Ctrl + Alt + Win + X` |
 | Pinned Practice Strip | `⌃ ⌥ ⌘ H` | `Ctrl + Alt + Win + H` |
 | Keychron Q12 HE Firmware Studio | `⌃ ⌥ ⌘ G` | `Ctrl + Alt + Win + G` |
+
+---
+
+<!-- sovereign-studio:arch:start -->
+## Architecture & Signal Flow
+
+<p align="center">
+  <img src="docs/assets/architecture.png" alt="KeySight Architecture & Signal Flow" width="100%" />
+</p>
+<!-- sovereign-studio:arch:end -->
 
 ---
 
