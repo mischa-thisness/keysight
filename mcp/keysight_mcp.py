@@ -24,6 +24,8 @@ import argparse
 import copy
 import datetime
 import hmac
+import http.client
+import io
 import json
 import os
 import platform
@@ -1951,13 +1953,38 @@ def make_http_server(host: str, port: int, engine: KeySightMcpEngine) -> Threadi
 # Live Desktop Proxy + Stdio Transport + CLI Config Printer + Self-Test
 # ---------------------------------------------------------------------------
 
-LIVE_PROBE_TIMEOUT = 0.6
-# Once the desktop app has answered, allow slow calls (an on-screen flash confirmation) to finish.
-LIVE_CALL_TIMEOUT = 45.0
+# Connecting to the desktop app is quick or it is not running: a short connect timeout decides
+# whether the standalone engine serves the request. Once the request has been sent the call is
+# never re-run locally; it waits (a flash waits for an on-screen confirmation) or fails with an error.
+LIVE_CONNECT_TIMEOUT = 0.35
+LIVE_CALL_TIMEOUT = 60.0
 
 
-def proxy_to_desktop_mcp(raw_line: str, timeout: float = LIVE_PROBE_TIMEOUT, store: Optional["KeySightStore"] = None) -> Optional[Tuple[int, str]]:
+class LiveCallError(Exception):
+    """The desktop app accepted the connection but the call did not complete. It may still have run."""
+
+
+def live_call_timeout() -> float:
+    """Seconds to wait for the desktop app's answer (KEYSIGHT_MCP_LIVE_TIMEOUT overrides the default)."""
+    raw = os.environ.get("KEYSIGHT_MCP_LIVE_TIMEOUT", "").strip()
+    if raw:
+        try:
+            return min(max(float(raw), 1.0), 3600.0)
+        except ValueError:
+            pass
+    return LIVE_CALL_TIMEOUT
+
+
+def proxy_to_desktop_mcp(raw_line: str, timeout: Optional[float] = None, store: Optional["KeySightStore"] = None,
+                         connect_timeout: float = LIVE_CONNECT_TIMEOUT) -> Optional[Tuple[int, str]]:
+    """Forward one JSON-RPC line to the running desktop app.
+
+    Returns None only when the request was certainly not executed there (nothing is listening, or
+    the listener rejected it before running it), so the caller may serve it from the standalone
+    engine. Raises LiveCallError when the request was sent but no usable answer came back.
+    """
     st = store if store is not None else KeySightStore()
+    read_timeout = timeout if timeout is not None else live_call_timeout()
     env_port = os.environ.get("KEYSIGHT_MCP_PORT", "").strip()
     port = env_port or str(st.resolve_port())
     base_url = os.environ.get("KEYSIGHT_MCP_URL", f"http://127.0.0.1:{port}").rstrip("/")
@@ -1966,19 +1993,52 @@ def proxy_to_desktop_mcp(raw_line: str, timeout: float = LIVE_PROBE_TIMEOUT, sto
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(f"{base_url}/mcp", data=raw_line.encode("utf-8"), headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
-        # 401/403: whatever listens there does not accept our token (another user's instance or
-        # a different config dir), so this request is served by the standalone engine instead.
-        if e.code in (400, 503):
-            return e.code, body
-        return None
+        parsed = urllib.parse.urlsplit(base_url)
+        conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+        conn = conn_cls(parsed.hostname or "127.0.0.1", parsed.port, timeout=connect_timeout)
     except Exception:
         return None
+    try:
+        try:
+            conn.connect()
+        except Exception:
+            return None  # refused or connect timed out: nothing was delivered
+        try:
+            if conn.sock is not None:
+                conn.sock.settimeout(read_timeout)
+            conn.request("POST", parsed.path.rstrip("/") + "/mcp", body=raw_line.encode("utf-8"), headers=headers)
+            resp = conn.getresponse()
+            status = resp.status
+            body = resp.read().decode("utf-8", errors="replace")
+        except (socket.timeout, TimeoutError) as e:
+            raise LiveCallError(f"The KeySight desktop app did not answer within {read_timeout:g} s. "
+                                "The request may still complete there; it was not retried.") from e
+        except Exception as e:
+            raise LiveCallError(f"The connection to the KeySight desktop app failed after the request was sent ({e}). "
+                                "The request may have run there; it was not retried.") from e
+    finally:
+        conn.close()
+    if 200 <= status < 300 or status in (400, 503):
+        return status, body
+    if status < 500:
+        # 401/403/404 and the like: whatever listens there rejected the request before running it
+        # (another user's instance, a different config dir, or not KeySight at all), so this
+        # request is served by the standalone engine instead.
+        return None
+    raise LiveCallError(f"The KeySight desktop app answered HTTP {status}. The request may have run there; it was not retried.")
+
+
+def live_error_response(raw_line: str, err: Exception) -> Optional[Dict[str, Any]]:
+    """JSON-RPC error for a live call that failed after it was sent (None for notifications)."""
+    try:
+        req = json.loads(raw_line)
+    except Exception:
+        req = None
+    if isinstance(req, dict) and "id" not in req:
+        return None
+    req_id = req.get("id") if isinstance(req, dict) else None
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(err)}}
 
 
 def print_client_config(client: str) -> None:
@@ -2001,40 +2061,49 @@ def print_client_config(client: str) -> None:
     print(json.dumps(out, indent=2))
 
 
-def serve_stdio() -> int:
-    store = KeySightStore()
+def serve_stdio(stdin: Any = None, stdout: Any = None, store: Optional["KeySightStore"] = None) -> int:
+    stdin = stdin if stdin is not None else sys.stdin
+    stdout = stdout if stdout is not None else sys.stdout
+    store = store if store is not None else KeySightStore()
     engine = KeySightMcpEngine(store, port=store.resolve_port(), mode="standalone_stdio")
     next_live_probe = 0.0
-    live_seen = False
-    for raw in sys.stdin:
+    for raw in stdin:
         line = raw.strip()
         if not line:
             continue
         proxied = None
         if time.monotonic() >= next_live_probe:
-            proxied = proxy_to_desktop_mcp(line, LIVE_CALL_TIMEOUT if live_seen else LIVE_PROBE_TIMEOUT, store)
-            live_seen = proxied is not None
+            try:
+                proxied = proxy_to_desktop_mcp(line, store=store)
+            except LiveCallError as e:
+                # The desktop app received the request: never run it a second time locally.
+                err = live_error_response(line, e)
+                if err is not None:
+                    stdout.write(json.dumps(err) + "\n")
+                    stdout.flush()
+                continue
             if proxied is None:
+                # Not reachable (or not ours): use the standalone engine and re-probe in 5 s.
                 next_live_probe = time.monotonic() + 5.0
         if proxied is not None:
             status, body = proxied
             if status == 202 or not body.strip():
                 continue
-            sys.stdout.write(body.strip() + "\n")
-            sys.stdout.flush()
+            stdout.write(body.strip() + "\n")
+            stdout.flush()
             continue
 
         try:
             req = json.loads(line)
         except Exception as e:
-            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(e)}}) + "\n")
-            sys.stdout.flush()
+            stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(e)}}) + "\n")
+            stdout.flush()
             continue
 
         resp = engine.handle_jsonrpc(req)
         if resp is not None:
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
+            stdout.write(json.dumps(resp) + "\n")
+            stdout.flush()
     return 0
 
 
@@ -2288,6 +2357,49 @@ def run_self_test() -> int:
                 other = KeySightStore(Path(tmpdir) / "other-user")  # separate config dir -> different token
                 prox_bad = proxy_to_desktop_mcp(json.dumps({"jsonrpc": "2.0", "id": 104, "method": "ping"}), timeout=5.0, store=other)
                 check("Client: stdio proxy falls back to standalone when its token is not accepted", prox_bad is None)
+
+                # A listener that accepts the request but never answers: the call must fail with an
+                # error and must NOT be re-run by the standalone engine.
+                stall = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                stall.bind(("127.0.0.1", 0))
+                stall.listen(4)
+                os.environ["KEYSIGHT_MCP_PORT"] = str(stall.getsockname()[1])
+                os.environ["KEYSIGHT_MCP_LIVE_TIMEOUT"] = "1"
+                try:
+                    timed_out = False
+                    try:
+                        proxy_to_desktop_mcp(json.dumps({"jsonrpc": "2.0", "id": 105, "method": "ping"}), timeout=0.4, store=store)
+                    except LiveCallError:
+                        timed_out = True
+                    check("Client: stdio proxy raises (no fallback) when a sent request gets no answer", timed_out)
+                    stall_store = KeySightStore(Path(tmpdir) / "stall-user")
+                    write_call = {"jsonrpc": "2.0", "id": 106, "method": "tools/call", "params": {
+                        "name": "keysight_custom_shortcuts", "arguments": {
+                            "action": "upsert", "id": "stall.probe", "title": "Stall Probe", "tokens": ["Ctrl", "Alt", "9"]}}}
+                    out = io.StringIO()
+                    serve_stdio(io.StringIO(json.dumps(write_call) + "\n" + json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n"),
+                                out, stall_store)
+                    lines = [json.loads(x) for x in out.getvalue().splitlines() if x.strip()]
+                    check("Client: stdio answers a timed-out live call with a JSON-RPC error and does not re-run it locally",
+                          len(lines) == 1 and lines[0].get("id") == 106 and lines[0].get("error", {}).get("code") == -32000
+                          and not stall_store.custom_shortcuts_path.exists(),
+                          f"lines={len(lines)}")
+                finally:
+                    os.environ.pop("KEYSIGHT_MCP_LIVE_TIMEOUT", None)
+                    stall.close()
+
+                # Nothing listening: connect fails fast and the standalone engine serves the request.
+                free = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                free.bind(("127.0.0.1", 0))
+                free_port = free.getsockname()[1]
+                free.close()
+                os.environ["KEYSIGHT_MCP_PORT"] = str(free_port)
+                t0 = time.monotonic()
+                prox_down = proxy_to_desktop_mcp(json.dumps({"jsonrpc": "2.0", "id": 107, "method": "ping"}), store=store)
+                out = io.StringIO()
+                serve_stdio(io.StringIO(json.dumps({"jsonrpc": "2.0", "id": 108, "method": "ping"}) + "\n"), out, KeySightStore(Path(tmpdir) / "stall-user"))
+                check("Client: stdio falls back to the standalone engine only when the connect fails",
+                      prox_down is None and json.loads(out.getvalue()).get("result") == {} and time.monotonic() - t0 < 5.0)
             finally:
                 if old_port is None:
                     os.environ.pop("KEYSIGHT_MCP_PORT", None)

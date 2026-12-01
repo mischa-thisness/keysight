@@ -2953,15 +2953,112 @@ public sealed class KeySightAgentServer : IDisposable
         return JsonSerializer.Serialize(obj, PrettyJson);
     }
 
+    private enum LiveForwardOutcome { NotDelivered, Answered, Failed }
+
+    /// <summary>Connecting to the live app is quick or it is not running.</summary>
+    private static readonly TimeSpan LiveConnectTimeout = TimeSpan.FromMilliseconds(350);
+
+    /// <summary>How long a forwarded call may take (a flash waits for an on-screen confirmation).
+    /// KEYSIGHT_MCP_LIVE_TIMEOUT (seconds) overrides the 60 s default.</summary>
+    private static TimeSpan ResolveLiveCallTimeout()
+    {
+        string? raw = Environment.GetEnvironmentVariable("KEYSIGHT_MCP_LIVE_TIMEOUT");
+        if (!string.IsNullOrWhiteSpace(raw)
+            && double.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double secs)
+            && !double.IsNaN(secs))
+            return TimeSpan.FromSeconds(Math.Clamp(secs, 1.0, 3600.0));
+        return TimeSpan.FromSeconds(60);
+    }
+
+    /// <summary>
+    /// Forwards one JSON-RPC line to the running app. NotDelivered is returned only when the request was
+    /// certainly not executed there (no TCP connection, or the listener rejected it before running it);
+    /// only then may the caller use the standalone engine. Failed means the request was sent but no usable
+    /// answer came back: it may have run, so it must not be repeated locally.
+    /// </summary>
+    private static (LiveForwardOutcome Outcome, string Text) ForwardToLiveApp(
+        string baseUrl, string token, string line, TimeSpan connectTimeout, TimeSpan callTimeout)
+    {
+        // One handler per call, so "a connection was opened" always refers to this request.
+        int connected = 0;
+        using var handler = new SocketsHttpHandler
+        {
+            ConnectTimeout = connectTimeout,
+            UseProxy = false,
+            AllowAutoRedirect = false,
+            ConnectCallback = async (ctx, ct) =>
+            {
+                var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+                try
+                {
+                    await socket.ConnectAsync(ctx.DnsEndPoint, ct).ConfigureAwait(false);
+                    Interlocked.Exchange(ref connected, 1);
+                    return new NetworkStream(socket, ownsSocket: true);
+                }
+                catch
+                {
+                    socket.Dispose();
+                    throw;
+                }
+            }
+        };
+        using var http = new HttpClient(handler) { Timeout = callTimeout };
+        try
+        {
+            using var reqMsg = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/mcp")
+            {
+                Content = new StringContent(line, Encoding.UTF8, "application/json")
+            };
+            if (!string.IsNullOrEmpty(token))
+                reqMsg.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
+            using var respMsg = http.SendAsync(reqMsg).GetAwaiter().GetResult();
+            int status = (int)respMsg.StatusCode;
+            var respBody = respMsg.Content.ReadAsStringAsync().GetAwaiter().GetResult().Trim();
+            if (respMsg.IsSuccessStatusCode || status is 400 or 503)
+                return (LiveForwardOutcome.Answered, status == 202 ? "" : respBody);
+            if (status < 500)
+            {
+                // 401/403/404 and the like: whatever listens there rejected the request before running it
+                // (another user's instance, a different config dir, or not KeySight at all).
+                return (LiveForwardOutcome.NotDelivered, "");
+            }
+            return (LiveForwardOutcome.Failed,
+                $"The KeySight app answered HTTP {status}. The request may have run there; it was not retried.");
+        }
+        catch (Exception ex)
+        {
+            if (Volatile.Read(ref connected) == 0)
+                return (LiveForwardOutcome.NotDelivered, "");
+            bool timedOut = ex is OperationCanceledException;
+            return (LiveForwardOutcome.Failed, timedOut
+                ? $"The KeySight app did not answer within {callTimeout.TotalSeconds.ToString("0.#", CultureInfo.InvariantCulture)} s. The request may still complete there; it was not retried."
+                : $"The connection to the KeySight app failed after the request was sent ({ex.GetBaseException().Message}). The request may have run there; it was not retried.");
+        }
+    }
+
+    /// <summary>JSON-RPC error line for a forwarded call that failed after it was sent (null for notifications).</summary>
+    private static string? LiveErrorResponse(string line, string message)
+    {
+        JsonNode? id = null;
+        try
+        {
+            if (JsonNode.Parse(line) is JsonObject obj)
+            {
+                if (!obj.ContainsKey("id")) return null;
+                id = obj["id"]?.DeepClone();
+            }
+        }
+        catch { }
+        return Encoding.UTF8.GetString(JsonRpcErrorBytes(id, -32000, message));
+    }
+
     public static int RunStdioMcp()
     {
         int port = KeySightSharedConfig.ResolvePort();
         string baseUrl = (Environment.GetEnvironmentVariable("KEYSIGHT_MCP_URL") ?? $"http://127.0.0.1:{port}").TrimEnd('/');
         // The per-install token is only ever sent to a loopback URL.
         string token = KeySightSharedConfig.ResolveClientToken(forLoopback: KeySightSharedConfig.IsLoopbackUrl(baseUrl));
-        using var handler = new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromMilliseconds(350) };
-        // Connecting stays fast (350 ms); the call itself may wait for an on-screen flash confirmation.
-        using var http = new HttpClient(handler) { Timeout = FlashConfirmTimeout + TimeSpan.FromSeconds(15) };
+        TimeSpan callTimeout = ResolveLiveCallTimeout();
         using var standalone = new KeySightAgentServer(ctrl: null, dispatcher: null, preferredPort: port);
         DateTime nextLiveProbeUtc = DateTime.MinValue;
 
@@ -2971,44 +3068,33 @@ public sealed class KeySightAgentServer : IDisposable
             line = line.Trim();
             if (string.IsNullOrEmpty(line)) continue;
 
-            // Fast path: proxy to running KeySightWin embedded HTTP MCP server (with 5s offline backoff)
-            bool handledLive = false;
+            // Fast path: proxy to the running KeySightWin embedded HTTP MCP server. The standalone engine
+            // below serves the request only when it was certainly not executed there (5 s offline backoff).
             if (DateTime.UtcNow >= nextLiveProbeUtc)
             {
-                try
+                var (outcome, text) = ForwardToLiveApp(baseUrl, token, line, LiveConnectTimeout, callTimeout);
+                if (outcome == LiveForwardOutcome.Answered)
                 {
-                    using var reqMsg = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/mcp")
+                    if (!string.IsNullOrEmpty(text))
                     {
-                        Content = new StringContent(line, Encoding.UTF8, "application/json")
-                    };
-                    if (!string.IsNullOrEmpty(token))
-                        reqMsg.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
-                    using var respMsg = http.Send(reqMsg);
-                    var respBody = respMsg.Content.ReadAsStringAsync().GetAwaiter().GetResult().Trim();
-                    if ((int)respMsg.StatusCode == 202 || string.IsNullOrEmpty(respBody))
-                    {
-                        handledLive = true;
-                    }
-                    else if ((int)respMsg.StatusCode is 401 or 403)
-                    {
-                        // Whatever listens there does not accept our token (another user's instance or a
-                        // different config dir): serve this request from the standalone engine instead.
-                        nextLiveProbeUtc = DateTime.UtcNow.AddSeconds(5);
-                    }
-                    else if (respMsg.IsSuccessStatusCode || (int)respMsg.StatusCode is 400 or 503)
-                    {
-                        Console.WriteLine(respBody);
+                        Console.WriteLine(text);
                         Console.Out.Flush();
-                        handledLive = true;
                     }
+                    continue;
                 }
-                catch
+                if (outcome == LiveForwardOutcome.Failed)
                 {
-                    nextLiveProbeUtc = DateTime.UtcNow.AddSeconds(5);
+                    // The live app received the request: never run it a second time locally.
+                    string? err = LiveErrorResponse(line, text);
+                    if (err != null)
+                    {
+                        Console.WriteLine(err);
+                        Console.Out.Flush();
+                    }
+                    continue;
                 }
+                nextLiveProbeUtc = DateTime.UtcNow.AddSeconds(5);
             }
-
-            if (handledLive) continue;
 
             // Full real offline/standalone fallback
             try
