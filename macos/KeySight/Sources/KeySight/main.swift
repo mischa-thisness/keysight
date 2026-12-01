@@ -249,6 +249,22 @@ func runSelfTest() -> Int32 {
     check("Agent token format validation",
           KeySightSharedConfig.isWellFormedLocalToken(String(repeating: "a", count: 64)) && !KeySightSharedConfig.isWellFormedLocalToken("short"))
 
+    // 12. Agent API DNS-rebinding guard: Host must be this listener's loopback authority; POST must be JSON
+    check("Agent Host guard accepts loopback authorities for the listening port",
+          KeySightAgentServer.isAllowedLocalHost("127.0.0.1:18430", port: 18430)
+          && KeySightAgentServer.isAllowedLocalHost("LocalHost:18430", port: 18430)
+          && KeySightAgentServer.isAllowedLocalHost("[::1]:18430", port: 18430))
+    check("Agent Host guard rejects missing, portless, wrong-port and foreign hosts",
+          !KeySightAgentServer.isAllowedLocalHost(nil, port: 18430)
+          && !KeySightAgentServer.isAllowedLocalHost("", port: 18430)
+          && !KeySightAgentServer.isAllowedLocalHost("127.0.0.1", port: 18430)
+          && !KeySightAgentServer.isAllowedLocalHost("127.0.0.1:1", port: 18430)
+          && !KeySightAgentServer.isAllowedLocalHost("rebind.attacker.example:18430", port: 18430)
+          && !KeySightAgentServer.isAllowedLocalHost("127.0.0.1:18430.attacker.example", port: 18430))
+    check("Agent POST Content-Type check",
+          KeySightAgentServer.isJSONContentType("application/json; charset=utf-8")
+          && !KeySightAgentServer.isJSONContentType("text/plain") && !KeySightAgentServer.isJSONContentType(nil))
+
     print("=== Summary: \(passed) passed, \(failed) failed ===")
     return failed == 0 ? 0 : 1
 }

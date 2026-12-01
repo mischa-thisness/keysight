@@ -657,6 +657,24 @@ public sealed class KeySightAgentServer : IDisposable
         return ok;
     }
 
+    /// <summary>
+    /// DNS-rebinding guard: true only for the exact loopback authorities a local client uses to reach this
+    /// listener. A page that reached the port through DNS rebinding sends its own hostname instead.
+    /// </summary>
+    public static bool IsAllowedLocalHost(string? hostHeader, int port)
+    {
+        string h = (hostHeader ?? "").Trim().ToLowerInvariant();
+        return h == $"127.0.0.1:{port}" || h == $"localhost:{port}" || h == $"[::1]:{port}";
+    }
+
+    public static bool IsJsonContentType(string? value)
+    {
+        string v = value ?? "";
+        int semi = v.IndexOf(';');
+        if (semi >= 0) v = v[..semi];
+        return v.Trim().Equals("application/json", StringComparison.OrdinalIgnoreCase);
+    }
+
     public static bool AuthorizeRequest(IPAddress? remoteIp, string? bearerToken)
     {
         bool isLoopback = remoteIp != null && IPAddress.IsLoopback(remoteIp);
@@ -786,11 +804,21 @@ public sealed class KeySightAgentServer : IDisposable
                     return;
                 }
 
-                // 2. Bearer Token Guard: required on every route, loopback included
+                // 2. DNS-Rebinding Guard: a loopback caller must address this listener by a loopback name
                 var remoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
+                bool loopbackPeer = remoteIp != null && IPAddress.IsLoopback(remoteIp);
+                reqHeaders.TryGetValue("Host", out var hostHeader);
+                if (loopbackPeer && !IsAllowedLocalHost(hostHeader, Port))
+                {
+                    await WriteHttpResponseAsync(stream, 403, "application/json",
+                        Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"host_header_forbidden\"}"),
+                        null, method == "HEAD", ct).ConfigureAwait(false);
+                    return;
+                }
+
+                // 3. Bearer Token Guard: required on every route, loopback included
                 if (!AuthorizeRequest(remoteIp, bearerToken))
                 {
-                    bool loopbackPeer = remoteIp != null && IPAddress.IsLoopback(remoteIp);
                     string denyBody = loopbackPeer
                         ? "{\"ok\":false,\"error\":\"unauthorized_bearer_token\",\"hint\":\"Send 'Authorization: Bearer <token>'. Run KeySightWin.exe --mcp-config to get a client snippet with the local token.\"}"
                         : "{\"ok\":false,\"error\":\"unauthorized_or_loopback_required\"}";
@@ -800,7 +828,17 @@ public sealed class KeySightAgentServer : IDisposable
                     return;
                 }
 
-                // 3. Live SSE stream: GET /api/v1/events
+                // 4. POST bodies must be declared as JSON
+                reqHeaders.TryGetValue("Content-Type", out var contentTypeHeader);
+                if (method == "POST" && !IsJsonContentType(contentTypeHeader))
+                {
+                    await WriteHttpResponseAsync(stream, 415, "application/json",
+                        Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"unsupported_media_type\",\"hint\":\"Use Content-Type: application/json.\"}"),
+                        null, false, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                // 5. Live SSE stream: GET /api/v1/events
                 if (string.Equals(routeKey, "api/v1/events", StringComparison.OrdinalIgnoreCase) && method == "GET")
                 {
                     if (!KeySightSharedConfig.IsMcpEnabled())
@@ -840,6 +878,7 @@ public sealed class KeySightAgentServer : IDisposable
             403 => "Forbidden",
             404 => "Not Found",
             405 => "Method Not Allowed",
+            415 => "Unsupported Media Type",
             503 => "Service Unavailable",
             _ => "OK"
         };
@@ -2760,6 +2799,7 @@ public sealed class KeySightAgentServer : IDisposable
         {
             loopback_only_default = true,
             browser_origin_csrf_rejected = true,
+            host_header_validated = true,
             bearer_auth_supported = true,
             bearer_auth_required = true,
             secret_redaction = true,

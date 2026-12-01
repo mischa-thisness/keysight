@@ -401,9 +401,23 @@ public partial class App : System.Windows.Application
                             && !KeySightSharedConfig.IsLoopbackUrl("http://192.0.2.10:18430")
                             && !KeySightSharedConfig.IsLoopbackUrl("http://127.0.0.1.example.com:18430");
 
+            // 8. Agent API DNS-rebinding guard: Host must be this listener's loopback authority; POST must be JSON
+            bool agentHostGuardOk = KeySightAgentServer.IsAllowedLocalHost("127.0.0.1:18430", 18430)
+                                 && KeySightAgentServer.IsAllowedLocalHost("LocalHost:18430", 18430)
+                                 && KeySightAgentServer.IsAllowedLocalHost("[::1]:18430", 18430)
+                                 && !KeySightAgentServer.IsAllowedLocalHost(null, 18430)
+                                 && !KeySightAgentServer.IsAllowedLocalHost("", 18430)
+                                 && !KeySightAgentServer.IsAllowedLocalHost("127.0.0.1", 18430)
+                                 && !KeySightAgentServer.IsAllowedLocalHost("127.0.0.1:1", 18430)
+                                 && !KeySightAgentServer.IsAllowedLocalHost("rebind.attacker.example:18430", 18430)
+                                 && !KeySightAgentServer.IsAllowedLocalHost("127.0.0.1:18430.attacker.example", 18430)
+                                 && KeySightAgentServer.IsJsonContentType("application/json; charset=utf-8")
+                                 && !KeySightAgentServer.IsJsonContentType("text/plain")
+                                 && !KeySightAgentServer.IsJsonContentType(null);
+
             bool ok = slashAndRangeOk && mediaNextOk && qmkOk && crossOsBackupOk
                    && conflictDetectionOk && uniqueIdsOk && toursValidOk
-                   && plainLetterRejected && spaceWinIndexed && agentAuthOk;
+                   && plainLetterRejected && spaceWinIndexed && agentAuthOk && agentHostGuardOk;
 
             var report = new
             {
@@ -421,6 +435,7 @@ public partial class App : System.Windows.Application
                 cross_os_backup_ok = crossOsBackupOk,
                 conflict_detection_ok = conflictDetectionOk,
                 agent_auth_ok = agentAuthOk,
+                agent_host_guard_ok = agentHostGuardOk,
                 unique_curated_ids = uniqueIdsOk,
                 all_tours_valid = toursValidOk,
                 keychron_connected = q12Snap != null,

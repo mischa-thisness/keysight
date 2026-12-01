@@ -98,6 +98,17 @@ def is_well_formed_local_token(tok: str) -> bool:
     return len(tok) >= LOCAL_TOKEN_MIN_LENGTH and tok.isascii() and tok.isalnum()
 
 
+def is_allowed_local_host(host_header: Optional[str], port: int) -> bool:
+    """True only for the exact loopback authorities a local client uses to reach this listener.
+    A page that reached the port through DNS rebinding sends its own hostname here instead."""
+    h = (host_header or "").strip().lower()
+    return h in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}")
+
+
+def is_json_content_type(value: Optional[str]) -> bool:
+    return (value or "").split(";", 1)[0].strip().lower() == "application/json"
+
+
 def is_loopback_url(url: str) -> bool:
     try:
         host = (urllib.parse.urlsplit(url).hostname or "").lower()
@@ -1625,6 +1636,7 @@ class KeySightMcpEngine:
             "security": {
                 "loopback_only_default": True,
                 "browser_origin_csrf_rejected": True,
+                "host_header_validated": True,
                 "bearer_auth_supported": True,
                 "bearer_auth_required": True,
                 "secret_redaction": True,
@@ -1692,7 +1704,12 @@ def make_http_server(host: str, port: int, engine: KeySightMcpEngine) -> Threadi
             remote_ip = self.client_address[0] if self.client_address else ""
             is_loopback = remote_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 
-            # 2. Bearer token on every route (constant-time), loopback included
+            # 2. DNS-rebinding guard: a loopback caller must address this listener by a loopback name
+            if is_loopback and not is_allowed_local_host(self.headers.get("Host"), self.server.server_address[1]):
+                self._send_json(403, {"ok": False, "error": "host_header_forbidden"})
+                return False
+
+            # 3. Bearer token on every route (constant-time), loopback included
             auth_hdr = (self.headers.get("Authorization") or "").strip()
             bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
             accepted = engine.store.accepted_tokens(engine.store.load_config(), is_loopback)
@@ -1705,6 +1722,11 @@ def make_http_server(host: str, port: int, engine: KeySightMcpEngine) -> Threadi
                     })
                 else:
                     self._send_json(403, {"ok": False, "error": "unauthorized_or_loopback_required"})
+                return False
+
+            # 4. POST bodies must be declared as JSON
+            if self.command == "POST" and not is_json_content_type(self.headers.get("Content-Type")):
+                self._send_json(415, {"ok": False, "error": "unsupported_media_type", "hint": "Use Content-Type: application/json."})
                 return False
             return True
 
@@ -2114,6 +2136,33 @@ def run_self_test() -> int:
             # Security checks: Origin CSRF rejection
             o_code, _, o_txt = http_req("POST", "/mcp", {"jsonrpc": "2.0", "id": 100, "method": "ping"}, {"Origin": "https://evil.example"})
             check("Security: browser Origin: header rejected (403)", o_code == 403 and "browser_origin_forbidden" in o_txt)
+
+            # Security checks: Host header must be this listener's loopback authority (DNS-rebinding guard)
+            rb_get, _, rb_txt = http_req("GET", "/api/v1/status", headers={"Host": f"rebind.attacker.example:{engine.port}"})
+            rb_sse, _, _ = http_req("GET", "/api/v1/events?once=1", headers={"Host": f"rebind.attacker.example:{engine.port}"})
+            rb_port, _, _ = http_req("GET", "/api/v1/status", headers={"Host": "127.0.0.1:1"})
+            rb_bare, _, _ = http_req("GET", "/api/v1/shortcuts?limit=5", headers={"Host": "127.0.0.1"})
+            lh_code, _, _ = http_req("GET", "/api/v1/status", headers={"Host": f"LocalHost:{engine.port}"})
+            check("Security: foreign Host header rejected on GET and SSE (403)",
+                  rb_get == 403 and "host_header_forbidden" in rb_txt and rb_sse == 403 and rb_port == 403 and rb_bare == 403, f"{rb_get}/{rb_sse}/{rb_port}/{rb_bare}")
+            check("Security: localhost:<port> Host accepted", lh_code == 200)
+            check("Security: Host allowlist logic",
+                  is_allowed_local_host("127.0.0.1:18430", 18430) and is_allowed_local_host("[::1]:18430", 18430)
+                  and not is_allowed_local_host(None, 18430) and not is_allowed_local_host("", 18430)
+                  and not is_allowed_local_host("127.0.0.1:18430.attacker.example", 18430)
+                  and not is_allowed_local_host("attacker.example", 18430))
+
+            # Security checks: POST must declare a JSON body
+            def raw_post(ctype: str) -> int:
+                hdrs = {"Authorization": f"Bearer {local_tok}", "Content-Type": ctype}
+                r = urllib.request.Request(base + "/api/v1/tool/keysight_status", data=b"{}", headers=hdrs, method="POST")
+                try:
+                    with urllib.request.urlopen(r, timeout=5.0) as resp:
+                        return resp.status
+                except urllib.error.HTTPError as e:
+                    return e.code
+            ct_codes = [raw_post("text/plain"), raw_post("application/x-www-form-urlencoded"), raw_post("application/json; charset=utf-8")]
+            check("Security: POST without Content-Type: application/json rejected (415)", ct_codes == [415, 415, 200], str(ct_codes))
 
             # Security checks: every route needs the Bearer token, loopback included
             anon = [

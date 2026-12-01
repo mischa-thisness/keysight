@@ -411,6 +411,18 @@ public final class KeySightAgentServer: @unchecked Sendable {
         return ok
     }
 
+    /// DNS-rebinding guard: true only for the exact loopback authorities a local client uses to reach this
+    /// listener. A page that reached the port through DNS rebinding sends its own hostname instead.
+    public static func isAllowedLocalHost(_ hostHeader: String?, port: UInt16) -> Bool {
+        let h = (hostHeader ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+        return h == "127.0.0.1:\(port)" || h == "localhost:\(port)" || h == "[::1]:\(port)"
+    }
+
+    public static func isJSONContentType(_ value: String?) -> Bool {
+        let main = (value ?? "").split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first.map { String($0) } ?? ""
+        return main.trimmingCharacters(in: .whitespaces).lowercased() == "application/json"
+    }
+
     public static func isLoopbackPeer(_ remoteIP: String) -> Bool {
         remoteIP == "127.0.0.1" || remoteIP == "::1"
     }
@@ -559,10 +571,16 @@ public final class KeySightAgentServer: @unchecked Sendable {
 
         var hasOrigin = false
         var bearerToken: String? = nil
+        var hostHeader: String? = nil
+        var contentTypeHeader: String? = nil
         for line in lines.dropFirst() where !line.isEmpty {
             let low = line.lowercased()
             if low.hasPrefix("origin:") {
                 hasOrigin = true
+            } else if low.hasPrefix("host:") {
+                hostHeader = line.dropFirst("host:".count).trimmingCharacters(in: .whitespaces)
+            } else if low.hasPrefix("content-type:") {
+                contentTypeHeader = line.dropFirst("content-type:".count).trimmingCharacters(in: .whitespaces)
             } else if low.hasPrefix("authorization:") {
                 let val = line.dropFirst("authorization:".count).trimmingCharacters(in: .whitespaces)
                 if val.lowercased().hasPrefix("bearer ") {
@@ -578,6 +596,14 @@ public final class KeySightAgentServer: @unchecked Sendable {
             return
         }
 
+        // DNS-rebinding guard: a loopback caller must address this listener by a loopback name
+        if Self.isLoopbackPeer(remoteIP) && !Self.isAllowedLocalHost(hostHeader, port: port) {
+            sendHTTP(fd: fd, status: 403, contentType: "application/json",
+                     body: Data("{\"ok\":false,\"error\":\"host_header_forbidden\"}".utf8),
+                     extraHeaders: [:], isHead: method == "HEAD")
+            return
+        }
+
         // Bearer token guard: required on every route, loopback included
         if !Self.authorizeRequest(remoteIP: remoteIP, bearerToken: bearerToken) {
             let denyBody = Self.isLoopbackPeer(remoteIP)
@@ -586,6 +612,14 @@ public final class KeySightAgentServer: @unchecked Sendable {
             sendHTTP(fd: fd, status: 403, contentType: "application/json",
                      body: Data(denyBody.utf8),
                      extraHeaders: [:], isHead: method == "HEAD")
+            return
+        }
+
+        // POST bodies must be declared as JSON
+        if method == "POST" && !Self.isJSONContentType(contentTypeHeader) {
+            sendHTTP(fd: fd, status: 415, contentType: "application/json",
+                     body: Data("{\"ok\":false,\"error\":\"unsupported_media_type\",\"hint\":\"Use Content-Type: application/json.\"}".utf8),
+                     extraHeaders: [:], isHead: false)
             return
         }
 
@@ -628,6 +662,7 @@ public final class KeySightAgentServer: @unchecked Sendable {
         case 403: reason = "Forbidden"
         case 404: reason = "Not Found"
         case 405: reason = "Method Not Allowed"
+        case 415: reason = "Unsupported Media Type"
         case 503: reason = "Service Unavailable"
         default: reason = "OK"
         }
@@ -1730,6 +1765,7 @@ public final class KeySightAgentServer: @unchecked Sendable {
             "security": [
                 "loopback_only_default": true,
                 "browser_origin_csrf_rejected": true,
+                "host_header_validated": true,
                 "bearer_auth_supported": true,
                 "bearer_auth_required": true,
                 "secret_redaction": true,
