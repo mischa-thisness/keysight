@@ -4,7 +4,7 @@
 
 ## Quick AI Agent Connection
 
-- **Streamable HTTP MCP (embedded in KeySight.app & KeySightWin.exe):** `http://127.0.0.1:18430/mcp`
+- **Streamable HTTP MCP (embedded in KeySight.app & KeySightWin.exe):** `http://127.0.0.1:18430/mcp` (every HTTP route requires `Authorization: Bearer <token>`; the per-install token lives in `~/.config/keysight/agent_token`, and `--print-config` / `--mcp-config` print a client snippet that includes it)
 - **Stdio MCP (cross-platform Python 3 stdlib, zero deps):** `python3 mcp/keysight_mcp.py`
 - **Standalone HTTP MCP (headless / Linux / macOS / Windows):** `python3 mcp/keysight_mcp.py --http --port 18430`
 - **Stdio MCP (Windows native, zero Python):** `KeySightWin.exe --mcp`

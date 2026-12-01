@@ -230,6 +230,25 @@ func runSelfTest() -> Int32 {
         check("ShortcutRebindEngine real backends resolved", b1.isRealSystemWrite && b2.isRealSystemWrite && b3.isRealSystemWrite && b4.isRealSystemWrite)
     }
 
+    // 11. Agent API auth: a Bearer token is required on every request, loopback included (pure logic, no I/O)
+    let tLocal = "local-install-token-for-selftest-0001"
+    let tRemote = "remote-token-for-selftest-0002"
+    let tEnv = "env-token-for-selftest-0003"
+    func authorized(_ loopback: Bool, _ bearer: String?, env: String = "", remote: String = "", local: String = "") -> Bool {
+        KeySightAgentServer.isAuthorized(isLoopback: loopback, bearerToken: bearer, envToken: env, remoteToken: remote, localToken: local)
+    }
+    check("Agent auth rejects loopback requests without a token",
+          !authorized(true, nil, local: tLocal) && !authorized(true, "", remote: tRemote, local: tLocal) && !authorized(true, tLocal))
+    check("Agent auth rejects a wrong token", !authorized(true, "wrong", remote: tRemote, local: tLocal))
+    check("Agent auth accepts the per-install token on loopback only",
+          authorized(true, tLocal, local: tLocal) && !authorized(false, tLocal, remote: tRemote, local: tLocal))
+    check("Agent auth accepts agent_remote_token on loopback and remote",
+          authorized(true, tRemote, remote: tRemote, local: tLocal) && authorized(false, tRemote, remote: tRemote, local: tLocal))
+    check("Agent auth: KEYSIGHT_MCP_TOKEN is the only accepted token when set",
+          authorized(true, tEnv, env: tEnv, remote: tRemote, local: tLocal) && !authorized(true, tLocal, env: tEnv, remote: tRemote, local: tLocal))
+    check("Agent token format validation",
+          KeySightSharedConfig.isWellFormedLocalToken(String(repeating: "a", count: 64)) && !KeySightSharedConfig.isWellFormedLocalToken("short"))
+
     print("=== Summary: \(passed) passed, \(failed) failed ===")
     return failed == 0 ? 0 : 1
 }

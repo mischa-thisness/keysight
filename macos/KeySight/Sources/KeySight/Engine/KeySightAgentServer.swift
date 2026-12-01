@@ -23,6 +23,11 @@ public enum KeySightSharedConfig {
     public static var keychronProfilesURL: URL { configDir.appendingPathComponent("keychron_profiles.json") }
     public static var keychronBackupsDir: URL { configDir.appendingPathComponent("keychron-backups", isDirectory: true) }
 
+    /// Per-install local API token file (mode 0600). Shared with the Python and Windows servers.
+    public static let localTokenFileName = "agent_token"
+    public static let localTokenMinLength = 32
+    public static var localTokenURL: URL { configDir.appendingPathComponent(localTokenFileName) }
+
     public static func defaultConfig() -> [String: Any] {
         [
             "hotkey_toggle_hud": "Ctrl+Alt+Win+/",
@@ -100,6 +105,62 @@ public enum KeySightSharedConfig {
         }
         let c = cfg ?? loadConfig()
         return (c["agent_remote_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    /// The user-configured `agent_remote_token` only (no environment override); "" when unset.
+    public static func configuredRemoteToken(cfg: [String: Any]? = nil) -> String {
+        let c = cfg ?? loadConfig()
+        return (c["agent_remote_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    public static func isWellFormedLocalToken(_ tok: String) -> Bool {
+        let bytes = Array(tok.utf8)
+        guard bytes.count >= localTokenMinLength else { return false }
+        return bytes.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 90) || ($0 >= 97 && $0 <= 122) }
+    }
+
+    /// Returns the per-install random token every loopback request must present, creating it on first
+    /// use (32 random bytes, hex) in an owner-only (0600) file. Returns "" only when the file can be
+    /// neither read nor created.
+    public static func loadOrCreateLocalToken() -> String {
+        fileLock.lock()
+        defer { fileLock.unlock() }
+        let url = localTokenURL
+        let path = url.path
+        for attempt in 0..<4 {
+            if let data = try? Data(contentsOf: url) {
+                let tok = (String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if isWellFormedLocalToken(tok) {
+                    if let perms = (try? FileManager.default.attributesOfItem(atPath: path))?[.posixPermissions] as? NSNumber,
+                       perms.intValue & 0o077 != 0 {
+                        try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: path)
+                    }
+                    return tok
+                }
+                if attempt < 2 {
+                    Thread.sleep(forTimeInterval: 0.05) // possibly mid-write by another process: look again
+                    continue
+                }
+                try? FileManager.default.removeItem(at: url) // empty or corrupt: regenerate
+            }
+            try? FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
+            let fd = Darwin.open(path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+            if fd < 0 {
+                if errno == EEXIST { continue } // another KeySight process just created it
+                return ""
+            }
+            var rng = SystemRandomNumberGenerator()
+            let fresh = (0..<32).map { _ in String(format: "%02x", UInt8.random(in: 0...255, using: &rng)) }.joined()
+            let line = Array((fresh + "\n").utf8)
+            let written = line.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+            Darwin.close(fd)
+            guard written == line.count else {
+                Darwin.unlink(path)
+                return ""
+            }
+            return fresh
+        }
+        return ""
     }
 
     public static func isMcpEnabled(cfg: [String: Any]? = nil) -> Bool {
@@ -289,6 +350,9 @@ public final class KeySightAgentServer: @unchecked Sendable {
         running = true
         stateLock.unlock()
 
+        // Make sure the per-install token exists (owner-only) before the first request arrives.
+        _ = KeySightSharedConfig.loadOrCreateLocalToken()
+
         DispatchQueue.global(qos: .utility).async { [weak self] in
             self?.serveLoop()
         }
@@ -333,29 +397,31 @@ public final class KeySightAgentServer: @unchecked Sendable {
         return diff == 0
     }
 
+    /// Pure authorization decision. A Bearer token is required on every request, loopback included.
+    /// `KEYSIGHT_MCP_TOKEN` (when set) is the only accepted token; otherwise loopback callers may present
+    /// the per-install token or `agent_remote_token`, and non-loopback callers must present `agent_remote_token`.
+    public static func isAuthorized(isLoopback: Bool, bearerToken: String?, envToken: String, remoteToken: String, localToken: String) -> Bool {
+        let presented = bearerToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !presented.isEmpty else { return false }
+        if !envToken.isEmpty { return constantTimeEquals(presented, envToken) }
+
+        var ok = false
+        if !remoteToken.isEmpty && constantTimeEquals(presented, remoteToken) { ok = true }
+        if isLoopback && !localToken.isEmpty && constantTimeEquals(presented, localToken) { ok = true }
+        return ok
+    }
+
+    public static func isLoopbackPeer(_ remoteIP: String) -> Bool {
+        remoteIP == "127.0.0.1" || remoteIP == "::1"
+    }
+
     public static func authorizeRequest(remoteIP: String, bearerToken: String?) -> Bool {
+        let isLoopback = isLoopbackPeer(remoteIP)
         let cfg = KeySightSharedConfig.loadConfig()
         let envTok = ProcessInfo.processInfo.environment["KEYSIGHT_MCP_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let expected = KeySightSharedConfig.resolveEffectiveToken(cfg: cfg)
-        let isLoopback = (remoteIP == "127.0.0.1" || remoteIP == "::1")
-
-        if !isLoopback {
-            guard !expected.isEmpty, let tok = bearerToken?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty else {
-                return false
-            }
-            return constantTimeEquals(tok, expected)
-        }
-
-        if !envTok.isEmpty {
-            guard let tok = bearerToken?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty else {
-                return false
-            }
-            return constantTimeEquals(tok, envTok)
-        }
-        if !expected.isEmpty, let tok = bearerToken?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty {
-            return constantTimeEquals(tok, expected)
-        }
-        return true
+        let localTok = (isLoopback && envTok.isEmpty) ? KeySightSharedConfig.loadOrCreateLocalToken() : ""
+        return isAuthorized(isLoopback: isLoopback, bearerToken: bearerToken, envToken: envTok,
+                            remoteToken: KeySightSharedConfig.configuredRemoteToken(cfg: cfg), localToken: localTok)
     }
 
     // MARK: - POSIX TCP HTTP Server (127.0.0.1:18430 by default)
@@ -512,9 +578,13 @@ public final class KeySightAgentServer: @unchecked Sendable {
             return
         }
 
+        // Bearer token guard: required on every route, loopback included
         if !Self.authorizeRequest(remoteIP: remoteIP, bearerToken: bearerToken) {
+            let denyBody = Self.isLoopbackPeer(remoteIP)
+                ? "{\"ok\":false,\"error\":\"unauthorized_bearer_token\",\"hint\":\"Send 'Authorization: Bearer <token>'. Run 'keysight mcp-config' to get a client snippet with the local token.\"}"
+                : "{\"ok\":false,\"error\":\"unauthorized_or_loopback_required\"}"
             sendHTTP(fd: fd, status: 403, contentType: "application/json",
-                     body: Data("{\"ok\":false,\"error\":\"unauthorized_or_loopback_required\"}".utf8),
+                     body: Data(denyBody.utf8),
                      extraHeaders: [:], isHead: method == "HEAD")
             return
         }
@@ -880,7 +950,8 @@ public final class KeySightAgentServer: @unchecked Sendable {
                     "endpoint": "http://127.0.0.1:\(p)/mcp",
                     "sse_endpoint": "http://127.0.0.1:\(p)/api/v1/events",
                     "openapi_endpoint": "http://127.0.0.1:\(p)/openapi.json",
-                    "auth_configured": !KeySightSharedConfig.resolveEffectiveToken(cfg: cfg).isEmpty
+                    "auth_required": true,
+                    "auth_configured": true
                 ],
                 "config_dir": KeySightSharedConfig.configDir.path
             ]
@@ -1660,6 +1731,7 @@ public final class KeySightAgentServer: @unchecked Sendable {
                 "loopback_only_default": true,
                 "browser_origin_csrf_rejected": true,
                 "bearer_auth_supported": true,
+                "bearer_auth_required": true,
                 "secret_redaction": true,
                 "hardware_flash_opt_in": true
             ]
@@ -1672,9 +1744,11 @@ public final class KeySightAgentServer: @unchecked Sendable {
             "info": [
                 "title": "KeySight Local Agent & MCP API",
                 "version": Self.serverVersion,
-                "description": "Loopback-only REST, SSE, and Streamable HTTP MCP API for KeySight macOS."
+                "description": "Loopback-only REST, SSE, and Streamable HTTP MCP API for KeySight macOS. Every route requires Authorization: Bearer <token>."
             ],
             "servers": [["url": "http://127.0.0.1:\(port)"]],
+            "components": ["securitySchemes": ["bearerAuth": ["type": "http", "scheme": "bearer"]]],
+            "security": [["bearerAuth": [String]()]],
             "paths": [
                 "/mcp": ["post": ["summary": "Streamable HTTP MCP JSON-RPC 2.0 endpoint"], "get": ["summary": "MCP transport metadata"]],
                 "/api/v1/status": ["get": ["summary": "Unified live KeySight status snapshot"]],

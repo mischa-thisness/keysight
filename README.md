@@ -38,7 +38,7 @@ Licensed under the [MIT License](LICENSE).
   - **Universal Stdio & Headless HTTP MCP:** Pure Python 3.9+ stdlib server (`mcp/keysight_mcp.py`, macOS/Windows/Linux, zero pip dependencies, supporting live proxy + full offline/standalone fallback + `--http` mode + isolated `--self-test`) PLUS native zero-Python `KeySightWin.exe --mcp` on Windows.
   - **10 Intent-Shaped Read & Write Tools + 4 Live Resources + 3 Prompts:** Full agent control over live HUD overlays, cross-app shortcut search, conflict & occupancy auditing, custom shortcut CRUD/import/export, interactive SM-2 spaced-repetition drills, Keychron Q12 HE QMK/VIA layer profiles, config updates, and instant live config reloads.
   - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time SSE stream, plus repo-root [llms.txt](llms.txt), [AGENTS.md](AGENTS.md), and portable [skills/keysight/SKILL.md](skills/keysight/SKILL.md).
-  - **Built-In Safety Guardrails:** Loopback-only (`127.0.0.1:18430`) default, browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, optional constant-time Bearer token auth (`agent_remote_token`), master kill switch (`agent_mcp_enabled`), automatic secret redaction, and opt-in hardware EEPROM flash guard (`agent_allow_hardware_flash`).
+  - **Built-In Safety Guardrails:** Loopback-only (`127.0.0.1:18430`) default, browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, a per-install Bearer token required on every route (constant-time compare), master kill switch (`agent_mcp_enabled`), automatic secret redaction, and opt-in hardware EEPROM flash guard (`agent_allow_hardware_flash`).
 
 - **Live Context HUD & Zero-Stutter Scraping (macOS `KeySight.app` + Windows `KeySightWin`):**
   - **Instant Modifier-Hold Peek & Pinned Search HUD:** Hold Left `⌘` / Left `Ctrl` (`0.55s`) for active-app peek (tap `Space` to pin open), Hold Left `⌥` / Left `Alt` (`0.65s`) for global/tiling layers, or toggle full fuzzy search across every indexed app (`⌃⌥⌘/` / `Ctrl+Alt+Win+/`).
@@ -66,12 +66,13 @@ Works with Antigravity, Cursor, Claude Code, Codex, Windsurf, and OpenAI Agents:
 {
   "mcpServers": {
     "keysight": {
-      "url": "http://127.0.0.1:18430/mcp"
+      "url": "http://127.0.0.1:18430/mcp",
+      "headers": { "Authorization": "Bearer <your-local-token>" }
     }
   }
 }
 ```
-For **VS Code** (`.vscode/mcp.json`), use `"servers": { "keysight": { "type": "http", "url": "http://127.0.0.1:18430/mcp" } }`.
+Every HTTP route requires the per-install token from `~/.config/keysight/agent_token` (created on first run). Print a ready-to-paste snippet that already contains it with `python3 mcp/keysight_mcp.py --print-config http`, `KeySightWin.exe --mcp-config http`, or `keysight mcp-config http` (use `vscode` instead of `http` for `.vscode/mcp.json`). The stdio servers in Option B need no token setup.
 
 **Option B — Stdio MCP (Claude Desktop / Offline Fallback / Zero-Python Windows):**
 - **Cross-platform Python 3.9+ stdlib** (proxies live `:18430/mcp`, with full real offline/config/catalog fallback):
@@ -117,16 +118,20 @@ All tools are also exposed as standard JSON HTTP endpoints on `http://127.0.0.1:
 - **Tool Execution (`POST`):** `POST /api/v1/tool/<tool_name>`.
 
 ```bash
+# Every route needs the per-install token (PowerShell: $env:KS_TOKEN = Get-Content ~/.config/keysight/agent_token)
+KS_TOKEN="$(cat ~/.config/keysight/agent_token)"
+
 # Inspect unified live status
-curl -s http://127.0.0.1:18430/api/v1/status
+curl -s -H "Authorization: Bearer $KS_TOKEN" http://127.0.0.1:18430/api/v1/status
 
 # Audit cross-layer shortcut conflicts
 curl -s -X POST http://127.0.0.1:18430/api/v1/tool/keysight_audit_conflicts \
+  -H "Authorization: Bearer $KS_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"conflicts_only":true}'
 
 # Subscribe to real-time state updates (SSE)
-curl -N http://127.0.0.1:18430/api/v1/events
+curl -N -H "Authorization: Bearer $KS_TOKEN" http://127.0.0.1:18430/api/v1/events
 ```
 
 See [mcp/README.md](mcp/README.md) for full schemas, Bearer token setup, and self-test instructions (`python3 mcp/keysight_mcp.py --self-test`).
@@ -237,9 +242,10 @@ Both desktop apps and `mcp/keysight_mcp.py` share a clean, portable configuratio
 - `config.json` — Preferences & AI Agent guardrails (copy from [config/config.example.json](config/config.example.json)):
   - `agent_mcp_enabled` (default `true`): Master kill switch for `/mcp` and `/api/v1/*`.
   - `agent_mcp_port` (default `18430`, override via `KEYSIGHT_MCP_PORT`): Loopback HTTP MCP/REST/SSE port.
-  - `agent_remote_token` (default `""`, override via `KEYSIGHT_MCP_TOKEN`): Optional shared secret for `Authorization: Bearer <token>`.
+  - `agent_remote_token` (default `""`, override via `KEYSIGHT_MCP_TOKEN`): Optional extra shared secret for `Authorization: Bearer <token>`; required for non-loopback callers.
   - `agent_allow_remote` (default `false`): Keep `false` for loopback-only `127.0.0.1`; set `true` only alongside a strong `agent_remote_token`.
   - `agent_allow_hardware_flash` (default `false`): Opt-in guard required before `keysight_keychron` writes directly to live USB keyboard EEPROM.
+- `agent_token` — Per-install random API token (owner-only file, created on first run). Every HTTP request must send it as `Authorization: Bearer <token>`; delete the file to rotate it, then re-run the config printer.
 - `custom_shortcuts.json` — Portable custom user shortcuts synced automatically with both desktop apps.
 - `trainer_stats.json` — Portable SM-2 spaced-repetition mastery & review deck state.
 - `keychron_profiles.json` — Saved Keychron Q12 HE / QMK/VIA layer & rotary encoder studio profiles.
@@ -250,7 +256,7 @@ Both desktop apps and `mcp/keysight_mcp.py` share a clean, portable configuratio
 
 - **Zero Cloud:** All shortcut indexing, UI Automation / Accessibility inspection, Keychron USB HID I/O, and MCP/REST/SSE traffic stays strictly local.
 - **Loopback-Only & Browser CSRF Defense:** HTTP endpoints bind to `127.0.0.1:18430` by default, reject every request containing a browser `Origin:` header (`403 Forbidden`), and send `Cache-Control: no-store` + `X-Content-Type-Options: nosniff`.
-- **Constant-Time Auth & Secret Redaction:** Optional Bearer token authentication uses constant-time comparison, and `keysight://config` / `GET /api/v1/config` / `keysight_config(action="get")` always redact tokens as `***REDACTED***`.
+- **Token on Every Route & Secret Redaction:** Every HTTP request, loopback included, must present the per-install Bearer token (constant-time comparison), so other OS users and sandboxed apps cannot use the API, and `keysight://config` / `GET /api/v1/config` / `keysight_config(action="get")` always redact tokens as `***REDACTED***`.
 - **Opt-In Hardware EEPROM Flashing:** Keychron layer edits save safely to `keychron_profiles.json` by default; direct USB Raw HID EEPROM flashing requires explicit opt-in (`agent_allow_hardware_flash: true`) and performs an automatic pre-flash backup + readback check.
 
 ---

@@ -33,7 +33,7 @@ KeySightWin merges **271 curated shortcuts across 29 app & system profiles** plu
 When `KeySightWin.exe` is running, it automatically serves:
 - **Streamable HTTP MCP:** `POST http://127.0.0.1:18430/mcp`
 - **Native Zero-Python Stdio MCP:** `KeySightWin.exe --mcp` (proxies live `:18430/mcp` with full standalone config/catalog fallback)
-- **MCP Client Config Printer:** `KeySightWin.exe --mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]`
+- **MCP Client Config Printer:** `KeySightWin.exe --mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]` (HTTP snippets include the `Authorization: Bearer <token>` header every route requires; the per-install token is stored in `%USERPROFILE%\.config\keysight\agent_token` with a current-user-only ACL)
 - **REST API v1 + OpenAPI 3.1 + Agent Manifest + SSE:** `/api/v1/status`, `/api/v1/shortcuts`, `/api/v1/apps`, `/api/v1/conflicts`, `/api/v1/config`, `/api/v1/events`, `/api/v1/tool/<name>`, `/openapi.json`, `/.well-known/agent.json`.
 
 See [../../mcp/README.md](../../mcp/README.md) for full tool schemas and security guardrails.

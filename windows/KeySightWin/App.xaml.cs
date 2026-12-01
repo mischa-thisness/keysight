@@ -49,6 +49,8 @@ public partial class App : System.Windows.Application
             else { try { Console.OutputEncoding = new System.Text.UTF8Encoding(false); } catch { } }
             string client = e.Args.Length > 1 ? e.Args[1] : "http";
             Console.WriteLine(KeySightAgentServer.FormatClientConfig(client));
+            if (client.Trim().ToLowerInvariant() is not ("stdio" or "claude"))
+                Console.Error.WriteLine("NOTE: this snippet contains your local KeySight API token. Treat it like a password.");
             Environment.Exit(0);
             return;
         }
@@ -377,9 +379,31 @@ public partial class App : System.Windows.Application
             for (int i = 0; i < 10_000; i++) _ = ctrl.LookupLiveChord(KeyModifiers.Alt, 0x48);
             sw.Stop();
 
+            // 7. Agent API auth: a Bearer token is required on every request, loopback included (pure logic, no I/O)
+            const string tLocal = "local-install-token-for-selftest-0001";
+            const string tRemote = "remote-token-for-selftest-0002";
+            const string tEnv = "env-token-for-selftest-0003";
+            bool agentAuthOk = !KeySightAgentServer.IsAuthorized(true, null, "", "", tLocal)
+                            && !KeySightAgentServer.IsAuthorized(true, "", "", tRemote, tLocal)
+                            && !KeySightAgentServer.IsAuthorized(true, "wrong", "", tRemote, tLocal)
+                            && KeySightAgentServer.IsAuthorized(true, tLocal, "", "", tLocal)
+                            && KeySightAgentServer.IsAuthorized(true, tRemote, "", tRemote, tLocal)
+                            && !KeySightAgentServer.IsAuthorized(false, tLocal, "", tRemote, tLocal)
+                            && KeySightAgentServer.IsAuthorized(false, tRemote, "", tRemote, tLocal)
+                            && !KeySightAgentServer.IsAuthorized(false, null, "", "", "")
+                            && KeySightAgentServer.IsAuthorized(true, tEnv, tEnv, tRemote, tLocal)
+                            && !KeySightAgentServer.IsAuthorized(true, tLocal, tEnv, tRemote, tLocal)
+                            && !KeySightAgentServer.IsAuthorized(true, tLocal, "", "", "")
+                            && KeySightSharedConfig.IsWellFormedLocalToken(new string('a', 64))
+                            && !KeySightSharedConfig.IsWellFormedLocalToken("short")
+                            && KeySightSharedConfig.IsLoopbackUrl("http://127.0.0.1:18430")
+                            && KeySightSharedConfig.IsLoopbackUrl("http://[::1]:18430")
+                            && !KeySightSharedConfig.IsLoopbackUrl("http://192.0.2.10:18430")
+                            && !KeySightSharedConfig.IsLoopbackUrl("http://127.0.0.1.example.com:18430");
+
             bool ok = slashAndRangeOk && mediaNextOk && qmkOk && crossOsBackupOk
                    && conflictDetectionOk && uniqueIdsOk && toursValidOk
-                   && plainLetterRejected && spaceWinIndexed;
+                   && plainLetterRejected && spaceWinIndexed && agentAuthOk;
 
             var report = new
             {
@@ -396,6 +420,7 @@ public partial class App : System.Windows.Application
                 qmk_ok = qmkOk,
                 cross_os_backup_ok = crossOsBackupOk,
                 conflict_detection_ok = conflictDetectionOk,
+                agent_auth_ok = agentAuthOk,
                 unique_curated_ids = uniqueIdsOk,
                 all_tours_valid = toursValidOk,
                 keychron_connected = q12Snap != null,

@@ -18,7 +18,8 @@ Works with **Antigravity, Cursor, Claude Code, Codex, Windsurf, OpenAI Agents SD
 {
   "mcpServers": {
     "keysight": {
-      "url": "http://127.0.0.1:18430/mcp"
+      "url": "http://127.0.0.1:18430/mcp",
+      "headers": { "Authorization": "Bearer <your-local-token>" }
     }
   }
 }
@@ -29,11 +30,13 @@ Works with **Antigravity, Cursor, Claude Code, Codex, Windsurf, OpenAI Agents SD
   "servers": {
     "keysight": {
       "type": "http",
-      "url": "http://127.0.0.1:18430/mcp"
+      "url": "http://127.0.0.1:18430/mcp",
+      "headers": { "Authorization": "Bearer <your-local-token>" }
     }
   }
 }
 ```
+Every HTTP route requires the per-install token stored in `~/.config/keysight/agent_token` (created on first run, readable only by you). The config generators below print these snippets with your token already filled in; treat their output like a password. **Upgrading from 1.2.0 or earlier:** URL-only client entries now get `403 unauthorized_bearer_token`. Re-run a config generator and paste the new snippet, or switch to a stdio entry (Option B), which needs no token setup.
 
 ### Option B — Stdio MCP (Claude Desktop / Offline Fallback / Zero-Python Windows)
 Cross-platform Python 3.9+ stdlib (zero pip installs):
@@ -110,21 +113,26 @@ python3 mcp/keysight_mcp.py --self-test
 ## REST API v1 & Live SSE Examples
 
 ```bash
+# Every route needs the per-install token (PowerShell: $env:KS_TOKEN = Get-Content ~/.config/keysight/agent_token)
+KS_TOKEN="$(cat ~/.config/keysight/agent_token)"
+AUTH="Authorization: Bearer $KS_TOKEN"
+
 # Discover agent manifest & OpenAPI 3.1 schema
-curl -s http://127.0.0.1:18430/.well-known/agent.json
-curl -s http://127.0.0.1:18430/openapi.json
+curl -s -H "$AUTH" http://127.0.0.1:18430/.well-known/agent.json
+curl -s -H "$AUTH" http://127.0.0.1:18430/openapi.json
 
 # Inspect live status & search shortcuts
-curl -s http://127.0.0.1:18430/api/v1/status
-curl -s "http://127.0.0.1:18430/api/v1/shortcuts?q=command+palette&limit=10"
+curl -s -H "$AUTH" http://127.0.0.1:18430/api/v1/status
+curl -s -H "$AUTH" "http://127.0.0.1:18430/api/v1/shortcuts?q=command+palette&limit=10"
 
 # Invoke any MCP tool directly via REST POST
 curl -s -X POST http://127.0.0.1:18430/api/v1/tool/keysight_audit_conflicts \
+  -H "$AUTH" \
   -H "Content-Type: application/json" \
   -d '{"conflicts_only":true,"include_ergonomic_suggestions":true}'
 
 # Subscribe to real-time SSE state updates
-curl -N http://127.0.0.1:18430/api/v1/events
+curl -N -H "$AUTH" http://127.0.0.1:18430/api/v1/events
 ```
 
 ---
@@ -133,6 +141,6 @@ curl -N http://127.0.0.1:18430/api/v1/events
 
 - **Loopback-Only by Default (`127.0.0.1:18430`):** Override port via `KEYSIGHT_MCP_PORT` or `agent_mcp_port`. Non-loopback binding is disabled unless `agent_allow_remote: true` and a non-empty `agent_remote_token` (or `KEYSIGHT_MCP_TOKEN`) are configured.
 - **Browser CSRF & DNS-Rebinding Rejection:** Every HTTP route rejects requests carrying an `Origin:` header (`403 browser_origin_forbidden`) and returns `Cache-Control: no-store`.
-- **Constant-Time Bearer Auth:** Remote requests (and loopback requests when `KEYSIGHT_MCP_TOKEN` is set) require `Authorization: Bearer <token>` verified in constant time.
+- **Bearer Token on Every Route:** Every request, loopback included, requires `Authorization: Bearer <token>` verified in constant time (`403 unauthorized_bearer_token` otherwise). The token is the per-install secret in `~/.config/keysight/agent_token` (random 32 bytes, owner-only file, generated on first run; delete the file to rotate it). `KEYSIGHT_MCP_TOKEN` set in the server's environment replaces it, and `agent_remote_token` is accepted too (it is the only token accepted from non-loopback callers). The stdio servers (`mcp/keysight_mcp.py`, `KeySightWin.exe --mcp`) read the token themselves and fall back to their standalone engine if the listener on the port does not accept it (for example another user's instance).
 - **Master Kill Switch (`agent_mcp_enabled`):** Set `"agent_mcp_enabled": false` in `~/.config/keysight/config.json` to disable `/mcp` and `/api/v1/*` (`503`).
 - **Secret Redaction & Opt-In Hardware Flash:** Tokens are automatically redacted in config outputs, and Keychron EEPROM flashing (`flash_eeprom: true`) requires opt-in `"agent_allow_hardware_flash": true`.

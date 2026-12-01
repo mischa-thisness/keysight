@@ -4,6 +4,9 @@ using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -46,6 +49,11 @@ public static class KeySightSharedConfig
     public static string TrainerStatsPath => Path.Combine(ConfigDir, "trainer_stats.json");
     public static string KeychronProfilesPath => Path.Combine(ConfigDir, "keychron_profiles.json");
     public static string KeychronBackupsDir => Path.Combine(ConfigDir, "keychron-backups");
+
+    /// <summary>Per-install local API token file (current-user-only ACL). Shared with the Python and macOS servers.</summary>
+    public const string LocalTokenFileName = "agent_token";
+    public const int LocalTokenMinLength = 32;
+    public static string LocalTokenPath => Path.Combine(ConfigDir, LocalTokenFileName);
 
     public static JsonObject DefaultConfig() => new()
     {
@@ -125,6 +133,95 @@ public static class KeySightSharedConfig
         if (!string.IsNullOrWhiteSpace(envTok)) return envTok.Trim();
         cfg ??= LoadConfig();
         return cfg["agent_remote_token"]?.GetValue<string>()?.Trim() ?? "";
+    }
+
+    /// <summary>The user-configured agent_remote_token only (no environment override); "" when unset.</summary>
+    public static string ConfiguredRemoteToken(JsonObject? cfg = null)
+    {
+        cfg ??= LoadConfig();
+        try { return cfg["agent_remote_token"]?.GetValue<string>()?.Trim() ?? ""; }
+        catch { return ""; }
+    }
+
+    public static bool IsWellFormedLocalToken(string? tok)
+    {
+        if (tok == null || tok.Length < LocalTokenMinLength) return false;
+        foreach (char c in tok)
+            if (!char.IsAsciiLetterOrDigit(c)) return false;
+        return true;
+    }
+
+    /// <summary>
+    /// Returns the per-install random token every loopback request must present, creating it on first use
+    /// (32 random bytes, hex) in a file only the current user (plus SYSTEM/Administrators) can read.
+    /// Returns "" only when the file can be neither read nor created.
+    /// </summary>
+    public static string LoadOrCreateLocalToken()
+    {
+        lock (FileLock)
+        {
+            string path = LocalTokenPath;
+            for (int attempt = 0; attempt < 4; attempt++)
+            {
+                try
+                {
+                    if (File.Exists(path))
+                    {
+                        string tok = File.ReadAllText(path).Trim();
+                        if (IsWellFormedLocalToken(tok)) return tok;
+                        if (attempt < 2) { Thread.Sleep(50); continue; } // possibly mid-write by another process
+                        File.Delete(path); // empty or corrupt: regenerate
+                    }
+                    Directory.CreateDirectory(ConfigDir);
+                    string fresh = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+                    using (var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    {
+                        var bytes = Encoding.ASCII.GetBytes(fresh + "\n");
+                        fs.Write(bytes, 0, bytes.Length);
+                    }
+                    RestrictFileToCurrentUser(path);
+                    return fresh;
+                }
+                catch (IOException) { Thread.Sleep(50); } // created or locked by another KeySight process: retry
+                catch { return ""; }
+            }
+            return "";
+        }
+    }
+
+    /// <summary>Replaces inherited permissions on the token file with current user + SYSTEM + Administrators only.</summary>
+    public static void RestrictFileToCurrentUser(string path)
+    {
+        try
+        {
+            using var id = WindowsIdentity.GetCurrent();
+            if (id.User == null || !File.Exists(path)) return;
+            var sec = new FileSecurity();
+            sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            sec.AddAccessRule(new FileSystemAccessRule(id.User, FileSystemRights.FullControl, AccessControlType.Allow));
+            sec.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), FileSystemRights.FullControl, AccessControlType.Allow));
+            sec.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), FileSystemRights.FullControl, AccessControlType.Allow));
+            new FileInfo(path).SetAccessControl(sec);
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// Token a local client (stdio proxy, --mcp-config) should send: KEYSIGHT_MCP_TOKEN, else agent_remote_token,
+    /// else the per-install token. The per-install token is only ever offered to loopback URLs.
+    /// </summary>
+    public static string ResolveClientToken(JsonObject? cfg = null, bool forLoopback = true)
+    {
+        string explicitTok = ResolveEffectiveToken(cfg);
+        if (!string.IsNullOrEmpty(explicitTok)) return explicitTok;
+        return forLoopback ? LoadOrCreateLocalToken() : "";
+    }
+
+    public static bool IsLoopbackUrl(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var u)) return false;
+        string h = u.Host.Trim('[', ']').ToLowerInvariant();
+        return h is "127.0.0.1" or "localhost" or "::1";
     }
 
     public static bool IsMcpEnabled(JsonObject? cfg = null)
@@ -506,6 +603,10 @@ public sealed class KeySightAgentServer : IDisposable
             }
         }
 
+        // Make sure the per-install token exists (and is private to this user) before the first request.
+        if (!string.IsNullOrEmpty(KeySightSharedConfig.LoadOrCreateLocalToken()))
+            KeySightSharedConfig.RestrictFileToCurrentUser(KeySightSharedConfig.LocalTokenPath);
+
         PersistenceStore.Log($"[mcp] KeySightAgentServer listening on http://{(bindAddr.Equals(IPAddress.Any) ? "0.0.0.0" : "127.0.0.1")}:{Port}/mcp");
         _ = Task.Run(() => AcceptLoopAsync(_cts.Token));
     }
@@ -539,30 +640,30 @@ public sealed class KeySightAgentServer : IDisposable
         return diff == 0;
     }
 
+    /// <summary>
+    /// Pure authorization decision. A Bearer token is required on every request, loopback included.
+    /// KEYSIGHT_MCP_TOKEN (when set) is the only accepted token; otherwise loopback callers may present
+    /// the per-install token or agent_remote_token, and non-loopback callers must present agent_remote_token.
+    /// </summary>
+    public static bool IsAuthorized(bool isLoopback, string? bearerToken, string envToken, string remoteToken, string localToken)
+    {
+        string presented = bearerToken?.Trim() ?? "";
+        if (presented.Length == 0) return false;
+        if (!string.IsNullOrEmpty(envToken)) return ConstantTimeEquals(presented, envToken);
+
+        bool ok = false;
+        if (!string.IsNullOrEmpty(remoteToken)) ok |= ConstantTimeEquals(presented, remoteToken);
+        if (isLoopback && !string.IsNullOrEmpty(localToken)) ok |= ConstantTimeEquals(presented, localToken);
+        return ok;
+    }
+
     public static bool AuthorizeRequest(IPAddress? remoteIp, string? bearerToken)
     {
+        bool isLoopback = remoteIp != null && IPAddress.IsLoopback(remoteIp);
         var cfg = KeySightSharedConfig.LoadConfig();
         var envToken = Environment.GetEnvironmentVariable("KEYSIGHT_MCP_TOKEN")?.Trim() ?? "";
-        var expected = KeySightSharedConfig.ResolveEffectiveToken(cfg);
-        bool isLoopback = remoteIp != null && IPAddress.IsLoopback(remoteIp);
-
-        if (!isLoopback)
-        {
-            if (string.IsNullOrEmpty(expected) || string.IsNullOrEmpty(bearerToken)) return false;
-            return ConstantTimeEquals(bearerToken.Trim(), expected);
-        }
-
-        // On loopback: require Bearer token if KEYSIGHT_MCP_TOKEN env var is explicitly set,
-        // or validate it if the caller supplied an Authorization header while a token is configured.
-        if (!string.IsNullOrEmpty(envToken))
-        {
-            if (string.IsNullOrEmpty(bearerToken)) return false;
-            return ConstantTimeEquals(bearerToken.Trim(), envToken);
-        }
-        if (!string.IsNullOrEmpty(expected) && !string.IsNullOrEmpty(bearerToken))
-            return ConstantTimeEquals(bearerToken.Trim(), expected);
-
-        return true;
+        string localToken = isLoopback && string.IsNullOrEmpty(envToken) ? KeySightSharedConfig.LoadOrCreateLocalToken() : "";
+        return IsAuthorized(isLoopback, bearerToken, envToken, KeySightSharedConfig.ConfiguredRemoteToken(cfg), localToken);
     }
 
     // -----------------------------------------------------------------------
@@ -685,12 +786,16 @@ public sealed class KeySightAgentServer : IDisposable
                     return;
                 }
 
-                // 2. Loopback / Bearer Token Guard
+                // 2. Bearer Token Guard: required on every route, loopback included
                 var remoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
                 if (!AuthorizeRequest(remoteIp, bearerToken))
                 {
+                    bool loopbackPeer = remoteIp != null && IPAddress.IsLoopback(remoteIp);
+                    string denyBody = loopbackPeer
+                        ? "{\"ok\":false,\"error\":\"unauthorized_bearer_token\",\"hint\":\"Send 'Authorization: Bearer <token>'. Run KeySightWin.exe --mcp-config to get a client snippet with the local token.\"}"
+                        : "{\"ok\":false,\"error\":\"unauthorized_or_loopback_required\"}";
                     await WriteHttpResponseAsync(stream, 403, "application/json",
-                        Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"unauthorized_or_loopback_required\"}"),
+                        Encoding.UTF8.GetBytes(denyBody),
                         null, method == "HEAD", ct).ConfigureAwait(false);
                     return;
                 }
@@ -1249,7 +1354,8 @@ public sealed class KeySightAgentServer : IDisposable
                         endpoint = $"http://127.0.0.1:{Port}/mcp",
                         sse_endpoint = $"http://127.0.0.1:{Port}/api/v1/events",
                         openapi_endpoint = $"http://127.0.0.1:{Port}/openapi.json",
-                        auth_configured = !string.IsNullOrEmpty(KeySightSharedConfig.ResolveEffectiveToken(cfg))
+                        auth_required = true,
+                        auth_configured = true
                     },
                     config_dir = KeySightSharedConfig.ConfigDir
                 };
@@ -1287,7 +1393,8 @@ public sealed class KeySightAgentServer : IDisposable
                 enabled = KeySightSharedConfig.IsMcpEnabled(cfg),
                 port = Port,
                 endpoint = $"http://127.0.0.1:{Port}/mcp",
-                auth_configured = !string.IsNullOrEmpty(KeySightSharedConfig.ResolveEffectiveToken(cfg))
+                auth_required = true,
+                auth_configured = true
             },
             config_dir = KeySightSharedConfig.ConfigDir,
             hint = "Start KeySightWin.exe --tray for live HUD overlay, active-window UIA scraping, and Keychron USB HID."
@@ -2654,6 +2761,7 @@ public sealed class KeySightAgentServer : IDisposable
             loopback_only_default = true,
             browser_origin_csrf_rejected = true,
             bearer_auth_supported = true,
+            bearer_auth_required = true,
             secret_redaction = true,
             hardware_flash_opt_in = true
         }
@@ -2679,9 +2787,11 @@ public sealed class KeySightAgentServer : IDisposable
             {
                 title = "KeySight Local Agent & MCP API",
                 version = ServerVersion,
-                description = "Loopback-only REST, SSE, and Streamable HTTP MCP API for KeySight shortcut overlay, auditor, SM-2 trainer, and Keychron QMK/VIA studio."
+                description = "Loopback-only REST, SSE, and Streamable HTTP MCP API for KeySight shortcut overlay, auditor, SM-2 trainer, and Keychron QMK/VIA studio. Every route requires Authorization: Bearer <token>."
             },
             servers = new[] { new { url = $"http://127.0.0.1:{Port}" } },
+            components = new { securitySchemes = new { bearerAuth = new { type = "http", scheme = "bearer" } } },
+            security = new[] { new Dictionary<string, string[]> { ["bearerAuth"] = Array.Empty<string>() } },
             paths = toolPaths
         };
     }
@@ -2696,12 +2806,24 @@ public sealed class KeySightAgentServer : IDisposable
         string url = $"http://127.0.0.1:{port}/mcp";
         string exePath = Environment.ProcessPath ?? "KeySightWin.exe";
         string c = (client ?? "http").Trim().ToLowerInvariant();
-        object obj = c switch
+        if (c is "stdio" or "claude")
         {
-            "vscode" => new { servers = new Dictionary<string, object> { ["keysight"] = new { type = "http", url } } },
-            "stdio" or "claude" => new { mcpServers = new Dictionary<string, object> { ["keysight"] = new { command = exePath, args = new[] { "--mcp" } } } },
-            _ => new { mcpServers = new Dictionary<string, object> { ["keysight"] = new { url } } }
-        };
+            // The stdio server reads the local token itself; nothing secret goes into the client config.
+            return JsonSerializer.Serialize(
+                new { mcpServers = new Dictionary<string, object> { ["keysight"] = new { command = exePath, args = new[] { "--mcp" } } } },
+                PrettyJson);
+        }
+
+        // HTTP clients must send the token on every request. The printed snippet contains it: treat it like a password.
+        var entry = new Dictionary<string, object>();
+        if (c == "vscode") entry["type"] = "http";
+        entry["url"] = url;
+        string token = KeySightSharedConfig.ResolveClientToken();
+        if (!string.IsNullOrEmpty(token))
+            entry["headers"] = new Dictionary<string, string> { ["Authorization"] = $"Bearer {token}" };
+        object obj = c == "vscode"
+            ? new { servers = new Dictionary<string, object> { ["keysight"] = entry } }
+            : new { mcpServers = new Dictionary<string, object> { ["keysight"] = entry } };
         return JsonSerializer.Serialize(obj, PrettyJson);
     }
 
@@ -2709,7 +2831,8 @@ public sealed class KeySightAgentServer : IDisposable
     {
         int port = KeySightSharedConfig.ResolvePort();
         string baseUrl = (Environment.GetEnvironmentVariable("KEYSIGHT_MCP_URL") ?? $"http://127.0.0.1:{port}").TrimEnd('/');
-        string token = KeySightSharedConfig.ResolveEffectiveToken();
+        // The per-install token is only ever sent to a loopback URL.
+        string token = KeySightSharedConfig.ResolveClientToken(forLoopback: KeySightSharedConfig.IsLoopbackUrl(baseUrl));
         using var handler = new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromMilliseconds(350) };
         using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) };
         using var standalone = new KeySightAgentServer(ctrl: null, dispatcher: null, preferredPort: port);
@@ -2739,7 +2862,13 @@ public sealed class KeySightAgentServer : IDisposable
                     {
                         handledLive = true;
                     }
-                    else if (respMsg.IsSuccessStatusCode || (int)respMsg.StatusCode is 400 or 403 or 503)
+                    else if ((int)respMsg.StatusCode is 401 or 403)
+                    {
+                        // Whatever listens there does not accept our token (another user's instance or a
+                        // different config dir): serve this request from the standalone engine instead.
+                        nextLiveProbeUtc = DateTime.UtcNow.AddSeconds(5);
+                    }
+                    else if (respMsg.IsSuccessStatusCode || (int)respMsg.StatusCode is 400 or 503)
                     {
                         Console.WriteLine(respBody);
                         Console.Out.Flush();

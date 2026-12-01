@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Darwin
 import Foundation
 
 let args = Array(CommandLine.arguments.dropFirst())
@@ -69,18 +70,65 @@ if cmd == "-h" || cmd == "--help" || cmd == "help" {
     exit(0)
 }
 
+/// Token an HTTP MCP client must send on every request: `KEYSIGHT_MCP_TOKEN`, else `agent_remote_token`
+/// from config.json, else the per-install token in `<config dir>/agent_token` (created 0600 if missing;
+/// the same file KeySight.app and mcp/keysight_mcp.py use).
+func resolveAgentClientToken() -> String {
+    let env = ProcessInfo.processInfo.environment
+    if let t = env["KEYSIGHT_MCP_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+        return t
+    }
+    let configDir: URL
+    if let d = env["KEYSIGHT_CONFIG_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines), !d.isEmpty {
+        configDir = URL(fileURLWithPath: (d as NSString).expandingTildeInPath, isDirectory: true)
+    } else {
+        configDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/keysight", isDirectory: true)
+    }
+    if let data = try? Data(contentsOf: configDir.appendingPathComponent("config.json")),
+       let cfg = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+       let t = (cfg["agent_remote_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+        return t
+    }
+    let tokenPath = configDir.appendingPathComponent("agent_token").path
+    func readToken() -> String? {
+        guard let data = FileManager.default.contents(atPath: tokenPath),
+              let t = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              t.utf8.count >= 32 else { return nil }
+        return t
+    }
+    if let existing = readToken() { return existing }
+    try? FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
+    let fd = Darwin.open(tokenPath, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+    guard fd >= 0 else { return readToken() ?? "" }
+    var rng = SystemRandomNumberGenerator()
+    let fresh = (0..<32).map { _ in String(format: "%02x", UInt8.random(in: 0...255, using: &rng)) }.joined()
+    let line = Array((fresh + "\n").utf8)
+    let written = line.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+    Darwin.close(fd)
+    guard written == line.count else {
+        Darwin.unlink(tokenPath)
+        return ""
+    }
+    return fresh
+}
+
 if cmd == "mcp-config" || cmd == "--mcp-config" {
     let client = (args.count > 1 ? args[1] : "http").lowercased()
     let port = ProcessInfo.processInfo.environment["KEYSIGHT_MCP_PORT"] ?? "18430"
     let url = "http://127.0.0.1:\(port)/mcp"
     let obj: [String: Any]
-    switch client {
-    case "vscode":
-        obj = ["servers": ["keysight": ["type": "http", "url": url]]]
-    case "stdio", "claude":
+    if client == "stdio" || client == "claude" {
+        // The stdio server reads the local token itself; nothing secret goes into the client config.
         obj = ["mcpServers": ["keysight": ["command": "python3", "args": ["mcp/keysight_mcp.py"]]]]
-    default:
-        obj = ["mcpServers": ["keysight": ["url": url]]]
+    } else {
+        var entry: [String: Any] = ["url": url]
+        if client == "vscode" { entry["type"] = "http" }
+        let token = resolveAgentClientToken()
+        if !token.isEmpty {
+            entry["headers"] = ["Authorization": "Bearer \(token)"]
+            fputs("NOTE: this snippet contains your local KeySight API token. Treat it like a password.\n", stderr)
+        }
+        obj = client == "vscode" ? ["servers": ["keysight": entry]] : ["mcpServers": ["keysight": entry]]
     }
     if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
        let str = String(data: data, encoding: .utf8) {

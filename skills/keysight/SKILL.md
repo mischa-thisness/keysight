@@ -11,6 +11,7 @@ Use this skill whenever the user wants to find a keyboard shortcut, summon or fi
 
 1. **MCP First (Fastest & Richest):**
    - Connect via Streamable HTTP at `http://127.0.0.1:18430/mcp` (embedded in both macOS `KeySight.app` and Windows `KeySightWin.exe`), OR stdio via `python3 mcp/keysight_mcp.py` / `KeySightWin.exe --mcp`.
+   - HTTP requests need `Authorization: Bearer <token>` (per-install token in `~/.config/keysight/agent_token`; `--print-config` / `--mcp-config` print a snippet that includes it). The stdio servers handle this themselves.
    - Call `keysight_status` (or read `keysight://status`) first whenever current state or active app is unknown.
 2. **Local REST API / SSE (Non-MCP Agents):**
    - Inspect live schema at `GET http://127.0.0.1:18430/openapi.json` or `GET http://127.0.0.1:18430/.well-known/agent.json`.
@@ -33,5 +34,5 @@ Use this skill whenever the user wants to find a keyboard shortcut, summon or fi
 ## Safety Guardrails
 
 - **Respect Opt-In Hardware Flash (`agent_allow_hardware_flash`, default `false`):** Always save layer bindings cleanly to `keychron_profiles.json` first; never request `flash_eeprom: true` unless the user explicitly asks to flash their physical keyboard EEPROM.
-- **No Secret Leakage:** Never print or store `agent_remote_token`; `keysight_config(action="get")` and `keysight://config` automatically redact it.
+- **No Secret Leakage:** Never print or store `agent_remote_token` or the contents of `~/.config/keysight/agent_token`; `keysight_config(action="get")` and `keysight://config` automatically redact it.
 - **Zero Focus Hijacking:** Only invoke `keysight_overlay(action="show"|"filter")` when the user asks to view or filter the on-screen HUD; use `keysight_search_shortcuts` for silent lookup.

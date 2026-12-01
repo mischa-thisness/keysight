@@ -5,7 +5,9 @@ keysight_mcp.py — Universal Zero-Dependency Stdio & Streamable HTTP MCP Server
 Pure Python 3.9+ stdlib (zero pip packages required). Works on macOS, Windows 11, and Linux:
   1. Fast Path (Live Desktop App): Proxies MCP JSON-RPC 2.0 to the embedded Streamable HTTP MCP
      endpoint inside KeySight.app (macOS) or KeySightWin.exe (Windows) at http://127.0.0.1:18430/mcp
-     (override via KEYSIGHT_MCP_URL / KEYSIGHT_MCP_PORT and optional KEYSIGHT_MCP_TOKEN).
+     (override via KEYSIGHT_MCP_URL / KEYSIGHT_MCP_PORT and optional KEYSIGHT_MCP_TOKEN). Every HTTP route
+     requires "Authorization: Bearer <token>"; the per-install token in ~/.config/keysight/agent_token is
+     created on first run and picked up automatically by this proxy and by --print-config.
   2. Standalone / Headless Mode (App Closed or --http): Full real catalog, live config parsers,
      conflict auditor, custom shortcuts CRUD, SM-2 spaced-repetition trainer, Keychron QMK/VIA
      profile studio, and config store backed by ~/.config/keysight/ (override via KEYSIGHT_CONFIG_DIR).
@@ -26,7 +28,9 @@ import json
 import os
 import platform
 import re
+import secrets
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -84,6 +88,35 @@ HID_LABELS: Dict[int, str] = {
 }
 LABEL_TO_HID: Dict[str, int] = {v.upper(): k for k, v in HID_LABELS.items()}
 LABEL_TO_HID.update({"SLASH": 0x38, "RETURN": 0x28, "ESCAPE": 0x29, "KC_MUTE": 0xA8, "KC_VOLU": 0xA9, "KC_VOLD": 0xAA, "KC_NO": 0x00, "KC_TRNS": 0x01})
+
+# Per-install local API token file (inside the KeySight config directory, owner-only permissions).
+LOCAL_TOKEN_FILENAME = "agent_token"
+LOCAL_TOKEN_MIN_LENGTH = 32
+
+
+def is_well_formed_local_token(tok: str) -> bool:
+    return len(tok) >= LOCAL_TOKEN_MIN_LENGTH and tok.isascii() and tok.isalnum()
+
+
+def is_loopback_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def token_matches(presented: str, accepted: List[str]) -> bool:
+    """Constant-time comparison of a presented bearer token against every accepted token."""
+    if not presented:
+        return False
+    ok = False
+    pb = presented.encode("utf-8")
+    for cand in accepted:
+        if cand and hmac.compare_digest(pb, cand.encode("utf-8")):
+            ok = True
+    return ok
+
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "hotkey_toggle_hud": "Ctrl+Alt+Win+/",
@@ -408,11 +441,88 @@ class KeySightStore:
             return DEFAULT_PORT
 
     def resolve_token(self, cfg: Optional[Dict[str, Any]] = None) -> str:
+        """Explicitly configured token (KEYSIGHT_MCP_TOKEN, else agent_remote_token); '' when unset."""
         env_t = os.environ.get("KEYSIGHT_MCP_TOKEN", "").strip()
         if env_t:
             return env_t
         c = cfg if cfg is not None else self.load_config()
         return str(c.get("agent_remote_token", "") or "").strip()
+
+    @property
+    def local_token_path(self) -> Path:
+        return self.config_dir / LOCAL_TOKEN_FILENAME
+
+    def load_or_create_local_token(self) -> str:
+        """Per-install random token required on every loopback request. Stored in an owner-only
+        file (0600 on POSIX; on Windows it inherits the user-profile ACL and the native app
+        re-applies a current-user-only ACL). Returns '' only if the file cannot be read or written."""
+        path = self.local_token_path
+        with self._lock:
+            for attempt in range(4):
+                try:
+                    tok = path.read_text(encoding="utf-8").strip()
+                except FileNotFoundError:
+                    tok = None
+                except OSError:
+                    time.sleep(0.05)  # locked by another KeySight process that is writing it
+                    continue
+                if tok is not None:
+                    if is_well_formed_local_token(tok):
+                        if os.name == "posix":
+                            try:
+                                if stat.S_IMODE(os.stat(path).st_mode) & 0o077:
+                                    os.chmod(path, 0o600)
+                            except OSError:
+                                pass
+                        return tok
+                    if attempt < 2:
+                        time.sleep(0.05)  # possibly mid-write by another process: look again
+                        continue
+                    try:
+                        os.remove(path)  # empty or corrupt: regenerate
+                    except OSError:
+                        return ""
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                except FileExistsError:
+                    continue
+                except OSError:
+                    return ""
+                try:
+                    fresh = secrets.token_hex(32)
+                    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                        fh.write(fresh + "\n")
+                    return fresh
+                except OSError:
+                    return ""
+            return ""
+
+    def accepted_tokens(self, cfg: Optional[Dict[str, Any]], is_loopback: bool) -> List[str]:
+        """Tokens the HTTP server accepts. KEYSIGHT_MCP_TOKEN (when set) is the only accepted token.
+        Otherwise loopback callers may present the per-install token or agent_remote_token, and
+        non-loopback callers must present agent_remote_token."""
+        env_t = os.environ.get("KEYSIGHT_MCP_TOKEN", "").strip()
+        if env_t:
+            return [env_t]
+        c = cfg if cfg is not None else self.load_config()
+        out: List[str] = []
+        remote = str(c.get("agent_remote_token", "") or "").strip()
+        if remote:
+            out.append(remote)
+        if is_loopback:
+            local = self.load_or_create_local_token()
+            if local:
+                out.append(local)
+        return out
+
+    def resolve_client_token(self, cfg: Optional[Dict[str, Any]] = None, for_loopback: bool = True) -> str:
+        """Token a local client (stdio proxy, --print-config) should send. The per-install token is
+        only ever offered to loopback URLs."""
+        explicit = self.resolve_token(cfg)
+        if explicit:
+            return explicit
+        return self.load_or_create_local_token() if for_loopback else ""
 
     def redact_config(self, cfg: Dict[str, Any]) -> Dict[str, Any]:
         out = copy.deepcopy(cfg)
@@ -848,7 +958,8 @@ class KeySightMcpEngine:
                 "endpoint": f"http://127.0.0.1:{self.port}/mcp",
                 "sse_endpoint": f"http://127.0.0.1:{self.port}/api/v1/events",
                 "openapi_endpoint": f"http://127.0.0.1:{self.port}/openapi.json",
-                "auth_configured": bool(self.store.resolve_token(cfg)),
+                "auth_required": True,
+                "auth_configured": True,
             },
             "config_dir": str(self.store.config_dir),
         }
@@ -1515,6 +1626,7 @@ class KeySightMcpEngine:
                 "loopback_only_default": True,
                 "browser_origin_csrf_rejected": True,
                 "bearer_auth_supported": True,
+                "bearer_auth_required": True,
                 "secret_redaction": True,
                 "hardware_flash_opt_in": True,
             },
@@ -1526,9 +1638,11 @@ class KeySightMcpEngine:
             "info": {
                 "title": "KeySight Local Agent & MCP API",
                 "version": SERVER_VERSION,
-                "description": "Loopback-only REST, SSE, and Streamable HTTP MCP API for KeySight.",
+                "description": "Loopback-only REST, SSE, and Streamable HTTP MCP API for KeySight. Every route requires Authorization: Bearer <token>.",
             },
             "servers": [{"url": f"http://127.0.0.1:{self.port}"}],
+            "components": {"securitySchemes": {"bearerAuth": {"type": "http", "scheme": "bearer"}}},
+            "security": [{"bearerAuth": []}],
             "paths": {
                 "/mcp": {"post": {"summary": "Streamable HTTP MCP JSON-RPC 2.0 endpoint"}, "get": {"summary": "MCP transport metadata"}},
                 "/api/v1/status": {"get": {"summary": "Unified KeySight status snapshot"}},
@@ -1575,25 +1689,22 @@ def make_http_server(host: str, port: int, engine: KeySightMcpEngine) -> Threadi
                 self._send_json(403, {"ok": False, "error": "browser_origin_forbidden"})
                 return False
 
-            # 2. Loopback / constant-time Bearer token enforcement
             remote_ip = self.client_address[0] if self.client_address else ""
             is_loopback = remote_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+            # 2. Bearer token on every route (constant-time), loopback included
             auth_hdr = (self.headers.get("Authorization") or "").strip()
             bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
-            cfg = engine.store.load_config()
-            env_tok = os.environ.get("KEYSIGHT_MCP_TOKEN", "").strip()
-            expected = engine.store.resolve_token(cfg)
-
-            if not is_loopback:
-                if not expected or not bearer or not hmac.compare_digest(bearer, expected):
+            accepted = engine.store.accepted_tokens(engine.store.load_config(), is_loopback)
+            if not token_matches(bearer, accepted):
+                if is_loopback:
+                    self._send_json(403, {
+                        "ok": False,
+                        "error": "unauthorized_bearer_token",
+                        "hint": "Send 'Authorization: Bearer <token>'. Run --print-config to get a client snippet with the local token.",
+                    })
+                else:
                     self._send_json(403, {"ok": False, "error": "unauthorized_or_loopback_required"})
-                    return False
-            elif env_tok:
-                if not bearer or not hmac.compare_digest(bearer, env_tok):
-                    self._send_json(403, {"ok": False, "error": "unauthorized_bearer_token"})
-                    return False
-            elif expected and bearer and not hmac.compare_digest(bearer, expected):
-                self._send_json(403, {"ok": False, "error": "unauthorized_bearer_token"})
                 return False
             return True
 
@@ -1773,10 +1884,13 @@ def make_http_server(host: str, port: int, engine: KeySightMcpEngine) -> Threadi
 # Live Desktop Proxy + Stdio Transport + CLI Config Printer + Self-Test
 # ---------------------------------------------------------------------------
 
-def proxy_to_desktop_mcp(raw_line: str, timeout: float = 0.6) -> Optional[Tuple[int, str]]:
-    port = os.environ.get("KEYSIGHT_MCP_PORT", str(DEFAULT_PORT)).strip()
+def proxy_to_desktop_mcp(raw_line: str, timeout: float = 0.6, store: Optional["KeySightStore"] = None) -> Optional[Tuple[int, str]]:
+    st = store if store is not None else KeySightStore()
+    env_port = os.environ.get("KEYSIGHT_MCP_PORT", "").strip()
+    port = env_port or str(st.resolve_port())
     base_url = os.environ.get("KEYSIGHT_MCP_URL", f"http://127.0.0.1:{port}").rstrip("/")
-    token = os.environ.get("KEYSIGHT_MCP_TOKEN", "").strip()
+    # The per-install token is only ever sent to a loopback URL.
+    token = st.resolve_client_token(for_loopback=is_loopback_url(base_url))
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -1786,7 +1900,9 @@ def proxy_to_desktop_mcp(raw_line: str, timeout: float = 0.6) -> Optional[Tuple[
             return resp.status, resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")
-        if e.code in (400, 403, 503):
+        # 401/403: whatever listens there does not accept our token (another user's instance or
+        # a different config dir), so this request is served by the standalone engine instead.
+        if e.code in (400, 503):
             return e.code, body
         return None
     except Exception:
@@ -1795,15 +1911,21 @@ def proxy_to_desktop_mcp(raw_line: str, timeout: float = 0.6) -> Optional[Tuple[
 
 def print_client_config(client: str) -> None:
     script_path = str(Path(__file__).resolve())
-    port = os.environ.get("KEYSIGHT_MCP_PORT", str(DEFAULT_PORT)).strip()
+    store = KeySightStore()
+    env_port = os.environ.get("KEYSIGHT_MCP_PORT", "").strip()
+    port = env_port or str(store.resolve_port())
     url = f"http://127.0.0.1:{port}/mcp"
     c = client.lower()
-    if c == "vscode":
-        out = {"servers": {"keysight": {"type": "http", "url": url}}}
-    elif c in ("claude", "stdio"):
-        out = {"mcpServers": {"keysight": {"command": "python3", "args": [script_path]}}}
+    if c in ("claude", "stdio"):
+        # The stdio server reads the local token itself; nothing secret goes into the client config.
+        out: Dict[str, Any] = {"mcpServers": {"keysight": {"command": "python3", "args": [script_path]}}}
     else:
-        out = {"mcpServers": {"keysight": {"url": url}}}
+        token = store.resolve_client_token()
+        entry: Dict[str, Any] = {"type": "http", "url": url} if c == "vscode" else {"url": url}
+        if token:
+            entry["headers"] = {"Authorization": f"Bearer {token}"}
+            print("NOTE: this snippet contains your local KeySight API token. Treat it like a password.", file=sys.stderr)
+        out = {"servers": {"keysight": entry}} if c == "vscode" else {"mcpServers": {"keysight": entry}}
     print(json.dumps(out, indent=2))
 
 
@@ -1817,7 +1939,7 @@ def serve_stdio() -> int:
             continue
         proxied = None
         if time.monotonic() >= next_live_probe:
-            proxied = proxy_to_desktop_mcp(line)
+            proxied = proxy_to_desktop_mcp(line, store=store)
             if proxied is None:
                 next_live_probe = time.monotonic() + 5.0
         if proxied is not None:
@@ -1955,8 +2077,16 @@ def run_self_test() -> int:
         t.start()
         base = f"http://127.0.0.1:{engine.port}"
         try:
-            def http_req(method: str, path: str, body: Optional[dict] = None, headers: Optional[dict] = None) -> Tuple[int, Dict[str, str], str]:
+            local_tok = store.load_or_create_local_token()
+            check("Security: per-install token created (64 hex chars)", len(local_tok) == 64 and store.local_token_path.exists())
+            if os.name == "posix":
+                check("Security: token file is owner-only (0600)", stat.S_IMODE(os.stat(store.local_token_path).st_mode) == 0o600)
+            check("Security: token is stable across reads", store.load_or_create_local_token() == local_tok)
+
+            def http_req(method: str, path: str, body: Optional[dict] = None, headers: Optional[dict] = None, auth: bool = True) -> Tuple[int, Dict[str, str], str]:
                 hdrs = dict(headers or {})
+                if auth and "Authorization" not in hdrs:
+                    hdrs["Authorization"] = f"Bearer {local_tok}"
                 data = None
                 if body is not None:
                     data = json.dumps(body).encode("utf-8")
@@ -1985,12 +2115,52 @@ def run_self_test() -> int:
             o_code, _, o_txt = http_req("POST", "/mcp", {"jsonrpc": "2.0", "id": 100, "method": "ping"}, {"Origin": "https://evil.example"})
             check("Security: browser Origin: header rejected (403)", o_code == 403 and "browser_origin_forbidden" in o_txt)
 
-            # Security checks: Bearer token auth when KEYSIGHT_MCP_TOKEN is set
+            # Security checks: every route needs the Bearer token, loopback included
+            anon = [
+                http_req("GET", "/api/v1/status", auth=False)[0],
+                http_req("GET", "/api/v1/shortcuts?limit=5", auth=False)[0],
+                http_req("GET", "/api/v1/events?once=1", auth=False)[0],
+                http_req("GET", "/.well-known/agent.json", auth=False)[0],
+                http_req("GET", "/openapi.json", auth=False)[0],
+                http_req("POST", "/mcp", {"jsonrpc": "2.0", "id": 102, "method": "ping"}, auth=False)[0],
+                http_req("POST", "/api/v1/tool/keysight_reload", {}, auth=False)[0],
+                http_req("DELETE", "/mcp", auth=False)[0],
+            ]
+            check("Security: loopback requests without a token are rejected on every route (403)", all(c == 403 for c in anon), str(anon))
+            wrong_code, _, wrong_txt = http_req("GET", "/api/v1/status", headers={"Authorization": "Bearer wrong"})
+            check("Security: wrong Bearer token rejected (403)", wrong_code == 403 and "unauthorized_bearer_token" in wrong_txt)
+
+            # agent_remote_token (configured in step 2) is also accepted on loopback
+            rt_code, _, _ = http_req("GET", "/api/v1/status", headers={"Authorization": "Bearer test-secret-token-value"})
+            check("Security: configured agent_remote_token accepted", rt_code == 200)
+
+            # KEYSIGHT_MCP_TOKEN, when set, is the only accepted token
             os.environ["KEYSIGHT_MCP_TOKEN"] = "unit-test-bearer-42"
             bad_code, _, _ = http_req("GET", "/api/v1/status", headers={"Authorization": "Bearer wrong"})
             good_code, _, _ = http_req("GET", "/api/v1/status", headers={"Authorization": "Bearer unit-test-bearer-42"})
-            check("Security: constant-time Bearer token auth", bad_code == 403 and good_code == 200)
+            shadowed_code, _, _ = http_req("GET", "/api/v1/status")
+            check("Security: constant-time Bearer token auth (KEYSIGHT_MCP_TOKEN override)", bad_code == 403 and good_code == 200 and shadowed_code == 403)
             os.environ.pop("KEYSIGHT_MCP_TOKEN", None)
+
+            # Client helpers pick the token up automatically
+            check("Client: resolve_client_token never offers the local token to non-loopback URLs",
+                  store.resolve_client_token({"agent_remote_token": ""}, for_loopback=False) == ""
+                  and store.resolve_client_token({"agent_remote_token": ""}) == local_tok
+                  and is_loopback_url("http://127.0.0.1:18430") and is_loopback_url("http://[::1]:18430")
+                  and not is_loopback_url("http://192.0.2.10:18430") and not is_loopback_url("http://127.0.0.1.example.com"))
+            old_port = os.environ.get("KEYSIGHT_MCP_PORT")
+            os.environ["KEYSIGHT_MCP_PORT"] = str(engine.port)
+            try:
+                prox = proxy_to_desktop_mcp(json.dumps({"jsonrpc": "2.0", "id": 103, "method": "ping"}), timeout=5.0, store=store)
+                check("Client: stdio proxy authenticates with the local token", bool(prox and prox[0] == 200 and json.loads(prox[1]).get("result") == {}))
+                other = KeySightStore(Path(tmpdir) / "other-user")  # separate config dir -> different token
+                prox_bad = proxy_to_desktop_mcp(json.dumps({"jsonrpc": "2.0", "id": 104, "method": "ping"}), timeout=5.0, store=other)
+                check("Client: stdio proxy falls back to standalone when its token is not accepted", prox_bad is None)
+            finally:
+                if old_port is None:
+                    os.environ.pop("KEYSIGHT_MCP_PORT", None)
+                else:
+                    os.environ["KEYSIGHT_MCP_PORT"] = old_port
 
             # Security checks: master kill switch agent_mcp_enabled=false
             engine.execute_tool("keysight_config", {"action": "set", "values": {"agent_mcp_enabled": False}})
