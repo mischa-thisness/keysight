@@ -281,6 +281,58 @@ func runSelfTest() -> Int32 {
     check("Agent keycode allowlist rejects quantum/boot/EEPROM/vendor codes", agentBlockedCodes.allSatisfy { !QMKKeycodeCodec.isAgentSafeKeycode($0) })
     check("Agent keycode allowlist accepts basic/modifier/layer/macro codes", agentAllowedCodes.allSatisfy { QMKKeycodeCodec.isAgentSafeKeycode($0) })
 
+    // 15. JSONC keybindings writers: tolerant parse, refuse-on-parse-failure, rotating backups (fixtures only)
+    let jsoncFixture = """
+    // Place your key bindings in this file
+    [
+      { "key": "cmd+k cmd+s", "command": "a.one" }, // inline note
+      /* block
+         comment */
+      { "key": "ctrl+/", "command": "b.two", "when": "editorTextFocus && resource =~ /a,]/" },
+    ]
+    """
+    let jsoncParsed = JSONCText.parse(jsoncFixture) as? [[String: Any]]
+    check("JSONC parser accepts line, inline and block comments plus trailing commas",
+          jsoncParsed?.count == 2 && (jsoncParsed?[1]["when"] as? String) == "editorTextFocus && resource =~ /a,]/"
+          && (jsoncParsed?[1]["key"] as? String) == "ctrl+/")
+    let mergedData = ShortcutRebindEngine.mergedVsCodeKeybindings(existing: jsoncFixture, command: "b.two", key: "cmd+shift+7")
+    let mergedArr = mergedData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }
+    check("VS Code rebind keeps every other binding",
+          mergedArr?.count == 2 && (mergedArr?[0]["command"] as? String) == "a.one"
+          && (mergedArr?[0]["key"] as? String) == "cmd+k cmd+s" && (mergedArr?[1]["key"] as? String) == "cmd+shift+7")
+    let appendedArr = ShortcutRebindEngine.mergedVsCodeKeybindings(existing: jsoncFixture, command: "c.three", key: "cmd+9")
+        .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }
+    let removedArr = ShortcutRebindEngine.mergedVsCodeKeybindings(existing: jsoncFixture, command: "a.one", key: nil)
+        .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }
+    check("VS Code rebind appends new commands and removes only the named one", appendedArr?.count == 3 && removedArr?.count == 1)
+    check("VS Code rebind refuses a file it cannot parse",
+          ShortcutRebindEngine.mergedVsCodeKeybindings(existing: "[ { \"key\": \"cmd+k\", \"command\": ", command: "x", key: "cmd+1") == nil
+          && ShortcutRebindEngine.mergedVsCodeKeybindings(existing: "{ \"not\": \"an array\" }", command: "x", key: "cmd+1") == nil)
+    check("VS Code rebind treats missing, empty and comment-only files as an empty list",
+          ShortcutRebindEngine.mergedVsCodeKeybindings(existing: nil, command: "x", key: "cmd+1") != nil
+          && ShortcutRebindEngine.mergedVsCodeKeybindings(existing: "  \n", command: "x", key: "cmd+1") != nil
+          && ShortcutRebindEngine.mergedVsCodeKeybindings(existing: "// nothing yet\n", command: "x", key: "cmd+1") != nil)
+    let cliMerged = ShortcutRebindEngine.mergedAntigravityCLIKeybindings(
+        existing: "{ \"prompt.cancel\": [\"ctrl+c\"], \"other\": { \"kept\": true } }", command: "cli.cycle_mode", key: "ctrl+m")
+        .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    check("Antigravity CLI rebind keeps other entries and refuses unparseable files",
+          cliMerged?.count == 3 && (cliMerged?["cli.cycle_mode"] as? [String]) == ["ctrl+m"]
+          && ShortcutRebindEngine.mergedAntigravityCLIKeybindings(existing: "{ broken", command: "x", key: "ctrl+m") == nil
+          && ShortcutRebindEngine.mergedAntigravityCLIKeybindings(existing: "[1, 2]", command: "x", key: "ctrl+m") == nil)
+    let backupDir = FileManager.default.temporaryDirectory.appendingPathComponent("keysight-selftest-\(UUID().uuidString)")
+    try? FileManager.default.createDirectory(at: backupDir, withIntermediateDirectories: true)
+    let backupTarget = backupDir.appendingPathComponent("keybindings.json")
+    try? jsoncFixture.write(to: backupTarget, atomically: true, encoding: .utf8)
+    var backupsOK = true
+    for n in 0..<7 {
+        if (try? ShortcutRebindEngine.backupConfigFile(backupTarget, keep: 5, now: Date(timeIntervalSince1970: 1_700_000_000 + Double(n)))) == nil {
+            backupsOK = false
+        }
+    }
+    let backupNames = ((try? FileManager.default.contentsOfDirectory(atPath: backupDir.path)) ?? []).filter { $0.hasSuffix(".bak") }
+    check("Rebind backups are timestamped and only the newest five are kept", backupsOK && backupNames.count == 5, "\(backupNames.count) backups")
+    try? FileManager.default.removeItem(at: backupDir)
+
     print("=== Summary: \(passed) passed, \(failed) failed ===")
     return failed == 0 ? 0 : 1
 }

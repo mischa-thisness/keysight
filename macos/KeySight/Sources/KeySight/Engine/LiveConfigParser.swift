@@ -734,19 +734,7 @@ public final class LiveConfigParser: Sendable {
     }
 
     private func stripJSONC(_ raw: String) -> String {
-        var lines: [String] = []
-        for line in raw.components(separatedBy: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("//") { continue }
-            lines.append(line)
-        }
-        var joined = lines.joined(separator: "\n")
-        // Remove trailing commas before } or ]
-        if let re = try? NSRegularExpression(pattern: #",\s*([}\]])"#) {
-            let ns = joined as NSString
-            joined = re.stringByReplacingMatches(in: joined, range: NSRange(location: 0, length: ns.length), withTemplate: "$1")
-        }
-        return joined
+        JSONCText.strip(raw)
     }
 
     private func decodeNSUserKeyEquivalent(_ raw: String) -> [String] {

@@ -30,6 +30,8 @@ KeySight automatically reads and merges **308 curated shortcuts across 34 app & 
 - `~/Library/Preferences/com.apple.symbolichotkeys.plist`
 - **Cross-Layer Conflict & Occupancy Audit** (`Audit & Conflicts` HUD scope + `keysight audit`)
 
+Rebinding a VS Code / Antigravity / Antigravity CLI shortcut from the editor rewrites that app's `keybindings.json`. KeySight reads the file as JSONC (comments and trailing commas are fine), refuses to write when the existing file cannot be parsed, and first copies it to `keybindings.json.keysight.<timestamp>.bak` in the same folder (the newest five are kept). Comments are not carried into the rewritten file; they remain in the backup.
+
 ## Embedded AI Agent / MCP Server (`:18430`)
 
 When `KeySight.app` is running, it exposes a loopback-only (`127.0.0.1:18430`) **Streamable HTTP MCP** server (`POST /mcp`), **OpenAPI 3.1** schema (`GET /openapi.json`), **Agent Manifest** (`GET /.well-known/agent.json`), **REST API v1** (`GET /api/v1/status`, `POST /api/v1/tool/<name>`), and live **SSE stream** (`GET /api/v1/events`) with 10 read/write tools, 4 resources, and 3 prompts. Every HTTP route requires `Authorization: Bearer <token>` with the per-install token from `~/.config/keysight/agent_token` (created `0600` on first run); `keysight mcp-config` prints a client snippet that includes it. See [../../mcp/README.md](../../mcp/README.md) for client configuration.
