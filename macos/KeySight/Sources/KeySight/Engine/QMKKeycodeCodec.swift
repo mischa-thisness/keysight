@@ -364,6 +364,20 @@ public enum QMKKeycodeCodec {
         )
     }
 
+    // MARK: - Agent API Keycode Allowlist
+
+    /// Allowlist of QMK keycodes the agent API may bind: basic HID (incl. media, mouse and modifiers),
+    /// modifier-wrapped basic, mod-tap, layer-tap, layer-mod, layer switching and macros M0-M15.
+    /// Everything else is rejected: persistent default layer, magic, lighting, the quantum range
+    /// (bootloader, reboot, EEPROM clear) and the keyboard- and user-defined ranges.
+    /// The Studio UI is not restricted by this list.
+    public static func isAgentSafeKeycode(_ code: UInt16) -> Bool {
+        if code <= 0x00E7 { return true }
+        if code >= 0x0100 && code <= 0x4FFF { return (code & 0x00FF) <= 0x00E7 }
+        if code >= 0x5000 && code <= 0x52DF { return true }
+        return code >= 0x7700 && code <= 0x771F
+    }
+
     // MARK: - Encode KeySight KeyChord -> 16-bit QMK Hardware Keycode
 
     /// Encodes any macOS/App/Spaceman/Hammerspoon chord (e.g. ⌃⌘Q, ⌥1, ⌃⌥⌘/, ⌘K) into a single

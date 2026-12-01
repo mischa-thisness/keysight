@@ -333,6 +333,9 @@ public final class KeySightAgentServer: @unchecked Sendable {
     private var listenFD: Int32 = -1
     private var running = false
     private let sseLock = NSLock()
+    /// How long the on-screen flash confirmation waits before it denies on its own.
+    public static let flashConfirmTimeout: TimeInterval = 30
+    private let flashConfirmLock = NSLock()
     private var sseClients: [Int32] = []
     public private(set) var port: UInt16
 
@@ -1555,13 +1558,21 @@ public final class KeySightAgentServer: @unchecked Sendable {
                 if let first = chords.first { codeOpt = QMKKeycodeCodec.encode(chord: first) }
             }
             guard let code = codeOpt else { return (false, ["ok": false, "error": "invalid_keycode", "raw": rawKc]) }
+            guard QMKKeycodeCodec.isAgentSafeKeycode(code) else {
+                return (false, [
+                    "ok": false,
+                    "error": "keycode_not_allowed",
+                    "keycode": String(format: "0x%04X", code),
+                    "hint": "Agents may bind basic HID keys (incl. media and modifiers), modifier chords, mod-tap/layer-tap, layer switching and macros M0-M15 only. Bootloader, EEPROM, lighting, wireless and vendor keycodes must be set by the user in Keychron Studio."
+                ])
+            }
             let dec = QMKKeycodeCodec.decode(code)
             let flashEeprom = (args["flash_eeprom"] as? Bool) ?? false
             if flashEeprom && !flashAllowed {
                 return (false, [
                     "ok": false,
                     "error": "hardware_flash_disabled",
-                    "hint": "Set agent_allow_hardware_flash=true in ~/.config/keysight/config.json to allow direct USB EEPROM flashing, or omit flash_eeprom to save cleanly to keychron_profiles.json."
+                    "hint": "USB EEPROM writes are off. Only the user can turn them on, by editing agent_allow_hardware_flash in ~/.config/keysight/config.json (this API cannot change it); each flash is then confirmed on screen. Omit flash_eeprom to save to keychron_profiles.json."
                 ])
             }
 
@@ -1575,6 +1586,24 @@ public final class KeySightAgentServer: @unchecked Sendable {
                 }
                 guard row >= 0, row < QMKKeycodeCodec.matrixRows, col >= 0, col < QMKKeycodeCodec.matrixCols else {
                     return (false, ["ok": false, "error": "invalid_key_position"])
+                }
+            }
+
+            // Every EEPROM write needs the user's on-screen approval (default deny, auto-deny on timeout).
+            // Asked before anything is saved, so a declined request changes nothing.
+            if flashEeprom && controller != nil {
+                let flashTarget: String
+                if let ed = encDir {
+                    flashTarget = "Layer \(layer), rotary encoder \(ed == "cw" ? "clockwise" : "counter-clockwise")"
+                } else {
+                    flashTarget = "Layer \(layer), key r\(row)c\(col)"
+                }
+                if let denyReason = confirmHardwareFlash(target: flashTarget, keycodeHex: String(format: "0x%04X", code), keycodeName: dec.fullName) {
+                    return (false, [
+                        "ok": false,
+                        "error": denyReason,
+                        "hint": "The user did not approve this EEPROM write on screen, so nothing was saved or flashed. Omit flash_eeprom to save to keychron_profiles.json only."
+                    ])
                 }
             }
 
@@ -1600,7 +1629,7 @@ public final class KeySightAgentServer: @unchecked Sendable {
             KeySightSharedConfig.saveJSONObject(profile, to: KeySightSharedConfig.keychronProfilesURL)
 
             var flashed = false
-            var msg = "Saved to keychron_profiles.json."
+            var msg = "Saved to keychron_profiles.json (EEPROM flashing needs flash_eeprom=true, the user-set agent_allow_hardware_flash opt-in and an on-screen confirmation)."
             if flashEeprom, let ctrl = controller {
                 let sem = DispatchSemaphore(value: 0)
                 if let ed = encDir {
@@ -1640,6 +1669,39 @@ public final class KeySightAgentServer: @unchecked Sendable {
         default:
             return (false, ["ok": false, "error": "invalid_action", "action": action])
         }
+    }
+
+    /// Shows a modal, floating alert on the main thread and returns `nil` only when the user explicitly
+    /// clicks "Allow This Flash". Return (default button) and the timeout deny; a second request while
+    /// one prompt is open is refused instead of stacking alerts. Returns the deny reason otherwise.
+    private func confirmHardwareFlash(target: String, keycodeHex: String, keycodeName: String) -> String? {
+        guard controller != nil else { return "hardware_flash_confirmation_unavailable" }
+        guard flashConfirmLock.try() else { return "hardware_flash_confirmation_pending" }
+        defer { flashConfirmLock.unlock() }
+
+        let ask: () -> Bool = {
+            MainActor.assumeIsolated { () -> Bool in
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Allow an AI agent to flash your keyboard?"
+                alert.informativeText = "Target: \(target)\nNew binding: \(keycodeName) (\(keycodeHex))\n\nThe change is stored on the keyboard itself and follows it to every computer. Allow it only if you asked for this change. This prompt closes without flashing after \(Int(Self.flashConfirmTimeout)) seconds."
+                alert.addButton(withTitle: "Don't Allow")      // first button: default (Return)
+                let allowButton = alert.addButton(withTitle: "Allow This Flash")
+                allowButton.keyEquivalent = ""                  // never triggered from the keyboard by accident
+                alert.window.level = .floating
+
+                let timer = Timer(timeInterval: Self.flashConfirmTimeout, repeats: false) { _ in
+                    MainActor.assumeIsolated { NSApp.abortModal() }
+                }
+                RunLoop.main.add(timer, forMode: .modalPanel)
+                NSApp.activate(ignoringOtherApps: true)
+                let response = alert.runModal()
+                timer.invalidate()
+                return response == .alertSecondButtonReturn
+            }
+        }
+        let approved = Thread.isMainThread ? ask() : DispatchQueue.main.sync(execute: ask)
+        return approved ? nil : "hardware_flash_declined"
     }
 
     private func executeConfig(_ args: [String: Any]) -> (Bool, [String: Any]) {
@@ -1792,7 +1854,9 @@ public final class KeySightAgentServer: @unchecked Sendable {
                 "bearer_auth_required": true,
                 "secret_redaction": true,
                 "hardware_flash_opt_in": true,
-                "agent_guardrail_keys_read_only": true
+                "agent_guardrail_keys_read_only": true,
+                "hardware_flash_user_confirmation": true,
+                "hardware_keycode_allowlist": true
             ]
         ]
     }
@@ -1862,7 +1926,7 @@ public final class KeySightAgentServer: @unchecked Sendable {
             "app": ["type": "string"], "shortcut_id": ["type": "string"], "answer": ["type": "string"],
             "correct": ["type": "boolean"], "quality": ["type": "integer"], "reaction_ms": ["type": "number"]
         ], required: ["action"], idempotent: false),
-        toolSpec("keysight_keychron", "Keychron Q12 HE / QMK/VIA Layer Studio", "Inspect live/saved Keychron QMK/VIA layers, update bindings (opt-in EEPROM flash), and export profiles.", [
+        toolSpec("keysight_keychron", "Keychron Q12 HE / QMK/VIA Layer Studio", "Inspect live/saved Keychron QMK/VIA layers, update layer or rotary encoder bindings (allowlisted keycodes only; EEPROM flashing needs the user-set agent_allow_hardware_flash opt-in plus an on-screen confirmation for every flash), and export cross-OS JSON profiles.", [
             "action": ["type": "string", "enum": ["status", "list_layers", "set_layer_binding", "export_profile"]],
             "layer": ["type": "integer"], "row": ["type": "integer"], "col": ["type": "integer"],
             "key": ["type": "string"], "keycode": ["type": "string"],

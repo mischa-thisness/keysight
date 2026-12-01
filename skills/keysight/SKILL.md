@@ -33,7 +33,7 @@ Use this skill whenever the user wants to find a keyboard shortcut, summon or fi
 
 ## Safety Guardrails
 
-- **Respect Opt-In Hardware Flash (`agent_allow_hardware_flash`, default `false`):** Always save layer bindings cleanly to `keychron_profiles.json` first; never request `flash_eeprom: true` unless the user explicitly asks to flash their physical keyboard EEPROM.
+- **Respect Opt-In Hardware Flash (`agent_allow_hardware_flash`, default `false`):** Always save layer bindings cleanly to `keychron_profiles.json` first; never request `flash_eeprom: true` unless the user explicitly asks to flash their physical keyboard EEPROM. The user must approve every flash in an on-screen prompt (tell them to expect it; `hardware_flash_declined` means they said no), and only allowlisted keycodes are accepted (`keycode_not_allowed` otherwise).
 - **Guardrail Keys Are User-Only:** `keysight_config(action="set")` rejects every `agent_*` key. Never try to enable `agent_allow_hardware_flash` or change other `agent_*` settings yourself; ask the user to edit `~/.config/keysight/config.json`.
 - **No Secret Leakage:** Never print or store `agent_remote_token` or the contents of `~/.config/keysight/agent_token`; `keysight_config(action="get")` and `keysight://config` automatically redact it.
 - **Zero Focus Hijacking:** Only invoke `keysight_overlay(action="show"|"filter")` when the user asks to view or filter the on-screen HUD; use `keysight_search_shortcuts` for silent lookup.

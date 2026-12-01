@@ -20,7 +20,7 @@
 - `keysight_overlay`: Show, hide, toggle, or filter the live HUD overlay, Spatial X-Ray badges, or Pinned Practice Strip
 - `keysight_custom_shortcuts`: List, upsert, delete, import, or export custom user shortcuts in `~/.config/keysight/custom_shortcuts.json`
 - `keysight_trainer`: Active-recall SM-2 spaced-repetition trainer (`stats`, `next_card`, `submit_answer`, `reset_deck`)
-- `keysight_keychron`: Keychron Q12 HE / QMK/VIA layer studio (`status`, `list_layers`, `set_layer_binding` with opt-in EEPROM flash guard, `export_profile`)
+- `keysight_keychron`: Keychron Q12 HE / QMK/VIA layer studio (`status`, `list_layers`, `set_layer_binding` with a keycode allowlist, user-only EEPROM flash opt-in and an on-screen confirmation per flash, `export_profile`)
 - `keysight_config`: Get (secrets redacted) or update `~/.config/keysight/config.json` display preferences (`hotkey`, `theme`, `overlay_opacity`, peek/echo toggles); the `agent_*` safety keys are read-only for agents
 - `keysight_reload`: Immediately reload live config parsers, custom shortcuts, Keychron EEPROM, and live app menus
 
@@ -40,4 +40,4 @@
 - [mcp/README.md](mcp/README.md): MCP client configs, REST/SSE API, and safety guardrails
 - [skills/keysight/SKILL.md](skills/keysight/SKILL.md): Portable cross-agent skill instructions
 - [config/config.example.json](config/config.example.json): Shared `~/.config/keysight/config.json` schema
-- [SECURITY.md](SECURITY.md): Threat model, loopback/CSRF/Bearer auth, and opt-in EEPROM flash guard
+- [SECURITY.md](SECURITY.md): Threat model, loopback/CSRF/Bearer auth, and the opt-in, user-confirmed EEPROM flash guard

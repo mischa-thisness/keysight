@@ -15,6 +15,7 @@ using System.Windows.Threading;
 using KeySightWin.Catalog;
 using KeySightWin.Engine;
 using KeySightWin.Models;
+using KeySightWin.UI;
 
 namespace KeySightWin.Services;
 
@@ -529,6 +530,10 @@ public sealed class KeySightAgentServer : IDisposable
     private readonly ConcurrentDictionary<long, (NetworkStream Stream, SemaphoreSlim WriteLock)> _sseClients = new();
     private long _sseSeq;
     private long _lastSseBroadcastTick;
+
+    /// <summary>How long the on-screen flash confirmation waits before it denies on its own.</summary>
+    public static readonly TimeSpan FlashConfirmTimeout = TimeSpan.FromSeconds(30);
+    private static readonly SemaphoreSlim FlashConfirmGate = new(1, 1);
 
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
@@ -2307,6 +2312,16 @@ public sealed class KeySightAgentServer : IDisposable
                     return (false, new { ok = false, error = "invalid_keycode", raw = rawKeycode });
 
                 ushort code = codeOpt.Value;
+                if (!QmkKeycodeCodec.IsAgentSafeKeycode(code))
+                {
+                    return (false, new
+                    {
+                        ok = false,
+                        error = "keycode_not_allowed",
+                        keycode = $"0x{code:X4}",
+                        hint = "Agents may bind basic HID keys (incl. media and modifiers), modifier chords, mod-tap/layer-tap, layer switching and macros M0-M15 only. Bootloader, EEPROM, lighting, wireless and vendor keycodes must be set by the user in Keychron Studio."
+                    });
+                }
                 var decoded = QmkKeycodeCodec.Decode(code);
                 bool flashEeprom = GetBool(args, "flash_eeprom", false);
 
@@ -2316,7 +2331,7 @@ public sealed class KeySightAgentServer : IDisposable
                     {
                         ok = false,
                         error = "hardware_flash_disabled",
-                        hint = "Direct USB EEPROM flashing is opt-in for safety. Set agent_allow_hardware_flash=true in ~/.config/keysight/config.json (or omit flash_eeprom to save to keychron_profiles.json safely)."
+                        hint = "USB EEPROM writes are off. Only the user can turn them on, by editing agent_allow_hardware_flash in ~/.config/keysight/config.json (this API cannot change it); each flash is then confirmed on screen. Omit flash_eeprom to save to keychron_profiles.json."
                     });
                 }
 
@@ -2335,6 +2350,25 @@ public sealed class KeySightAgentServer : IDisposable
                     }
                     if (row is < 0 or >= QmkKeycodeCodec.MatrixRows || col is < 0 or >= QmkKeycodeCodec.MatrixCols)
                         return (false, new { ok = false, error = "invalid_key_position", hint = "Provide valid row (0..5) & col (0..18), or key ('r0c1' / 'F13'), or encoder_direction ('cw'|'ccw')." });
+                }
+
+                // Every EEPROM write needs the user's on-screen approval (default deny, auto-deny on timeout).
+                // Asked before anything is saved, so a declined request changes nothing.
+                if (flashEeprom && _ctrl != null)
+                {
+                    string flashTarget = !string.IsNullOrEmpty(encDir)
+                        ? $"Layer {layer}, rotary encoder {(encDir == "cw" ? "clockwise" : "counter-clockwise")}"
+                        : $"Layer {layer}, key r{row}c{col}";
+                    var (approved, denyReason) = await ConfirmHardwareFlashAsync(flashTarget, code, decoded.FullName).ConfigureAwait(false);
+                    if (!approved)
+                    {
+                        return (false, new
+                        {
+                            ok = false,
+                            error = denyReason,
+                            hint = "The user did not approve this EEPROM write on screen, so nothing was saved or flashed. Omit flash_eeprom to save to keychron_profiles.json only."
+                        });
+                    }
                 }
 
                 // Always persist cleanly in ~/.config/keysight/keychron_profiles.json
@@ -2371,7 +2405,7 @@ public sealed class KeySightAgentServer : IDisposable
                 KeySightSharedConfig.SaveJsonObject(KeySightSharedConfig.KeychronProfilesPath, profile);
 
                 bool flashed = false;
-                string flashMsg = "Saved to keychron_profiles.json (pass flash_eeprom=true with agent_allow_hardware_flash=true to flash live USB EEPROM).";
+                string flashMsg = "Saved to keychron_profiles.json (EEPROM flashing needs flash_eeprom=true, the user-set agent_allow_hardware_flash opt-in and an on-screen confirmation).";
                 if (flashEeprom && _ctrl != null)
                 {
                     if (!string.IsNullOrEmpty(encDir))
@@ -2420,6 +2454,31 @@ public sealed class KeySightAgentServer : IDisposable
 
             default:
                 return (false, new { ok = false, error = "invalid_action", action, supported = new[] { "status", "list_layers", "set_layer_binding", "export_profile" } });
+        }
+    }
+
+    /// <summary>
+    /// Shows the modal flash confirmation on the UI thread. Only an explicit click on "Allow" approves;
+    /// a second request while one prompt is open is refused instead of stacking dialogs.
+    /// </summary>
+    private async Task<(bool Approved, string DenyReason)> ConfirmHardwareFlashAsync(string target, ushort code, string keycodeName)
+    {
+        if (_dispatcher == null) return (false, "hardware_flash_confirmation_unavailable");
+        if (!await FlashConfirmGate.WaitAsync(0).ConfigureAwait(false))
+            return (false, "hardware_flash_confirmation_pending");
+        try
+        {
+            bool approved = await _dispatcher.InvokeAsync(() =>
+                AgentFlashConfirmDialog.Show(target, $"0x{code:X4}", keycodeName, FlashConfirmTimeout)).Task.ConfigureAwait(false);
+            return approved ? (true, "") : (false, "hardware_flash_declined");
+        }
+        catch
+        {
+            return (false, "hardware_flash_confirmation_unavailable");
+        }
+        finally
+        {
+            FlashConfirmGate.Release();
         }
     }
 
@@ -2690,7 +2749,7 @@ public sealed class KeySightAgentServer : IDisposable
             }, required: new[] { "action" }, idempotent: false),
 
         ToolDef("keysight_keychron", "Keychron Q12 HE / QMK/VIA Layer Studio",
-            "Inspect live/saved Keychron QMK/VIA layers, update layer or rotary encoder bindings (with opt-in EEPROM flash guard), and export cross-OS JSON profiles.",
+            "Inspect live/saved Keychron QMK/VIA layers, update layer or rotary encoder bindings (allowlisted keycodes only; EEPROM flashing needs the user-set agent_allow_hardware_flash opt-in plus an on-screen confirmation for every flash), and export cross-OS JSON profiles.",
             new JsonObject
             {
                 ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("status", "list_layers", "set_layer_binding", "export_profile") },
@@ -2828,7 +2887,9 @@ public sealed class KeySightAgentServer : IDisposable
             bearer_auth_required = true,
             secret_redaction = true,
             hardware_flash_opt_in = true,
-            agent_guardrail_keys_read_only = true
+            agent_guardrail_keys_read_only = true,
+            hardware_flash_user_confirmation = true,
+            hardware_keycode_allowlist = true
         }
     };
 
@@ -2899,7 +2960,8 @@ public sealed class KeySightAgentServer : IDisposable
         // The per-install token is only ever sent to a loopback URL.
         string token = KeySightSharedConfig.ResolveClientToken(forLoopback: KeySightSharedConfig.IsLoopbackUrl(baseUrl));
         using var handler = new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromMilliseconds(350) };
-        using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) };
+        // Connecting stays fast (350 ms); the call itself may wait for an on-screen flash confirmation.
+        using var http = new HttpClient(handler) { Timeout = FlashConfirmTimeout + TimeSpan.FromSeconds(15) };
         using var standalone = new KeySightAgentServer(ctrl: null, dispatcher: null, preferredPort: port);
         DateTime nextLiveProbeUtc = DateTime.MinValue;
 

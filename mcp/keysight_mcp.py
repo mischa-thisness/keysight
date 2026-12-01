@@ -109,6 +109,22 @@ def is_agent_writable_config_key(key: str) -> bool:
     return k in DEFAULT_CONFIG and not k.startswith(AGENT_GUARDED_CONFIG_PREFIX)
 
 
+def is_agent_safe_keycode(code: int) -> bool:
+    """Allowlist of QMK keycodes an agent may bind: basic HID (incl. media, mouse and modifiers),
+    modifier-wrapped basic, mod-tap, layer-tap, layer-mod, layer switching and macros M0-M15.
+    Everything else is rejected: persistent default layer, magic, lighting, the quantum range
+    (bootloader, reboot, EEPROM clear) and the keyboard- and user-defined ranges."""
+    if not (0 <= code <= 0xFFFF):
+        return False
+    if code <= 0x00E7:
+        return True
+    if 0x0100 <= code <= 0x4FFF:
+        return (code & 0xFF) <= 0xE7
+    if 0x5000 <= code <= 0x52DF:
+        return True
+    return 0x7700 <= code <= 0x771F
+
+
 def is_allowed_local_host(host_header: Optional[str], port: int) -> bool:
     """True only for the exact loopback authorities a local client uses to reach this listener.
     A page that reached the port through DNS rebinding sends its own hostname here instead."""
@@ -892,7 +908,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
               "reaction_ms": {"type": "number"},
           }, required=["action"], idempotent=False),
     _tool("keysight_keychron", "Keychron Q12 HE / QMK/VIA Layer Studio",
-          "Inspect Keychron QMK/VIA layers, update layer/encoder bindings (opt-in EEPROM flash guard), and export cross-OS JSON profiles.",
+          "Inspect live/saved Keychron QMK/VIA layers, update layer or rotary encoder bindings (allowlisted keycodes only; EEPROM flashing needs the user-set agent_allow_hardware_flash opt-in plus an on-screen confirmation for every flash), and export cross-OS JSON profiles.",
           {
               "action": {"type": "string", "enum": ["status", "list_layers", "set_layer_binding", "export_profile"]},
               "layer": {"type": "integer", "minimum": 0, "maximum": 7},
@@ -1429,11 +1445,18 @@ class KeySightMcpEngine:
                 code = encode_qmk_keycode(raw_kc)
                 if code is None:
                     return False, {"ok": False, "error": "invalid_or_missing_keycode", "raw": raw_kc}
+                if not is_agent_safe_keycode(code):
+                    return False, {
+                        "ok": False,
+                        "error": "keycode_not_allowed",
+                        "keycode": f"0x{code:04X}",
+                        "hint": "Agents may bind basic HID keys (incl. media and modifiers), modifier chords, mod-tap/layer-tap, layer switching and macros M0-M15 only. Bootloader, EEPROM, lighting, wireless and vendor keycodes must be set by the user in Keychron Studio.",
+                    }
                 if bool(args.get("flash_eeprom", False)) and not flash_allowed:
                     return False, {
                         "ok": False,
                         "error": "hardware_flash_disabled",
-                        "hint": "Set agent_allow_hardware_flash=true in ~/.config/keysight/config.json to allow USB EEPROM writes, or omit flash_eeprom to save cleanly to keychron_profiles.json.",
+                        "hint": "USB EEPROM writes are off. Only the user can turn them on, by editing agent_allow_hardware_flash in ~/.config/keysight/config.json (this API cannot change it); each flash is then confirmed on screen. Omit flash_eeprom to save to keychron_profiles.json.",
                     }
 
                 layers = prof.setdefault("layers", [])
@@ -1661,6 +1684,8 @@ class KeySightMcpEngine:
                 "secret_redaction": True,
                 "hardware_flash_opt_in": True,
                 "agent_guardrail_keys_read_only": True,
+                "hardware_flash_user_confirmation": True,
+                "hardware_keycode_allowlist": True,
             },
         }
 
@@ -1926,7 +1951,12 @@ def make_http_server(host: str, port: int, engine: KeySightMcpEngine) -> Threadi
 # Live Desktop Proxy + Stdio Transport + CLI Config Printer + Self-Test
 # ---------------------------------------------------------------------------
 
-def proxy_to_desktop_mcp(raw_line: str, timeout: float = 0.6, store: Optional["KeySightStore"] = None) -> Optional[Tuple[int, str]]:
+LIVE_PROBE_TIMEOUT = 0.6
+# Once the desktop app has answered, allow slow calls (an on-screen flash confirmation) to finish.
+LIVE_CALL_TIMEOUT = 45.0
+
+
+def proxy_to_desktop_mcp(raw_line: str, timeout: float = LIVE_PROBE_TIMEOUT, store: Optional["KeySightStore"] = None) -> Optional[Tuple[int, str]]:
     st = store if store is not None else KeySightStore()
     env_port = os.environ.get("KEYSIGHT_MCP_PORT", "").strip()
     port = env_port or str(st.resolve_port())
@@ -1975,13 +2005,15 @@ def serve_stdio() -> int:
     store = KeySightStore()
     engine = KeySightMcpEngine(store, port=store.resolve_port(), mode="standalone_stdio")
     next_live_probe = 0.0
+    live_seen = False
     for raw in sys.stdin:
         line = raw.strip()
         if not line:
             continue
         proxied = None
         if time.monotonic() >= next_live_probe:
-            proxied = proxy_to_desktop_mcp(line, store=store)
+            proxied = proxy_to_desktop_mcp(line, LIVE_CALL_TIMEOUT if live_seen else LIVE_PROBE_TIMEOUT, store)
+            live_seen = proxied is not None
             if proxied is None:
                 next_live_probe = time.monotonic() + 5.0
         if proxied is not None:
@@ -2099,6 +2131,19 @@ def run_self_test() -> int:
         check("Tool keysight_keychron(set_layer_binding profile)", ok_kc1 and kc1["slot"] == "r0c1" and kc1["keycode"] == "0x0D38")
         ok_kc_guard, kc_guard = engine.execute_tool("keysight_keychron", {"action": "set_layer_binding", "layer": 2, "key": "F13", "keycode": "0x0D38", "flash_eeprom": True})
         check("Keychron opt-in EEPROM flash guard blocks by default", (not ok_kc_guard) and kc_guard.get("error") == "hardware_flash_disabled")
+        # Keycode allowlist: firmware/bootloader/EEPROM/vendor keycodes can never be bound through the agent API
+        blocked_codes = ["0x7C00", "0x7C01", "0x7C03", "0x7000", "0x7820", "0x7E0E", "0x52E0", "0x5300", "0xFFFF", "0x00E8", "0x01FF", 31744]
+        allowed_codes = ["0x0000", "0x0001", "0x0004", "0x00A8", "0x00E7", "0x0D38", "0x2F29", "0x4129", "0x5021", "0x5223", "0x5264", "0x52A2", "0x7700", "0x771F", "Ctrl+Alt+K"]
+        blocked_res = [engine.execute_tool("keysight_keychron", {"action": "set_layer_binding", "layer": 4, "key": "F14", "keycode": c}) for c in blocked_codes]
+        allowed_res = [engine.execute_tool("keysight_keychron", {"action": "set_layer_binding", "layer": 4, "key": "F14", "keycode": c}) for c in allowed_codes]
+        check("Keychron keycode allowlist rejects quantum/boot/EEPROM/vendor codes",
+              all((not ok) and out.get("error") == "keycode_not_allowed" for ok, out in blocked_res),
+              ", ".join(str(out.get("error")) for _, out in blocked_res if out.get("error") != "keycode_not_allowed"))
+        check("Keychron keycode allowlist accepts basic/modifier/layer/macro codes", all(ok for ok, _ in allowed_res),
+              ", ".join(str(c) for c, (ok, _) in zip(allowed_codes, allowed_res) if not ok))
+        saved_f14 = store.load_keychron_profiles()["layers"][4]["bindings"].get("r0c2")
+        check("Keychron rejected keycodes never reach keychron_profiles.json", saved_f14 == f"0x{encode_qmk_keycode('Ctrl+Alt+K'):04X}", str(saved_f14))
+
         ok_kc_exp, kc_exp = engine.execute_tool("keysight_keychron", {"action": "export_profile"})
         check("Tool keysight_keychron(export_profile)", ok_kc_exp and Path(kc_exp["export_path"]).exists())
 

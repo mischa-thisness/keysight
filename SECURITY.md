@@ -13,7 +13,12 @@ KeySight is a **100% local, zero-cloud** desktop shortcut overlay, auditor, spac
 - **Master Kill Switch:** Setting `"agent_mcp_enabled": false` in `~/.config/keysight/config.json` immediately disables `/mcp` and `/api/v1/*` (`503 Service Unavailable`).
 - **Guardrail Keys Are User-Only:** `keysight_config(action="set")` rejects every `agent_*` key (`agent_mcp_enabled`, `agent_mcp_port`, `agent_allow_remote`, `agent_remote_token`, `agent_allow_hardware_flash`) in all three servers and reports them under `rejected`. An agent cannot enable its own permissions; these keys change only when the user edits `config.json`.
 - **Automatic Secret Redaction:** `keysight_config(action="get")`, `GET /api/v1/config`, and `keysight://config` automatically replace configured tokens with `***REDACTED***`.
-- **Opt-In Hardware EEPROM Flashing:** `keysight_keychron(action="set_layer_binding")` writes safely to `~/.config/keysight/keychron_profiles.json` by default. Direct USB Raw HID EEPROM flashing (`flash_eeprom: true`) is disabled unless the user sets `"agent_allow_hardware_flash": true` by editing `~/.config/keysight/config.json`, and always takes an automatic pre-flash backup plus readback verification.
+- **Opt-In, User-Confirmed Hardware EEPROM Flashing:** `keysight_keychron(action="set_layer_binding")` writes safely to `~/.config/keysight/keychron_profiles.json` by default. Direct USB Raw HID EEPROM flashing (`flash_eeprom: true`) needs all of the following:
+  1. The user has set `"agent_allow_hardware_flash": true` by editing `~/.config/keysight/config.json`. The agent API cannot change this key.
+  2. The user approves that single write in a native, always-on-top prompt in `KeySight.app` / `KeySightWin.exe` that names the layer, key and new binding. The prompt denies by default and closes without flashing after 30 seconds; a declined request saves and flashes nothing (`hardware_flash_declined`).
+  3. The keycode is on the agent allowlist: basic HID keys (including media, mouse and modifiers), modifier chords, mod-tap, layer-tap, layer-mod, layer switching (`TO`/`MO`/`DF`/`TG`/`OSL`/`OSM`/`TT`) and macros `M0`-`M15`. Bootloader, reboot, EEPROM-clear and the rest of the QMK quantum range, magic, lighting, persistent default layer, wireless and vendor keycodes are rejected (`keycode_not_allowed`), for saved profiles as well.
+
+  Every flash still takes an automatic pre-flash backup plus readback verification. The allowlist and prompt restrain the agent API only: the Keychron Studio UI is unrestricted, and software already running as you can talk to the keyboard's VIA interface directly.
 
 ## Reporting a Vulnerability
 
