@@ -291,34 +291,48 @@ func runSelfTest() -> Int32 {
       { "key": "ctrl+/", "command": "b.two", "when": "editorTextFocus && resource =~ /a,]/" },
     ]
     """
-    let jsoncParsed = JSONCText.parse(jsoncFixture) as? [[String: Any]]
+    func jsonArray(_ data: Data?) -> [[String: Any]] {
+        guard let data = data, let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
+        return arr
+    }
+    let jsoncParsed: [[String: Any]] = (JSONCText.parse(jsoncFixture) as? [[String: Any]]) ?? []
+    let jsoncWhen: String = jsoncParsed.count == 2 ? ((jsoncParsed[1]["when"] as? String) ?? "") : ""
+    let jsoncKey: String = jsoncParsed.count == 2 ? ((jsoncParsed[1]["key"] as? String) ?? "") : ""
     check("JSONC parser accepts line, inline and block comments plus trailing commas",
-          jsoncParsed?.count == 2 && (jsoncParsed?[1]["when"] as? String) == "editorTextFocus && resource =~ /a,]/"
-          && (jsoncParsed?[1]["key"] as? String) == "ctrl+/")
-    let mergedData = ShortcutRebindEngine.mergedVsCodeKeybindings(existing: jsoncFixture, command: "b.two", key: "cmd+shift+7")
-    let mergedArr = mergedData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }
+          jsoncParsed.count == 2 && jsoncWhen == "editorTextFocus && resource =~ /a,]/" && jsoncKey == "ctrl+/")
+
+    let mergedArr = jsonArray(ShortcutRebindEngine.mergedVsCodeKeybindings(existing: jsoncFixture, command: "b.two", key: "cmd+shift+7"))
+    let mergedFirstCommand: String = mergedArr.count == 2 ? ((mergedArr[0]["command"] as? String) ?? "") : ""
+    let mergedFirstKey: String = mergedArr.count == 2 ? ((mergedArr[0]["key"] as? String) ?? "") : ""
+    let mergedSecondKey: String = mergedArr.count == 2 ? ((mergedArr[1]["key"] as? String) ?? "") : ""
     check("VS Code rebind keeps every other binding",
-          mergedArr?.count == 2 && (mergedArr?[0]["command"] as? String) == "a.one"
-          && (mergedArr?[0]["key"] as? String) == "cmd+k cmd+s" && (mergedArr?[1]["key"] as? String) == "cmd+shift+7")
-    let appendedArr = ShortcutRebindEngine.mergedVsCodeKeybindings(existing: jsoncFixture, command: "c.three", key: "cmd+9")
-        .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }
-    let removedArr = ShortcutRebindEngine.mergedVsCodeKeybindings(existing: jsoncFixture, command: "a.one", key: nil)
-        .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }
-    check("VS Code rebind appends new commands and removes only the named one", appendedArr?.count == 3 && removedArr?.count == 1)
-    check("VS Code rebind refuses a file it cannot parse",
-          ShortcutRebindEngine.mergedVsCodeKeybindings(existing: "[ { \"key\": \"cmd+k\", \"command\": ", command: "x", key: "cmd+1") == nil
-          && ShortcutRebindEngine.mergedVsCodeKeybindings(existing: "{ \"not\": \"an array\" }", command: "x", key: "cmd+1") == nil)
-    check("VS Code rebind treats missing, empty and comment-only files as an empty list",
-          ShortcutRebindEngine.mergedVsCodeKeybindings(existing: nil, command: "x", key: "cmd+1") != nil
-          && ShortcutRebindEngine.mergedVsCodeKeybindings(existing: "  \n", command: "x", key: "cmd+1") != nil
-          && ShortcutRebindEngine.mergedVsCodeKeybindings(existing: "// nothing yet\n", command: "x", key: "cmd+1") != nil)
-    let cliMerged = ShortcutRebindEngine.mergedAntigravityCLIKeybindings(
+          mergedFirstCommand == "a.one" && mergedFirstKey == "cmd+k cmd+s" && mergedSecondKey == "cmd+shift+7")
+
+    let appendedArr = jsonArray(ShortcutRebindEngine.mergedVsCodeKeybindings(existing: jsoncFixture, command: "c.three", key: "cmd+9"))
+    let removedArr = jsonArray(ShortcutRebindEngine.mergedVsCodeKeybindings(existing: jsoncFixture, command: "a.one", key: nil))
+    check("VS Code rebind appends new commands and removes only the named one", appendedArr.count == 3 && removedArr.count == 1)
+
+    let truncatedRefused: Bool = ShortcutRebindEngine.mergedVsCodeKeybindings(existing: "[ { \"key\": \"cmd+k\", \"command\": ", command: "x", key: "cmd+1") == nil
+    let objectRefused: Bool = ShortcutRebindEngine.mergedVsCodeKeybindings(existing: "{ \"not\": \"an array\" }", command: "x", key: "cmd+1") == nil
+    check("VS Code rebind refuses a file it cannot parse", truncatedRefused && objectRefused)
+
+    let missingOK: Bool = ShortcutRebindEngine.mergedVsCodeKeybindings(existing: nil, command: "x", key: "cmd+1") != nil
+    let emptyOK: Bool = ShortcutRebindEngine.mergedVsCodeKeybindings(existing: "  \n", command: "x", key: "cmd+1") != nil
+    let commentOnlyOK: Bool = ShortcutRebindEngine.mergedVsCodeKeybindings(existing: "// nothing yet\n", command: "x", key: "cmd+1") != nil
+    check("VS Code rebind treats missing, empty and comment-only files as an empty list", missingOK && emptyOK && commentOnlyOK)
+
+    let cliData = ShortcutRebindEngine.mergedAntigravityCLIKeybindings(
         existing: "{ \"prompt.cancel\": [\"ctrl+c\"], \"other\": { \"kept\": true } }", command: "cli.cycle_mode", key: "ctrl+m")
-        .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    var cliMerged: [String: Any] = [:]
+    if let cliData = cliData, let obj = try? JSONSerialization.jsonObject(with: cliData) as? [String: Any] {
+        cliMerged = obj
+    }
+    let cliNewValue: [String] = (cliMerged["cli.cycle_mode"] as? [String]) ?? []
+    let cliBrokenRefused: Bool = ShortcutRebindEngine.mergedAntigravityCLIKeybindings(existing: "{ broken", command: "x", key: "ctrl+m") == nil
+    let cliArrayRefused: Bool = ShortcutRebindEngine.mergedAntigravityCLIKeybindings(existing: "[1, 2]", command: "x", key: "ctrl+m") == nil
     check("Antigravity CLI rebind keeps other entries and refuses unparseable files",
-          cliMerged?.count == 3 && (cliMerged?["cli.cycle_mode"] as? [String]) == ["ctrl+m"]
-          && ShortcutRebindEngine.mergedAntigravityCLIKeybindings(existing: "{ broken", command: "x", key: "ctrl+m") == nil
-          && ShortcutRebindEngine.mergedAntigravityCLIKeybindings(existing: "[1, 2]", command: "x", key: "ctrl+m") == nil)
+          cliMerged.count == 3 && cliNewValue == ["ctrl+m"] && cliBrokenRefused && cliArrayRefused)
+
     let backupDir = FileManager.default.temporaryDirectory.appendingPathComponent("keysight-selftest-\(UUID().uuidString)")
     try? FileManager.default.createDirectory(at: backupDir, withIntermediateDirectories: true)
     let backupTarget = backupDir.appendingPathComponent("keybindings.json")
@@ -332,6 +346,67 @@ func runSelfTest() -> Int32 {
     let backupNames = ((try? FileManager.default.contentsOfDirectory(atPath: backupDir.path)) ?? []).filter { $0.hasSuffix(".bak") }
     check("Rebind backups are timestamped and only the newest five are kept", backupsOK && backupNames.count == 5, "\(backupNames.count) backups")
     try? FileManager.default.removeItem(at: backupDir)
+
+    // 16. state.json: older layouts load intact, unreadable files are kept aside (temp-folder fixtures only)
+    let stateDir = FileManager.default.temporaryDirectory.appendingPathComponent("keysight-state-selftest-\(UUID().uuidString)")
+    let oldDir = stateDir.appendingPathComponent("old")
+    let badDir = stateDir.appendingPathComponent("bad")
+    let newerDir = stateDir.appendingPathComponent("newer")
+    for dir in [oldDir, badDir, newerDir] {
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+    let oldLayout = """
+    {
+      "pinnedIDs": ["sys.lock_screen", "custom.one"],
+      "masteredIDs": ["agy.toggle_side_panel"],
+      "customShortcuts": [
+        { "id": "custom.one", "title": "One", "tokens": ["⌃", "1"], "source": "Removed Source Name" }
+      ],
+      "cards": { "sys.lock_screen": { "repetitions": 3, "easeFactor": 2.2, "totalCorrect": 7, "lastUsedDate": "2026-01-02T03:04:05Z" } },
+      "settings": { "hudOpacity": 0.8 },
+      "fieldFromAnotherRelease": 42
+    }
+    """
+    try? oldLayout.write(to: oldDir.appendingPathComponent("state.json"), atomically: true, encoding: .utf8)
+    let oldStore = PersistenceStore(dataDirectory: oldDir)
+    let oldResult = oldStore.loadWithNotice()
+    let oldState = oldResult.state
+    let oldCard: SM2CardState = oldState.cards["sys.lock_screen"] ?? SM2CardState()
+    let oldCustom: ShortcutItem? = oldState.customShortcuts.first
+    let oldListsOK: Bool = oldState.pinnedIDs == ["sys.lock_screen", "custom.one"] && oldState.masteredIDs == ["agy.toggle_side_panel"]
+    let oldCustomOK: Bool = oldState.customShortcuts.count == 1 && oldCustom?.source == ShortcutSource.custom && (oldCustom?.defaultTokens ?? []) == ["⌃", "1"]
+    let oldCardOK: Bool = oldCard.repetitions == 3 && oldCard.totalCorrect == 7 && oldCard.lastUsedDate != nil && oldCard.streak == 0
+    let oldSettingsOK: Bool = oldState.settings.hudOpacity == 0.8 && oldState.settings.holdLeftCmdDelay == KeySightSettings().holdLeftCmdDelay
+    let oldVersionOK: Bool = oldResult.notice == nil && oldState.schemaVersion == PersistedState.currentSchemaVersion
+    check("State: a file with missing fields loads with its data and the defaults",
+          oldVersionOK && oldListsOK && oldCustomOK && oldCardOK && oldSettingsOK)
+    oldStore.save(oldResult.state)
+    let reloaded = PersistenceStore(dataDirectory: oldDir).loadWithNotice()
+    let savedText = (try? String(contentsOf: oldDir.appendingPathComponent("state.json"), encoding: .utf8)) ?? ""
+    let roundTripDataOK: Bool = reloaded.notice == nil && reloaded.state.cards.count == 1 && reloaded.state.pinnedIDs.count == 2
+    check("State: round trip writes schemaVersion and keeps the data", roundTripDataOK && savedText.contains("\"schemaVersion\""))
+
+    let badText = "{ \"pinnedIDs\": [\"keep.me\"], \"cards\": { truncated"
+    try? badText.write(to: badDir.appendingPathComponent("state.json"), atomically: true, encoding: .utf8)
+    let badStore = PersistenceStore(dataDirectory: badDir)
+    let badResult = badStore.loadWithNotice()
+    badStore.save(badResult.state)
+    let keptNames = ((try? FileManager.default.contentsOfDirectory(atPath: badDir.path)) ?? []).filter { $0.hasPrefix("state.corrupt-") }
+    var keptText = ""
+    if let keptName = keptNames.first {
+        keptText = (try? String(contentsOf: badDir.appendingPathComponent(keptName), encoding: .utf8)) ?? ""
+    }
+    let keptOK: Bool = keptNames.count == 1 && keptText == badText
+    check("State: an unreadable file is kept aside, reported, and survives the next save",
+          badResult.notice != nil && keptOK && badResult.state.cards.isEmpty)
+
+    try? "{ \"schemaVersion\": 99, \"masteredIDs\": [\"a.b\"] }".write(to: newerDir.appendingPathComponent("state.json"), atomically: true, encoding: .utf8)
+    let newerResult = PersistenceStore(dataDirectory: newerDir).loadWithNotice()
+    let newerCopies = ((try? FileManager.default.contentsOfDirectory(atPath: newerDir.path)) ?? []).filter { $0.hasPrefix("state.from-v99-") }
+    let newerDataOK: Bool = newerResult.state.masteredIDs == ["a.b"] && newerResult.state.schemaVersion == PersistedState.currentSchemaVersion
+    check("State: a file from a newer layout is copied before this build rewrites it",
+          newerResult.notice != nil && newerCopies.count == 1 && newerDataOK)
+    try? FileManager.default.removeItem(at: stateDir)
 
     print("=== Summary: \(passed) passed, \(failed) failed ===")
     return failed == 0 ? 0 : 1

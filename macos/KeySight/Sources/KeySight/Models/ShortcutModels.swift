@@ -16,6 +16,13 @@ public enum ShortcutSource: String, Codable, CaseIterable, Sendable {
     case userOverride = "User Override"
     case custom       = "Custom"
 
+    /// A name this build does not know (a source renamed or removed in another release) decodes as
+    /// `.custom`, so one stale value cannot make the whole state file unreadable.
+    public init(from decoder: Decoder) throws {
+        let raw = try? decoder.singleValueContainer().decode(String.self)
+        self = raw.flatMap { ShortcutSource(rawValue: $0) } ?? .custom
+    }
+
     public var badgeLabel: String {
         switch self {
         case .curated:      return "App"
@@ -46,6 +53,17 @@ public enum ShortcutSource: String, Codable, CaseIterable, Sendable {
         case .userOverride: return Color(red: 0.98, green: 0.82, blue: 0.32)
         case .custom:       return Color(red: 0.95, green: 0.58, blue: 0.92)
         }
+    }
+}
+
+// MARK: - Tolerant Decoding Helper
+
+fileprivate extension KeyedDecodingContainer {
+    /// Decodes `key` when it is present and not null; otherwise returns `fallback` (the property default).
+    /// Synthesized Decodable throws keyNotFound for a missing key even when the property has a default,
+    /// which would make every older state.json unreadable as soon as a field is added.
+    func value<T: Decodable>(_ key: Key, or fallback: T) throws -> T {
+        try decodeIfPresent(T.self, forKey: key) ?? fallback
     }
 }
 
@@ -140,6 +158,35 @@ public struct ShortcutItem: Identifiable, Hashable, Codable, Sendable {
         self.conflictNote = conflictNote
     }
 
+    enum CodingKeys: String, CodingKey {
+        case id, appID, appName, category, title, description, tokens, defaultTokens, source, essential
+        case isGlobal, menuPath, keywords, isDisabledOnSystem, isOverridden, isCustom, conflictNote
+    }
+
+    /// Only `id` is required; every other field falls back to a default when it is missing.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedID = try c.decode(String.self, forKey: .id)
+        let decodedTokens = try c.value(.tokens, or: [String]())
+        self.id = decodedID
+        self.appID = try c.value(.appID, or: "layer.custom")
+        self.appName = try c.value(.appName, or: "Custom")
+        self.category = try c.value(.category, or: "Custom")
+        self.title = try c.value(.title, or: decodedID)
+        self.description = try c.value(.description, or: "")
+        self.tokens = decodedTokens
+        self.defaultTokens = try c.value(.defaultTokens, or: decodedTokens)
+        self.source = try c.value(.source, or: ShortcutSource.custom)
+        self.essential = try c.value(.essential, or: false)
+        self.isGlobal = try c.value(.isGlobal, or: false)
+        self.menuPath = try c.decodeIfPresent([String].self, forKey: .menuPath)
+        self.keywords = try c.value(.keywords, or: [String]())
+        self.isDisabledOnSystem = try c.value(.isDisabledOnSystem, or: false)
+        self.isOverridden = try c.value(.isOverridden, or: false)
+        self.isCustom = try c.value(.isCustom, or: false)
+        self.conflictNote = try c.decodeIfPresent(String.self, forKey: .conflictNote)
+    }
+
     public var playableChords: [KeyChord] {
         KeyCodeMap.parseChords(from: tokens)
     }
@@ -176,6 +223,28 @@ public struct SM2CardState: Codable, Hashable, Sendable {
     public var averageReactionMs: Double? = nil
 
     public init() {}
+
+    enum CodingKeys: String, CodingKey {
+        case repetitions, intervalDays, easeFactor, nextReviewDate, streak, totalCorrect, totalWrong
+        case realWorldUses, mouseMisses, lastUsedDate, averageReactionMs
+    }
+
+    /// Missing fields keep their defaults (see `KeyedDecodingContainer.value(_:or:)`).
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = SM2CardState()
+        repetitions = try c.value(.repetitions, or: d.repetitions)
+        intervalDays = try c.value(.intervalDays, or: d.intervalDays)
+        easeFactor = try c.value(.easeFactor, or: d.easeFactor)
+        nextReviewDate = try c.value(.nextReviewDate, or: d.nextReviewDate)
+        streak = try c.value(.streak, or: d.streak)
+        totalCorrect = try c.value(.totalCorrect, or: d.totalCorrect)
+        totalWrong = try c.value(.totalWrong, or: d.totalWrong)
+        realWorldUses = try c.value(.realWorldUses, or: d.realWorldUses)
+        mouseMisses = try c.value(.mouseMisses, or: d.mouseMisses)
+        lastUsedDate = try c.decodeIfPresent(Date.self, forKey: .lastUsedDate)
+        averageReactionMs = try c.decodeIfPresent(Double.self, forKey: .averageReactionMs)
+    }
 
     public mutating func recordDrill(quality: Int, reactionMs: Double? = nil) {
         // SM-2 algorithm (quality 0..5; >= 3 is recall success)
@@ -345,9 +414,46 @@ public struct KeySightSettings: Codable, Equatable, Sendable {
     public var defaultScope: String = HUDScope.activePlus.rawValue
 
     public init() {}
+
+    enum CodingKeys: String, CodingKey {
+        case holdLeftCmdPeekEnabled, holdLeftCmdDelay, holdLeftOptPeekEnabled, holdLeftOptDelay
+        case liveModifierRibbonEnabled, mouseToShortcutCoachEnabled, keystrokeEchoEnabled
+        case keystrokeEchoOnlyKnownShortcuts, pinnedStripVisible, pinnedStripClickThrough
+        case showGlobalLayersInPeek, hideMasteredInHUD, onlyEssentialsInPeek, hudOpacity
+        case autoMasterAfterUses, launchAtLogin, defaultScope
+    }
+
+    /// Missing settings keep their defaults, so a release that adds a setting still reads older files.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = KeySightSettings()
+        holdLeftCmdPeekEnabled = try c.value(.holdLeftCmdPeekEnabled, or: d.holdLeftCmdPeekEnabled)
+        holdLeftCmdDelay = try c.value(.holdLeftCmdDelay, or: d.holdLeftCmdDelay)
+        holdLeftOptPeekEnabled = try c.value(.holdLeftOptPeekEnabled, or: d.holdLeftOptPeekEnabled)
+        holdLeftOptDelay = try c.value(.holdLeftOptDelay, or: d.holdLeftOptDelay)
+        liveModifierRibbonEnabled = try c.value(.liveModifierRibbonEnabled, or: d.liveModifierRibbonEnabled)
+        mouseToShortcutCoachEnabled = try c.value(.mouseToShortcutCoachEnabled, or: d.mouseToShortcutCoachEnabled)
+        keystrokeEchoEnabled = try c.value(.keystrokeEchoEnabled, or: d.keystrokeEchoEnabled)
+        keystrokeEchoOnlyKnownShortcuts = try c.value(.keystrokeEchoOnlyKnownShortcuts, or: d.keystrokeEchoOnlyKnownShortcuts)
+        pinnedStripVisible = try c.value(.pinnedStripVisible, or: d.pinnedStripVisible)
+        pinnedStripClickThrough = try c.value(.pinnedStripClickThrough, or: d.pinnedStripClickThrough)
+        showGlobalLayersInPeek = try c.value(.showGlobalLayersInPeek, or: d.showGlobalLayersInPeek)
+        hideMasteredInHUD = try c.value(.hideMasteredInHUD, or: d.hideMasteredInHUD)
+        onlyEssentialsInPeek = try c.value(.onlyEssentialsInPeek, or: d.onlyEssentialsInPeek)
+        hudOpacity = try c.value(.hudOpacity, or: d.hudOpacity)
+        autoMasterAfterUses = try c.value(.autoMasterAfterUses, or: d.autoMasterAfterUses)
+        launchAtLogin = try c.value(.launchAtLogin, or: d.launchAtLogin)
+        defaultScope = try c.value(.defaultScope, or: d.defaultScope)
+    }
 }
 
 public struct PersistedState: Codable, Sendable {
+    /// Version of the state.json layout this build writes. Raise it together with a step in
+    /// `PersistenceStore.migrate` whenever a field changes meaning.
+    public static let currentSchemaVersion = 1
+
+    /// Files written before this field existed have the version 1 layout.
+    public var schemaVersion: Int = PersistedState.currentSchemaVersion
     public var pinnedIDs: [String] = [
         "agy.prev_next_conversation",
         "agy.search_conversations",
@@ -368,6 +474,28 @@ public struct PersistedState: Codable, Sendable {
     public var lastActiveDay: String = ""
 
     public init() {}
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion, pinnedIDs, masteredIDs, overrides, customShortcuts, cards, settings
+        case totalShortcutsUsedLive, totalMouseMissesCaught, dailyStreakDays, lastActiveDay
+    }
+
+    /// Missing fields keep their defaults, so a release that adds a field still reads older files.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = PersistedState()
+        schemaVersion = try c.value(.schemaVersion, or: d.schemaVersion)
+        pinnedIDs = try c.value(.pinnedIDs, or: d.pinnedIDs)
+        masteredIDs = try c.value(.masteredIDs, or: d.masteredIDs)
+        overrides = try c.value(.overrides, or: d.overrides)
+        customShortcuts = try c.value(.customShortcuts, or: d.customShortcuts)
+        cards = try c.value(.cards, or: d.cards)
+        settings = try c.value(.settings, or: d.settings)
+        totalShortcutsUsedLive = try c.value(.totalShortcutsUsedLive, or: d.totalShortcutsUsedLive)
+        totalMouseMissesCaught = try c.value(.totalMouseMissesCaught, or: d.totalMouseMissesCaught)
+        dailyStreakDays = try c.value(.dailyStreakDays, or: d.dailyStreakDays)
+        lastActiveDay = try c.value(.lastActiveDay, or: d.lastActiveDay)
+    }
 }
 
 // MARK: - Hex Color Helper

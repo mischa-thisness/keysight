@@ -108,6 +108,12 @@ public partial class App : System.Windows.Application
         // Defer Win32 hotkey audit probes until AFTER TrayIconHost registers KeySightWin's own 5 hotkeys!
         _ctrl = new KeySightController(Dispatcher, startLiveHooks: true, includeInitialWin32Probes: false);
         _wm = new OverlayWindowManager(_ctrl);
+        if (_ctrl.Persistence.LoadNotice is string stateNotice)
+        {
+            // The saved state was unreadable (kept aside) or came from a newer version: say so once.
+            Dispatcher.BeginInvoke(() => _ctrl?.ShowToast(
+                new CoachToast(CoachToastKind.Info, "Saved progress needs attention", stateNotice, new List<string>(), "KeySight", "State"), 15.0));
+        }
         _ipc = new KeySightIpcServer(_ctrl.HandleIpcCommandAsync);
         _agentServer = new KeySightAgentServer(_ctrl, Dispatcher);
         _agentServer.Start();
@@ -435,7 +441,10 @@ public partial class App : System.Windows.Application
             bool agentKeycodeAllowlistOk = agentBlockedCodes.All(k => !QmkKeycodeCodec.IsAgentSafeKeycode(k))
                                         && agentAllowedCodes.All(QmkKeycodeCodec.IsAgentSafeKeycode);
 
-            bool ok = slashAndRangeOk && mediaNextOk && qmkOk && crossOsBackupOk
+            // 11. state.json: old layouts load intact, unreadable files are kept aside (temp-folder fixtures only)
+            bool persistenceOk = PersistenceStore.RunFixtureSelfCheck(out string persistenceDetail);
+
+            bool ok = slashAndRangeOk && mediaNextOk && qmkOk && crossOsBackupOk && persistenceOk
                    && conflictDetectionOk && uniqueIdsOk && toursValidOk
                    && plainLetterRejected && spaceWinIndexed && agentAuthOk && agentHostGuardOk && agentGuardrailKeysOk && agentKeycodeAllowlistOk;
 
@@ -450,6 +459,8 @@ public partial class App : System.Windows.Application
                 audit_entries_count = ctrl.AuditEntries.Count,
                 audit_conflicts = ctrl.AuditEntries.Count(a => a.IsConflict),
                 slash_and_range_ok = slashAndRangeOk,
+                persistence_ok = persistenceOk,
+                persistence_detail = persistenceDetail,
                 media_next_vk_ok = mediaNextOk,
                 qmk_ok = qmkOk,
                 cross_os_backup_ok = crossOsBackupOk,

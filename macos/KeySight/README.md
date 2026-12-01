@@ -53,6 +53,10 @@ keysight status            # Inspect live accessibility, Q12 HE, conflicts & mas
 keysight mcp-config        # Print MCP JSON client config (incl. local Bearer token) for http://127.0.0.1:18430/mcp
 ```
 
+## Saved State
+
+Pins, mastery, trainer cards, overrides, UI-created custom shortcuts and settings live in `~/Library/Application Support/KeySight/state.json`, which carries a `schemaVersion` field. Fields missing from an older file take their defaults, and unknown fields are ignored. If the file cannot be read, KeySight never overwrites it: it is renamed to `state.corrupt-<timestamp>.json` in the same folder, the app starts with defaults, and a notice is shown and logged. A file written by a newer version is copied to `state.from-v<N>-<timestamp>.json` before this version saves over it.
+
 ## Build & Self-Test
 
 ```bash
