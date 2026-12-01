@@ -163,6 +163,22 @@ public enum KeySightSharedConfig {
         return ""
     }
 
+    /// The only config keys `keysight_config(action: "set")` may change. The `agent_*` keys that guard the
+    /// agent API itself (kill switch, port, remote access, tokens, hardware-flash opt-in) are deliberately
+    /// absent: only the user can change them, by editing config.json by hand.
+    private static let agentWritableConfigKeys: Set<String> = [
+        "hotkey_toggle_hud", "hotkey_toggle_hud_macos", "theme", "overlay_opacity", "default_scope",
+        "hold_left_cmd_peek_enabled", "hold_left_cmd_delay", "hold_left_opt_peek_enabled", "hold_left_opt_delay",
+        "live_modifier_ribbon_enabled", "mouse_to_shortcut_coach_enabled", "keystroke_echo_enabled",
+        "keystroke_echo_only_known_shortcuts", "hide_mastered_in_hud", "only_essentials_in_peek",
+        "auto_master_after_uses"
+    ]
+
+    public static func isAgentWritableConfigKey(_ key: String) -> Bool {
+        let k = key.lowercased()
+        return !k.hasPrefix("agent_") && agentWritableConfigKeys.contains(k)
+    }
+
     public static func isMcpEnabled(cfg: [String: Any]? = nil) -> Bool {
         let c = cfg ?? loadConfig()
         return (c["agent_mcp_enabled"] as? Bool) ?? true
@@ -1648,17 +1664,16 @@ public final class KeySightAgentServer: @unchecked Sendable {
 
         if action == "set" {
             let values = (args["values"] as? [String: Any]) ?? args
-            let allowed: Set<String> = [
-                "hotkey_toggle_hud", "hotkey_toggle_hud_macos", "theme", "overlay_opacity", "default_scope",
-                "hold_left_cmd_peek_enabled", "hold_left_cmd_delay", "hold_left_opt_peek_enabled", "hold_left_opt_delay",
-                "live_modifier_ribbon_enabled", "mouse_to_shortcut_coach_enabled", "keystroke_echo_enabled",
-                "keystroke_echo_only_known_shortcuts", "hide_mastered_in_hud", "only_essentials_in_peek",
-                "auto_master_after_uses", "agent_mcp_enabled", "agent_mcp_port", "agent_allow_hardware_flash"
-            ]
             var applied: [String: Any] = [:]
+            var rejected: Set<String> = []
             for (k, v) in values {
                 let kl = k.lowercased()
-                guard allowed.contains(kl) else { continue }
+                if kl == "action" || kl == "values" { continue }
+                // agent_* guardrails (and unknown keys) are never writable through the agent API
+                guard KeySightSharedConfig.isAgentWritableConfigKey(kl) else {
+                    rejected.insert(kl)
+                    continue
+                }
                 if kl == "overlay_opacity", let d = v as? Double {
                     let cl = max(0.4, min(1.0, d)); cfg[kl] = cl; applied[kl] = cl
                 } else if kl == "auto_master_after_uses", let i = v as? Int {
@@ -1667,22 +1682,29 @@ public final class KeySightAgentServer: @unchecked Sendable {
                     cfg[kl] = v; applied[kl] = v
                 }
             }
-            KeySightSharedConfig.saveConfig(cfg)
-            runOnMain { ctrl in
-                ctrl.updateSettings { s in
-                    if let d = cfg["overlay_opacity"] as? Double { s.hudOpacity = max(0.4, min(1.0, d)) }
-                    if let ds = cfg["default_scope"] as? String { s.defaultScope = ds }
-                    if let b = cfg["hold_left_cmd_peek_enabled"] as? Bool { s.holdLeftCmdPeekEnabled = b }
-                    if let b = cfg["hold_left_opt_peek_enabled"] as? Bool { s.holdLeftOptPeekEnabled = b }
-                    if let b = cfg["live_modifier_ribbon_enabled"] as? Bool { s.liveModifierRibbonEnabled = b }
-                    if let b = cfg["mouse_to_shortcut_coach_enabled"] as? Bool { s.mouseToShortcutCoachEnabled = b }
-                    if let b = cfg["keystroke_echo_enabled"] as? Bool { s.keystrokeEchoEnabled = b }
-                    if let b = cfg["hide_mastered_in_hud"] as? Bool { s.hideMasteredInHUD = b }
-                    if let i = cfg["auto_master_after_uses"] as? Int { s.autoMasterAfterUses = max(1, min(50, i)) }
+            if !applied.isEmpty {
+                let savedCfg = cfg
+                KeySightSharedConfig.saveConfig(savedCfg)
+                runOnMain { ctrl in
+                    ctrl.updateSettings { s in
+                        if let d = savedCfg["overlay_opacity"] as? Double { s.hudOpacity = max(0.4, min(1.0, d)) }
+                        if let ds = savedCfg["default_scope"] as? String { s.defaultScope = ds }
+                        if let b = savedCfg["hold_left_cmd_peek_enabled"] as? Bool { s.holdLeftCmdPeekEnabled = b }
+                        if let b = savedCfg["hold_left_opt_peek_enabled"] as? Bool { s.holdLeftOptPeekEnabled = b }
+                        if let b = savedCfg["live_modifier_ribbon_enabled"] as? Bool { s.liveModifierRibbonEnabled = b }
+                        if let b = savedCfg["mouse_to_shortcut_coach_enabled"] as? Bool { s.mouseToShortcutCoachEnabled = b }
+                        if let b = savedCfg["keystroke_echo_enabled"] as? Bool { s.keystrokeEchoEnabled = b }
+                        if let b = savedCfg["hide_mastered_in_hud"] as? Bool { s.hideMasteredInHUD = b }
+                        if let i = savedCfg["auto_master_after_uses"] as? Int { s.autoMasterAfterUses = max(1, min(50, i)) }
+                    }
                 }
+                broadcastSSE(event: "config", payload: ["applied": applied])
             }
-            broadcastSSE(event: "config", payload: ["applied": applied])
-            return (true, ["ok": true, "applied": applied, "config": KeySightSharedConfig.redactConfig(cfg)])
+            var result: [String: Any] = ["ok": true, "applied": applied, "rejected": rejected.sorted(), "config": KeySightSharedConfig.redactConfig(cfg)]
+            if !rejected.isEmpty {
+                result["hint"] = "agent_* safety keys and unknown keys cannot be changed through this API; the user must edit ~/.config/keysight/config.json by hand."
+            }
+            return (true, result)
         }
 
         return (false, ["ok": false, "error": "invalid_action", "action": action])
@@ -1769,7 +1791,8 @@ public final class KeySightAgentServer: @unchecked Sendable {
                 "bearer_auth_supported": true,
                 "bearer_auth_required": true,
                 "secret_redaction": true,
-                "hardware_flash_opt_in": true
+                "hardware_flash_opt_in": true,
+                "agent_guardrail_keys_read_only": true
             ]
         ]
     }
@@ -1845,7 +1868,7 @@ public final class KeySightAgentServer: @unchecked Sendable {
             "key": ["type": "string"], "keycode": ["type": "string"],
             "encoder_direction": ["type": "string", "enum": ["cw", "ccw"]], "flash_eeprom": ["type": "boolean"]
         ], required: ["action"], idempotent: false),
-        toolSpec("keysight_config", "Get or Update KeySight Configuration", "Read ~/.config/keysight/config.json (secrets redacted) or update preferences.", [
+        toolSpec("keysight_config", "Get or Update KeySight Configuration", "Read ~/.config/keysight/config.json (secrets redacted) or update display preferences (hotkey, theme, overlay_opacity, peek/echo toggles). The agent_* safety keys are read-only here; only the user can change them, by editing config.json.", [
             "action": ["type": "string", "enum": ["get", "set"]], "values": ["type": "object"]
         ], required: ["action"]),
         toolSpec("keysight_reload", "Reload Live Config Parsers & Custom Shortcuts", "Immediately rescan live OS/app configs, custom shortcuts, Keychron EEPROM, and live menus.", [

@@ -98,6 +98,17 @@ def is_well_formed_local_token(tok: str) -> bool:
     return len(tok) >= LOCAL_TOKEN_MIN_LENGTH and tok.isascii() and tok.isalnum()
 
 
+# Config keys that guard the agent API itself (kill switch, port, remote access, tokens, hardware
+# flash opt-in). They are never writable through keysight_config(action="set"): only the user can
+# change them, by editing config.json by hand.
+AGENT_GUARDED_CONFIG_PREFIX = "agent_"
+
+
+def is_agent_writable_config_key(key: str) -> bool:
+    k = str(key).lower()
+    return k in DEFAULT_CONFIG and not k.startswith(AGENT_GUARDED_CONFIG_PREFIX)
+
+
 def is_allowed_local_host(host_header: Optional[str], port: int) -> bool:
     """True only for the exact loopback authorities a local client uses to reach this listener.
     A page that reached the port through DNS rebinding sends its own hostname here instead."""
@@ -893,7 +904,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
               "flash_eeprom": {"type": "boolean"},
           }, required=["action"], idempotent=False),
     _tool("keysight_config", "Get or Update KeySight Configuration",
-          "Read ~/.config/keysight/config.json (secrets redacted) or update preferences (hotkey, theme, overlay_opacity, agent_mcp_enabled, agent_allow_hardware_flash).",
+          "Read ~/.config/keysight/config.json (secrets redacted) or update display preferences (hotkey, theme, overlay_opacity, peek/echo toggles). The agent_* safety keys are read-only here; only the user can change them, by editing config.json.",
           {"action": {"type": "string", "enum": ["get", "set"]}, "values": {"type": "object"}}, required=["action"]),
     _tool("keysight_reload", "Reload Live Config Parsers & Custom Shortcuts",
           "Immediately reload live config parsers and custom shortcuts.",
@@ -1474,25 +1485,33 @@ class KeySightMcpEngine:
                 return True, {"ok": True, "config": self.store.redact_config(cfg)}
             if action == "set":
                 values = args.get("values") if isinstance(args.get("values"), dict) else args
-                allowed = set(DEFAULT_CONFIG.keys()) - {"agent_remote_token", "agent_allow_remote"}
                 applied: Dict[str, Any] = {}
+                rejected: List[str] = []
                 for k, v in values.items():
                     if k in ("action", "values"):
                         continue
-                    kl = k.lower()
-                    if kl not in allowed:
+                    kl = str(k).lower()
+                    if not is_agent_writable_config_key(kl):
+                        # agent_* guardrails (and unknown keys) are never writable through the agent API
+                        rejected.append(kl)
                         continue
-                    if kl == "overlay_opacity":
-                        v = max(0.4, min(1.0, float(v)))
-                    elif kl == "auto_master_after_uses":
-                        v = max(1, min(50, int(v)))
-                    elif kl == "agent_mcp_port":
-                        v = max(1024, min(65535, int(v)))
+                    try:
+                        if kl == "overlay_opacity":
+                            v = max(0.4, min(1.0, float(v)))
+                        elif kl == "auto_master_after_uses":
+                            v = max(1, min(50, int(v)))
+                    except (TypeError, ValueError):
+                        rejected.append(kl)
+                        continue
                     cfg[kl] = v
                     applied[kl] = v
-                self.store.save_config(cfg)
-                self.store.emit_sse("config", {"applied": applied})
-                return True, {"ok": True, "applied": applied, "config": self.store.redact_config(cfg)}
+                if applied:
+                    self.store.save_config(cfg)
+                    self.store.emit_sse("config", {"applied": applied})
+                res: Dict[str, Any] = {"ok": True, "applied": applied, "rejected": sorted(rejected), "config": self.store.redact_config(cfg)}
+                if rejected:
+                    res["hint"] = "agent_* safety keys and unknown keys cannot be changed through this API; the user must edit ~/.config/keysight/config.json by hand."
+                return True, res
             return False, {"ok": False, "error": "invalid_action", "action": action}
 
         if name == "keysight_reload":
@@ -1641,6 +1660,7 @@ class KeySightMcpEngine:
                 "bearer_auth_required": True,
                 "secret_redaction": True,
                 "hardware_flash_opt_in": True,
+                "agent_guardrail_keys_read_only": True,
             },
         }
 
@@ -2090,6 +2110,24 @@ def run_self_test() -> int:
         check("Tool keysight_config(get) redacts secret", ok_cg and cg_out["config"]["agent_remote_token"] == "***REDACTED***")
         ok_cs, cs_out = engine.execute_tool("keysight_config", {"action": "set", "values": {"theme": "midnight", "overlay_opacity": 0.88}})
         check("Tool keysight_config(set)", ok_cs and cs_out["config"]["theme"] == "midnight" and cs_out["config"]["overlay_opacity"] == 0.88)
+        # Guardrail keys can never be changed through the agent API (regression: agents enabling their own opt-ins)
+        guard_values = {"agent_allow_hardware_flash": True, "agent_mcp_enabled": False, "agent_mcp_port": 20000,
+                        "agent_allow_remote": True, "agent_remote_token": "agent-chosen", "AGENT_ALLOW_HARDWARE_FLASH": True}
+        before_cfg = store.load_config()
+        ok_g1, g1 = engine.execute_tool("keysight_config", {"action": "set", "values": dict(guard_values, theme="aurora")})
+        ok_g2, g2 = engine.execute_tool("keysight_config", dict(guard_values, action="set"))  # flat-args form
+        after_cfg = store.load_config()
+        check("Guardrail: keysight_config(set) rejects every agent_* key",
+              ok_g1 and ok_g2 and g1["applied"] == {"theme": "aurora"} and g2["applied"] == {}
+              and set(g1["rejected"]) == {k.lower() for k in guard_values}
+              and all(after_cfg[k] == before_cfg[k] for k in DEFAULT_CONFIG if k.startswith("agent_")),
+              ", ".join(g1.get("rejected", [])))
+        check("Guardrail: no agent_* key is agent-writable",
+              not any(is_agent_writable_config_key(k) for k in DEFAULT_CONFIG if k.startswith("agent_"))
+              and is_agent_writable_config_key("theme") and not is_agent_writable_config_key("not_a_real_key"))
+        ok_g3, g3 = engine.execute_tool("keysight_keychron", {"action": "set_layer_binding", "layer": 2, "key": "F13", "keycode": "0x0D38", "flash_eeprom": True})
+        check("Guardrail: flash stays disabled after the agent tried to enable it", (not ok_g3) and g3.get("error") == "hardware_flash_disabled")
+
         ok_rl, rl_out = engine.execute_tool("keysight_reload", {})
         check("Tool keysight_reload", ok_rl and rl_out["reloaded"] is True)
 
@@ -2212,7 +2250,10 @@ def run_self_test() -> int:
                     os.environ["KEYSIGHT_MCP_PORT"] = old_port
 
             # Security checks: master kill switch agent_mcp_enabled=false
-            engine.execute_tool("keysight_config", {"action": "set", "values": {"agent_mcp_enabled": False}})
+            # (set directly in config.json: the kill switch is not writable through the agent API)
+            ks_cfg = store.load_config()
+            ks_cfg["agent_mcp_enabled"] = False
+            store.save_config(ks_cfg)
             ks_mcp, _, _ = http_req("POST", "/mcp", {"jsonrpc": "2.0", "id": 101, "method": "ping"})
             ks_man, _, _ = http_req("GET", "/.well-known/agent.json")
             check("Security: agent_mcp_enabled=false returns 503 on /mcp (manifest 200)", ks_mcp == 503 and ks_man == 200)

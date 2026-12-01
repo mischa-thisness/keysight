@@ -415,9 +415,23 @@ public partial class App : System.Windows.Application
                                  && !KeySightAgentServer.IsJsonContentType("text/plain")
                                  && !KeySightAgentServer.IsJsonContentType(null);
 
+            // 9. Agent guardrail keys are never writable through keysight_config(action="set") (pure logic, no I/O)
+            bool agentGuardrailKeysOk = KeySightSharedConfig.DefaultConfig()
+                                            .Where(kv => kv.Key.StartsWith("agent_", StringComparison.OrdinalIgnoreCase))
+                                            .All(kv => !KeySightSharedConfig.IsAgentWritableConfigKey(kv.Key))
+                                     && !KeySightSharedConfig.IsAgentWritableConfigKey("agent_allow_hardware_flash")
+                                     && !KeySightSharedConfig.IsAgentWritableConfigKey("AGENT_ALLOW_HARDWARE_FLASH")
+                                     && !KeySightSharedConfig.IsAgentWritableConfigKey("agent_mcp_enabled")
+                                     && !KeySightSharedConfig.IsAgentWritableConfigKey("agent_mcp_port")
+                                     && !KeySightSharedConfig.IsAgentWritableConfigKey("agent_allow_remote")
+                                     && !KeySightSharedConfig.IsAgentWritableConfigKey("agent_remote_token")
+                                     && !KeySightSharedConfig.IsAgentWritableConfigKey("not_a_real_key")
+                                     && KeySightSharedConfig.IsAgentWritableConfigKey("theme")
+                                     && KeySightSharedConfig.IsAgentWritableConfigKey("overlay_opacity");
+
             bool ok = slashAndRangeOk && mediaNextOk && qmkOk && crossOsBackupOk
                    && conflictDetectionOk && uniqueIdsOk && toursValidOk
-                   && plainLetterRejected && spaceWinIndexed && agentAuthOk && agentHostGuardOk;
+                   && plainLetterRejected && spaceWinIndexed && agentAuthOk && agentHostGuardOk && agentGuardrailKeysOk;
 
             var report = new
             {
@@ -436,6 +450,7 @@ public partial class App : System.Windows.Application
                 conflict_detection_ok = conflictDetectionOk,
                 agent_auth_ok = agentAuthOk,
                 agent_host_guard_ok = agentHostGuardOk,
+                agent_guardrail_keys_ok = agentGuardrailKeysOk,
                 unique_curated_ids = uniqueIdsOk,
                 all_tours_valid = toursValidOk,
                 keychron_connected = q12Snap != null,

@@ -224,6 +224,25 @@ public static class KeySightSharedConfig
         return h is "127.0.0.1" or "localhost" or "::1";
     }
 
+    /// <summary>
+    /// The only config keys keysight_config(action="set") may change. The agent_* keys that guard the agent
+    /// API itself (kill switch, port, remote access, tokens, hardware-flash opt-in) are deliberately absent:
+    /// only the user can change them, by editing config.json by hand.
+    /// </summary>
+    private static readonly HashSet<string> AgentWritableConfigKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "hotkey_toggle_hud", "hotkey_toggle_hud_macos", "theme", "overlay_opacity", "default_scope",
+        "hold_left_ctrl_peek_enabled", "hold_left_ctrl_delay", "hold_left_alt_peek_enabled", "hold_left_alt_delay",
+        "live_modifier_ribbon_enabled", "mouse_to_shortcut_coach_enabled", "keystroke_echo_enabled",
+        "keystroke_echo_only_known_shortcuts", "hide_mastered_in_hud", "only_essentials_in_peek",
+        "auto_master_after_uses"
+    };
+
+    public static bool IsAgentWritableConfigKey(string? key) =>
+        !string.IsNullOrEmpty(key)
+        && !key.StartsWith("agent_", StringComparison.OrdinalIgnoreCase)
+        && AgentWritableConfigKeys.Contains(key);
+
     public static bool IsMcpEnabled(JsonObject? cfg = null)
     {
         cfg ??= LoadConfig();
@@ -2438,21 +2457,19 @@ public sealed class KeySightAgentServer : IDisposable
         if (action == "set")
         {
             var valuesObj = args["values"] as JsonObject ?? args;
-            var allowedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-            {
-                "hotkey_toggle_hud", "hotkey_toggle_hud_macos", "theme", "overlay_opacity", "default_scope",
-                "hold_left_ctrl_peek_enabled", "hold_left_ctrl_delay", "hold_left_alt_peek_enabled", "hold_left_alt_delay",
-                "live_modifier_ribbon_enabled", "mouse_to_shortcut_coach_enabled", "keystroke_echo_enabled",
-                "keystroke_echo_only_known_shortcuts", "hide_mastered_in_hud", "only_essentials_in_peek",
-                "auto_master_after_uses", "agent_mcp_enabled", "agent_mcp_port", "agent_allow_hardware_flash"
-            };
 
             var applied = new Dictionary<string, object?>();
+            var rejected = new SortedSet<string>(StringComparer.Ordinal);
             foreach (var kv in valuesObj)
             {
                 if (kv.Key.Equals("action", StringComparison.OrdinalIgnoreCase) || kv.Key.Equals("values", StringComparison.OrdinalIgnoreCase))
                     continue;
-                if (!allowedKeys.Contains(kv.Key)) continue;
+                // agent_* guardrails (and unknown keys) are never writable through the agent API
+                if (!KeySightSharedConfig.IsAgentWritableConfigKey(kv.Key))
+                {
+                    rejected.Add(kv.Key.ToLowerInvariant());
+                    continue;
+                }
                 string key = kv.Key.ToLowerInvariant();
                 if (key == "overlay_opacity" && double.TryParse(kv.Value?.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out double op))
                 {
@@ -2466,12 +2483,6 @@ public sealed class KeySightAgentServer : IDisposable
                     cfg[key] = clamped;
                     applied[key] = clamped;
                 }
-                else if (key == "agent_mcp_port" && int.TryParse(kv.Value?.ToString(), out int prt))
-                {
-                    int clamped = Math.Clamp(prt, 1024, 65535);
-                    cfg[key] = clamped;
-                    applied[key] = clamped;
-                }
                 else if (kv.Value != null)
                 {
                     cfg[key] = kv.Value.DeepClone();
@@ -2479,9 +2490,10 @@ public sealed class KeySightAgentServer : IDisposable
                 }
             }
 
-            KeySightSharedConfig.SaveConfig(cfg);
+            if (applied.Count > 0)
+                KeySightSharedConfig.SaveConfig(cfg);
 
-            if (_ctrl != null)
+            if (_ctrl != null && applied.Count > 0)
             {
                 await RunOnUiAsync(() =>
                 {
@@ -2505,8 +2517,20 @@ public sealed class KeySightAgentServer : IDisposable
                 }).ConfigureAwait(false);
             }
 
-            BroadcastSseEvent("config", JsonSerializer.Serialize(new { applied }, CompactJson));
-            return (true, new { ok = true, applied, config = KeySightSharedConfig.RedactConfig(cfg) });
+            if (applied.Count > 0)
+                BroadcastSseEvent("config", JsonSerializer.Serialize(new { applied }, CompactJson));
+            if (rejected.Count > 0)
+            {
+                return (true, new
+                {
+                    ok = true,
+                    applied,
+                    rejected,
+                    hint = "agent_* safety keys and unknown keys cannot be changed through this API; the user must edit ~/.config/keysight/config.json by hand.",
+                    config = KeySightSharedConfig.RedactConfig(cfg)
+                });
+            }
+            return (true, new { ok = true, applied, rejected, config = KeySightSharedConfig.RedactConfig(cfg) });
         }
 
         return (false, new { ok = false, error = "invalid_action", action, supported = new[] { "get", "set" } });
@@ -2680,7 +2704,7 @@ public sealed class KeySightAgentServer : IDisposable
             }, required: new[] { "action" }, idempotent: false),
 
         ToolDef("keysight_config", "Get or Update KeySight Configuration",
-            "Read ~/.config/keysight/config.json (secrets automatically redacted) or update preferences (hotkey, theme, overlay_opacity, agent_mcp_enabled, agent_allow_hardware_flash).",
+            "Read ~/.config/keysight/config.json (secrets redacted) or update display preferences (hotkey, theme, overlay_opacity, peek/echo toggles). The agent_* safety keys are read-only here; only the user can change them, by editing config.json.",
             new JsonObject
             {
                 ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("get", "set") },
@@ -2803,7 +2827,8 @@ public sealed class KeySightAgentServer : IDisposable
             bearer_auth_supported = true,
             bearer_auth_required = true,
             secret_redaction = true,
-            hardware_flash_opt_in = true
+            hardware_flash_opt_in = true,
+            agent_guardrail_keys_read_only = true
         }
     };
 

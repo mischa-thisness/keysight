@@ -265,6 +265,16 @@ func runSelfTest() -> Int32 {
           KeySightAgentServer.isJSONContentType("application/json; charset=utf-8")
           && !KeySightAgentServer.isJSONContentType("text/plain") && !KeySightAgentServer.isJSONContentType(nil))
 
+    // 13. Agent guardrail keys are never writable through keysight_config(action: "set") (pure logic, no I/O)
+    let agentKeys = KeySightSharedConfig.defaultConfig().keys.filter { $0.hasPrefix("agent_") }
+    check("No agent_* guardrail key is agent-writable",
+          agentKeys.count >= 5 && agentKeys.allSatisfy { !KeySightSharedConfig.isAgentWritableConfigKey($0) }
+          && !KeySightSharedConfig.isAgentWritableConfigKey("AGENT_ALLOW_HARDWARE_FLASH")
+          && !KeySightSharedConfig.isAgentWritableConfigKey("not_a_real_key"),
+          agentKeys.sorted().joined(separator: ", "))
+    check("Display preferences stay agent-writable",
+          KeySightSharedConfig.isAgentWritableConfigKey("theme") && KeySightSharedConfig.isAgentWritableConfigKey("overlay_opacity"))
+
     print("=== Summary: \(passed) passed, \(failed) failed ===")
     return failed == 0 ? 0 : 1
 }

@@ -245,6 +245,7 @@ Both desktop apps and `mcp/keysight_mcp.py` share a clean, portable configuratio
   - `agent_remote_token` (default `""`, override via `KEYSIGHT_MCP_TOKEN`): Optional extra shared secret for `Authorization: Bearer <token>`; required for non-loopback callers.
   - `agent_allow_remote` (default `false`): Keep `false` for loopback-only `127.0.0.1`; set `true` only alongside a strong `agent_remote_token`.
   - `agent_allow_hardware_flash` (default `false`): Opt-in guard required before `keysight_keychron` writes directly to live USB keyboard EEPROM.
+  - All `agent_*` keys are user-only: `keysight_config(action="set")` rejects them, so an agent cannot switch on its own permissions. Change them by editing `config.json`.
 - `agent_token` — Per-install random API token (owner-only file, created on first run). Every HTTP request must send it as `Authorization: Bearer <token>`; delete the file to rotate it, then re-run the config printer.
 - `custom_shortcuts.json` — Portable custom user shortcuts synced automatically with both desktop apps.
 - `trainer_stats.json` — Portable SM-2 spaced-repetition mastery & review deck state.
@@ -257,7 +258,7 @@ Both desktop apps and `mcp/keysight_mcp.py` share a clean, portable configuratio
 - **Zero Cloud:** All shortcut indexing, UI Automation / Accessibility inspection, Keychron USB HID I/O, and MCP/REST/SSE traffic stays strictly local.
 - **Loopback-Only & Browser CSRF Defense:** HTTP endpoints bind to `127.0.0.1:18430` by default, reject every request containing a browser `Origin:` header or a non-loopback `Host:` header (`403 Forbidden`, DNS-rebinding guard), require `Content-Type: application/json` on `POST`, and send `Cache-Control: no-store` + `X-Content-Type-Options: nosniff`.
 - **Token on Every Route & Secret Redaction:** Every HTTP request, loopback included, must present the per-install Bearer token (constant-time comparison), so other OS users and sandboxed apps cannot use the API, and `keysight://config` / `GET /api/v1/config` / `keysight_config(action="get")` always redact tokens as `***REDACTED***`.
-- **Opt-In Hardware EEPROM Flashing:** Keychron layer edits save safely to `keychron_profiles.json` by default; direct USB Raw HID EEPROM flashing requires explicit opt-in (`agent_allow_hardware_flash: true`) and performs an automatic pre-flash backup + readback check.
+- **Opt-In Hardware EEPROM Flashing:** Keychron layer edits save safely to `keychron_profiles.json` by default; direct USB Raw HID EEPROM flashing requires an explicit opt-in (`agent_allow_hardware_flash: true`) that only the user can set by editing `config.json` (the agent API cannot change any `agent_*` key) and performs an automatic pre-flash backup + readback check.
 
 ---
 
