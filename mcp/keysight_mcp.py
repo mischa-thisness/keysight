@@ -86,6 +86,8 @@ HID_LABELS: Dict[int, str] = {
 }
 LABEL_TO_HID: Dict[str, int] = {v.upper(): k for k, v in HID_LABELS.items()}
 LABEL_TO_HID.update({"SLASH": 0x38, "RETURN": 0x28, "ESCAPE": 0x29, "KC_MUTE": 0xA8, "KC_VOLU": 0xA9, "KC_VOLD": 0xAA, "KC_NO": 0x00, "KC_TRNS": 0x01})
+# Shifted punctuation is its base key plus the Shift bit (0x02), as in the Swift and C# codecs.
+SHIFTED_SYMBOL_TO_HID: Dict[str, int] = {"?": 0x38, "+": 0x2E, "_": 0x2D, "~": 0x35, "!": 0x1E, "@": 0x1F, "#": 0x20, "|": 0x31}
 
 # Per-install local API token file (inside the KeySight config directory, owner-only permissions).
 LOCAL_TOKEN_FILENAME = "agent_token"
@@ -352,6 +354,8 @@ def encode_qmk_keycode(raw: Any) -> Optional[int]:
             mod_bits |= 0x08
         else:
             key_tok = t.upper()
+    if key_tok in SHIFTED_SYMBOL_TO_HID:
+        return ((mod_bits | 0x02) << 8) | SHIFTED_SYMBOL_TO_HID[key_tok]
     hid = LABEL_TO_HID.get(key_tok)
     if hid is None:
         return None

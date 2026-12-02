@@ -82,7 +82,7 @@ python3 -m unittest discover -s mcp/tests -v
 ```
 
 `--self-test` runs the `mcp/tests` unittest suite: protocol, tools, guardrails, HTTP auth, the stdio proxy,
-and malformed-input handling. Each test uses its own
+malformed-input handling and the QMK codec cases in `spec/qmk_golden.json` (shared with the C# and Swift tests). Each test uses its own
 temporary `KEYSIGHT_CONFIG_DIR` and a closed proxy port, so it never touches your real config or a running app.
 The suite ships with the repository; a copy of `keysight_mcp.py` on its own reports that the tests are missing.
 
