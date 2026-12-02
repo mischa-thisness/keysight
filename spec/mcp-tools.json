@@ -1,0 +1,401 @@
+{
+  "$comment": "Source of truth for the MCP tools of all three KeySight servers (mcp/keysight_mcp.py, KeySightWin, KeySight.app). Edit here, then run python3 spec/generate.py. tests/conformance checks every server against it.",
+  "tools": [
+    {
+      "name": "keysight_status",
+      "title": "Get KeySight Live Status",
+      "description": "Inspect active app/window, overlay visibility, catalog stats, live parsers, SM-2 trainer summary, Keychron status, and MCP state.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "include_sources": {
+            "type": "boolean"
+          }
+        }
+      },
+      "annotations": {
+        "title": "Get KeySight Live Status",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "keysight_search_shortcuts",
+      "title": "Search Keyboard Shortcuts",
+      "description": "Search shortcuts across apps, categories, chord/key combos, or natural-language action queries.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "app": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string"
+          },
+          "keys": {
+            "type": "string"
+          },
+          "global_only": {
+            "type": "boolean"
+          },
+          "essential_only": {
+            "type": "boolean"
+          },
+          "include_disabled": {
+            "type": "boolean"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200
+          }
+        }
+      },
+      "annotations": {
+        "title": "Search Keyboard Shortcuts",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "keysight_list_apps",
+      "title": "List Indexed Applications & Layers",
+      "description": "List all indexed application profiles, global layers, running state, and shortcut counts.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "include_global_layers": {
+            "type": "boolean"
+          },
+          "running_only": {
+            "type": "boolean"
+          }
+        }
+      },
+      "annotations": {
+        "title": "List Indexed Applications & Layers",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "keysight_audit_conflicts",
+      "title": "Audit Shortcut Conflicts & Occupancy",
+      "description": "Detect duplicate/conflicting global & per-app bindings, shadowed combos, and missing ergonomic defaults.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "app": {
+            "type": "string"
+          },
+          "conflicts_only": {
+            "type": "boolean"
+          },
+          "include_ergonomic_suggestions": {
+            "type": "boolean"
+          }
+        }
+      },
+      "annotations": {
+        "title": "Audit Shortcut Conflicts & Occupancy",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "keysight_overlay",
+      "title": "Control Live HUD Overlay",
+      "description": "Show, hide, toggle, or filter the live KeySight HUD overlay, Spatial X-Ray badges, or Pinned Practice Strip.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "show",
+              "hide",
+              "toggle",
+              "filter",
+              "xray",
+              "strip"
+            ]
+          },
+          "app": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "active_app",
+              "active_plus",
+              "global_only",
+              "live_menus",
+              "all_apps",
+              "practicing",
+              "missed",
+              "audit_conflicts"
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "annotations": {
+        "title": "Control Live HUD Overlay",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "keysight_custom_shortcuts",
+      "title": "Manage Custom User Shortcuts",
+      "description": "List, upsert, delete, import, or export custom user shortcuts in ~/.config/keysight/custom_shortcuts.json.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "list",
+              "upsert",
+              "delete",
+              "import",
+              "export"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "app_id": {
+            "type": "string"
+          },
+          "app_name": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "tokens": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "keys": {
+            "type": "string"
+          },
+          "is_global": {
+            "type": "boolean"
+          },
+          "keywords": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "shortcuts": {
+            "type": "array"
+          },
+          "merge": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "annotations": {
+        "title": "Manage Custom User Shortcuts",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "keysight_trainer",
+      "title": "Interactive SM-2 Spaced-Repetition Trainer",
+      "description": "Inspect mastery stats, draw highest-priority due card, submit recall answers, or reset SM-2 deck progress.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "stats",
+              "next_card",
+              "submit_answer",
+              "reset_deck"
+            ]
+          },
+          "app": {
+            "type": "string"
+          },
+          "shortcut_id": {
+            "type": "string"
+          },
+          "answer": {
+            "type": "string"
+          },
+          "correct": {
+            "type": "boolean"
+          },
+          "quality": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 5
+          },
+          "reaction_ms": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "annotations": {
+        "title": "Interactive SM-2 Spaced-Repetition Trainer",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "keysight_keychron",
+      "title": "Keychron Q12 HE / QMK/VIA Layer Studio",
+      "description": "Inspect live/saved Keychron QMK/VIA layers, update layer or rotary encoder bindings (allowlisted keycodes only; EEPROM flashing needs the user-set agent_allow_hardware_flash opt-in plus an on-screen confirmation for every flash), and export cross-OS JSON profiles.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "status",
+              "list_layers",
+              "set_layer_binding",
+              "export_profile"
+            ]
+          },
+          "layer": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 7
+          },
+          "row": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 5
+          },
+          "col": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18
+          },
+          "key": {
+            "type": "string"
+          },
+          "keycode": {
+            "type": "string"
+          },
+          "encoder_direction": {
+            "type": "string",
+            "enum": [
+              "cw",
+              "ccw"
+            ]
+          },
+          "flash_eeprom": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "annotations": {
+        "title": "Keychron Q12 HE / QMK/VIA Layer Studio",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "keysight_config",
+      "title": "Get or Update KeySight Configuration",
+      "description": "Read ~/.config/keysight/config.json (secrets redacted) or update display preferences (hotkey, theme, overlay_opacity, peek/echo toggles). The agent_* safety keys are read-only here; only the user can change them, by editing config.json.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "get",
+              "set"
+            ]
+          },
+          "values": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "annotations": {
+        "title": "Get or Update KeySight Configuration",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "keysight_reload",
+      "title": "Reload Live Config Parsers & Custom Shortcuts",
+      "description": "Immediately rescan live OS/app configuration files, custom shortcuts, Keychron EEPROM, and active app UI menus.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "include_keychron": {
+            "type": "boolean"
+          },
+          "include_live_menus": {
+            "type": "boolean"
+          }
+        }
+      },
+      "annotations": {
+        "title": "Reload Live Config Parsers & Custom Shortcuts",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    }
+  ]
+}

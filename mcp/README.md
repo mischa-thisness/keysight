@@ -50,6 +50,9 @@ Cross-platform Python 3.9+ stdlib (zero pip installs):
   }
 }
 ```
+`keysight_mcp.py` reads its tool, resource, prompt and config definitions from the repository's `spec/` folder at
+start-up, so run it from a checkout. To use the script elsewhere, copy `spec/` next to it (`<dir>/keysight_mcp.py`
+plus `<dir>/spec/`); without it the script exits with an error naming the missing files.
 Windows native (zero Python required):
 ```json
 {
@@ -85,6 +88,29 @@ python3 -m unittest discover -s mcp/tests -v
 malformed-input handling and the QMK codec cases in `spec/qmk_golden.json` (shared with the C# and Swift tests). Each test uses its own
 temporary `KEYSIGHT_CONFIG_DIR` and a closed proxy port, so it never touches your real config or a running app.
 The suite ships with the repository; a copy of `keysight_mcp.py` on its own reports that the tests are missing.
+It includes `test_conformance.py`, which runs the shared corpus in `tests/conformance/` against the engine, the stdio
+process and the HTTP server (see [Shared spec & conformance](#shared-spec--conformance)).
+
+### Shared spec & conformance
+
+`spec/` is the single source for what every KeySight server exposes: `mcp-tools.json` (tool names, input schemas,
+annotations, descriptions), `resources.json`, `prompts.json`, `server.json` (version, MCP protocol versions,
+instructions) and `config.schema.json` (every `config.json` key with its type and default; the `readOnly` keys are the
+user-only `agent_*` guardrails). `mcp/keysight_mcp.py` reads these files, KeySightWin embeds them as resources and
+KeySight.app compiles in `KeySightSpec.generated.swift`, which `python3 spec/generate.py` regenerates
+(`--check` fails when it is stale). `config/config.example.json` must list the same defaults.
+
+`tests/conformance/conformance.py` sends the JSON-RPC corpus in `tests/conformance/cases.json` to a running server
+and checks each answer against `spec/`. Give the server a throwaway `KEYSIGHT_CONFIG_DIR`, because the corpus writes
+`config.json` (every writable key set to its default value):
+
+```bash
+# stdio (KEYSIGHT_MCP_PORT set to a port nothing listens on keeps the stdio server from forwarding to a running app)
+KEYSIGHT_CONFIG_DIR="$(mktemp -d)" KEYSIGHT_MCP_PORT=<free-port> python3 tests/conformance/conformance.py --stdio python3 mcp/keysight_mcp.py
+# Streamable HTTP (token from the environment, never the command line)
+KEYSIGHT_MCP_TOKEN=<token> python3 tests/conformance/conformance.py --http http://127.0.0.1:<port>/mcp
+```
+CI runs it against the Python server, `KeySightWin.exe --mcp`, the live KeySightWin server and the live KeySight.app server.
 
 ---
 

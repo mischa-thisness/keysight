@@ -1,0 +1,132 @@
+{
+  "$comment": "Conformance corpus for every KeySight MCP server (mcp/keysight_mcp.py, KeySightWin, KeySight.app). Each case is one JSON-RPC request and the shape its response must have. Paths in 'expect' are dotted ('result.tools', 'result.messages.0.role'). A value is either a literal or a matcher: {\"$spec\": ref} equals that spec value, {\"$spec_set\": ref, \"key\": k} equals that spec list ignoring order, {\"$type\": t}, {\"$has_keys\": ref}, {\"$lacks_keys\": ref}, {\"$contains_all\": ref}. In a request, {\"$spec\": ref} is replaced by that spec value. 'for_each': ref runs the case once per item, with \"$item\" replaced by it. See tests/conformance/conformance.py for the refs.",
+  "cases": [
+    {
+      "name": "initialize negotiates each supported protocol version",
+      "for_each": "server.protocolVersions",
+      "request": {"method": "initialize", "params": {"protocolVersion": "$item"}},
+      "expect": {
+        "result.protocolVersion": "$item",
+        "result.serverInfo.name": {"$spec": "server.name"},
+        "result.serverInfo.version": {"$spec": "server.version"},
+        "result.capabilities.tools": {"$type": "object"},
+        "result.capabilities.resources": {"$type": "object"},
+        "result.capabilities.prompts": {"$type": "object"}
+      }
+    },
+    {
+      "name": "initialize falls back for an unknown protocol version",
+      "request": {"method": "initialize", "params": {"protocolVersion": "1999-01-01"}},
+      "expect": {"result.protocolVersion": {"$spec": "server.fallbackProtocolVersion"}}
+    },
+    {
+      "name": "ping",
+      "request": {"method": "ping"},
+      "expect": {"result": {}}
+    },
+    {
+      "name": "tools/list matches spec/mcp-tools.json",
+      "request": {"method": "tools/list"},
+      "expect": {"result.tools": {"$spec_set": "tools", "key": "name"}}
+    },
+    {
+      "name": "resources/list matches spec/resources.json",
+      "request": {"method": "resources/list"},
+      "expect": {"result.resources": {"$spec_set": "resources", "key": "uri"}}
+    },
+    {
+      "name": "prompts/list matches spec/prompts.json",
+      "request": {"method": "prompts/list"},
+      "expect": {"result.prompts": {"$spec_set": "prompts", "key": "name"}}
+    },
+    {
+      "name": "resources/read answers every spec resource",
+      "for_each": "resources.uris",
+      "request": {"method": "resources/read", "params": {"uri": "$item"}},
+      "expect": {
+        "result.contents.0.uri": "$item",
+        "result.contents.0.mimeType": "application/json",
+        "result.contents.0.text": {"$type": "string"}
+      }
+    },
+    {
+      "name": "resources/read rejects an unknown URI",
+      "request": {"method": "resources/read", "params": {"uri": "keysight://no-such-resource"}},
+      "expect": {"error.code": -32602}
+    },
+    {
+      "name": "prompts/get answers every spec prompt",
+      "for_each": "prompts.names",
+      "request": {"method": "prompts/get", "params": {"name": "$item", "arguments": {}}},
+      "expect": {
+        "result.messages.0.role": "user",
+        "result.messages.0.content.type": "text",
+        "result.messages.0.content.text": {"$type": "string"}
+      }
+    },
+    {
+      "name": "prompts/get rejects an unknown prompt",
+      "request": {"method": "prompts/get", "params": {"name": "no-such-prompt"}},
+      "expect": {"error.code": -32602}
+    },
+    {
+      "name": "unknown method is -32601",
+      "request": {"method": "no/such/method"},
+      "expect": {"error.code": -32601}
+    },
+    {
+      "name": "tools/call rejects non-object arguments",
+      "request": {"method": "tools/call", "params": {"name": "keysight_status", "arguments": []}},
+      "expect": {"error.code": -32602}
+    },
+    {
+      "name": "tools/call of an unknown tool is a tool error",
+      "request": {"method": "tools/call", "params": {"name": "keysight_no_such_tool", "arguments": {}}},
+      "expect": {"result.isError": true, "result.structuredContent.error": "unknown_tool"}
+    },
+    {
+      "name": "keysight_status answers",
+      "request": {"method": "tools/call", "params": {"name": "keysight_status", "arguments": {"include_sources": false}}},
+      "expect": {
+        "result.isError": false,
+        "result.content.0.type": "text",
+        "result.structuredContent.version": {"$spec": "server.version"}
+      }
+    },
+    {
+      "name": "keysight_search_shortcuts answers",
+      "request": {"method": "tools/call", "params": {"name": "keysight_search_shortcuts", "arguments": {"query": "copy", "limit": 5}}},
+      "expect": {"result.isError": false}
+    },
+    {
+      "name": "keysight_list_apps answers",
+      "request": {"method": "tools/call", "params": {"name": "keysight_list_apps", "arguments": {}}},
+      "expect": {"result.isError": false}
+    },
+    {
+      "name": "keysight_config get returns every spec config key",
+      "request": {"method": "tools/call", "params": {"name": "keysight_config", "arguments": {"action": "get"}}},
+      "expect": {
+        "result.isError": false,
+        "result.structuredContent.config": {"$has_keys": "config.keys"}
+      }
+    },
+    {
+      "name": "keysight_config set rejects every read-only (agent_*) key",
+      "request": {"method": "tools/call", "params": {"name": "keysight_config", "arguments": {"action": "set", "values": {"$spec": "config.readOnlyDefaults"}}}},
+      "expect": {
+        "result.structuredContent.rejected": {"$contains_all": "config.readOnlyKeys"},
+        "result.structuredContent.applied": {"$lacks_keys": "config.readOnlyKeys"}
+      }
+    },
+    {
+      "name": "keysight_config set accepts every writable key (set to its default)",
+      "request": {"method": "tools/call", "params": {"name": "keysight_config", "arguments": {"action": "set", "values": {"$spec": "config.writableDefaults"}}}},
+      "expect": {
+        "result.isError": false,
+        "result.structuredContent.applied": {"$has_keys": "config.writableKeys"},
+        "result.structuredContent.rejected": []
+      }
+    }
+  ]
+}

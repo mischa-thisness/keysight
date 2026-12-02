@@ -42,15 +42,44 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-SERVER_VERSION = "1.2.0"
 DEFAULT_PORT = 18430
-SUPPORTED_PROTOCOLS = {
-    "2024-11-05",
-    "2025-03-26",
-    "2025-06-18",
-    "2025-11-25",
-    "2026-01-26",
-}
+
+
+# ---------------------------------------------------------------------------
+# Shared spec (spec/*.json): tools, resources, prompts, config keys and defaults, server version and
+# protocols. The same files are embedded in KeySightWin and KeySight.app; tests/conformance checks all three.
+# ---------------------------------------------------------------------------
+
+SPEC_FILES = ("server.json", "mcp-tools.json", "resources.json", "prompts.json", "config.schema.json")
+
+
+def find_spec_dir() -> Path:
+    """spec/ next to this script, or one level up (the repository layout: mcp/keysight_mcp.py + spec/)."""
+    here = Path(__file__).resolve().parent
+    for cand in (here / "spec", here.parent / "spec"):
+        if all((cand / f).is_file() for f in SPEC_FILES):
+            return cand
+    raise SystemExit(
+        f"ERROR: KeySight spec files ({', '.join(SPEC_FILES)}) not found in {here / 'spec'} or {here.parent / 'spec'}. "
+        "Run keysight_mcp.py from a checkout, or copy the repository's spec/ folder next to it."
+    )
+
+
+SPEC_DIR = find_spec_dir()
+
+
+def load_spec(name: str) -> Any:
+    return json.loads((SPEC_DIR / name).read_text(encoding="utf-8"))
+
+
+SERVER_SPEC: Dict[str, Any] = load_spec("server.json")
+SERVER_VERSION: str = str(SERVER_SPEC["version"])
+SUPPORTED_PROTOCOLS = frozenset(SERVER_SPEC["protocolVersions"])
+FALLBACK_PROTOCOL: str = str(SERVER_SPEC["fallbackProtocolVersion"])
+CONFIG_SCHEMA: Dict[str, Any] = load_spec("config.schema.json")
+TOOLS_SPEC: List[Dict[str, Any]] = load_spec("mcp-tools.json")["tools"]
+RESOURCES_SPEC: List[Dict[str, Any]] = load_spec("resources.json")["resources"]
+PROMPTS_SPEC: List[Dict[str, Any]] = load_spec("prompts.json")["prompts"]
 
 LAYER_NAMES = [
     "L0: Mac Base",
@@ -106,7 +135,7 @@ AGENT_GUARDED_CONFIG_PREFIX = "agent_"
 
 def is_agent_writable_config_key(key: str) -> bool:
     k = str(key).lower()
-    return k in DEFAULT_CONFIG and not k.startswith(AGENT_GUARDED_CONFIG_PREFIX)
+    return k in AGENT_WRITABLE_CONFIG_KEYS and not k.startswith(AGENT_GUARDED_CONFIG_PREFIX)
 
 
 def is_agent_safe_keycode(code: int) -> bool:
@@ -156,33 +185,10 @@ def token_matches(presented: str, accepted: List[str]) -> bool:
     return ok
 
 
-DEFAULT_CONFIG: Dict[str, Any] = {
-    "hotkey_toggle_hud": "Ctrl+Alt+Win+/",
-    "hotkey_toggle_hud_macos": "Ctrl+Opt+Cmd+/",
-    "theme": "obsidian",
-    "overlay_opacity": 0.94,
-    "default_scope": "ActivePlus",
-    "hold_left_ctrl_peek_enabled": True,
-    "hold_left_ctrl_delay": 0.55,
-    "hold_left_alt_peek_enabled": True,
-    "hold_left_alt_delay": 0.65,
-    "hold_left_cmd_peek_enabled": True,
-    "hold_left_cmd_delay": 0.55,
-    "hold_left_opt_peek_enabled": True,
-    "hold_left_opt_delay": 0.65,
-    "live_modifier_ribbon_enabled": True,
-    "mouse_to_shortcut_coach_enabled": True,
-    "keystroke_echo_enabled": True,
-    "keystroke_echo_only_known_shortcuts": True,
-    "hide_mastered_in_hud": False,
-    "only_essentials_in_peek": False,
-    "auto_master_after_uses": 5,
-    "agent_mcp_enabled": True,
-    "agent_mcp_port": DEFAULT_PORT,
-    "agent_allow_remote": False,
-    "agent_remote_token": "",
-    "agent_allow_hardware_flash": False,
-}
+# Every config.json key with its default (spec/config.schema.json). The readOnly keys are the agent_*
+# guardrails; every other key may be changed through keysight_config(action="set").
+DEFAULT_CONFIG: Dict[str, Any] = {k: v["default"] for k, v in CONFIG_SCHEMA["properties"].items()}
+AGENT_WRITABLE_CONFIG_KEYS = frozenset(k for k, v in CONFIG_SCHEMA["properties"].items() if not v.get("readOnly"))
 
 # Built-in portable curated catalog for standalone/headless mode (when GUI app is not running)
 CURATED_PROFILES: List[Dict[str, Any]] = [
@@ -828,119 +834,8 @@ class KeySightStore:
 
 
 # ---------------------------------------------------------------------------
-# MCP Tools / Resources / Prompts Spec (Exact 1:1 Parity with C# & Swift)
+# MCP tools, resources and prompts: TOOLS_SPEC, RESOURCES_SPEC and PROMPTS_SPEC come from spec/ (see top).
 # ---------------------------------------------------------------------------
-
-def _tool(name: str, title: str, desc: str, props: Dict[str, Any], required: Optional[List[str]] = None,
-          read_only: bool = False, idempotent: bool = True) -> Dict[str, Any]:
-    schema: Dict[str, Any] = {"type": "object", "properties": props}
-    if required:
-        schema["required"] = required
-    return {
-        "name": name,
-        "title": title,
-        "description": desc,
-        "inputSchema": schema,
-        "annotations": {
-            "title": title,
-            "readOnlyHint": read_only,
-            "destructiveHint": False,
-            "idempotentHint": idempotent,
-            "openWorldHint": False,
-        },
-    }
-
-
-TOOLS_SPEC: List[Dict[str, Any]] = [
-    _tool("keysight_status", "Get KeySight Live Status",
-          "Inspect active app/window, overlay visibility, catalog stats, live parsers, SM-2 trainer summary, Keychron status, and MCP state.",
-          {"include_sources": {"type": "boolean"}}, read_only=True),
-    _tool("keysight_search_shortcuts", "Search Keyboard Shortcuts",
-          "Search shortcuts across apps, categories, chord/key combos, or natural-language action queries.",
-          {
-              "query": {"type": "string"},
-              "app": {"type": "string"},
-              "category": {"type": "string"},
-              "keys": {"type": "string"},
-              "global_only": {"type": "boolean"},
-              "essential_only": {"type": "boolean"},
-              "include_disabled": {"type": "boolean"},
-              "limit": {"type": "integer", "minimum": 1, "maximum": 200},
-          }, read_only=True),
-    _tool("keysight_list_apps", "List Indexed Applications & Layers",
-          "List all indexed application profiles, global layers, running state, and shortcut counts.",
-          {"include_global_layers": {"type": "boolean"}, "running_only": {"type": "boolean"}}, read_only=True),
-    _tool("keysight_audit_conflicts", "Audit Shortcut Conflicts & Occupancy",
-          "Detect duplicate/conflicting global & per-app bindings, shadowed combos, and missing ergonomic defaults.",
-          {"app": {"type": "string"}, "conflicts_only": {"type": "boolean"}, "include_ergonomic_suggestions": {"type": "boolean"}}, read_only=True),
-    _tool("keysight_overlay", "Control Live HUD Overlay",
-          "Show, hide, toggle, or filter the live KeySight HUD overlay, Spatial X-Ray badges, or Pinned Practice Strip.",
-          {
-              "action": {"type": "string", "enum": ["show", "hide", "toggle", "filter", "xray", "strip"]},
-              "app": {"type": "string"},
-              "query": {"type": "string"},
-              "scope": {"type": "string", "enum": ["active_app", "active_plus", "global_only", "live_menus", "all_apps", "practicing", "missed", "audit_conflicts"]},
-          }, required=["action"], idempotent=False),
-    _tool("keysight_custom_shortcuts", "Manage Custom User Shortcuts",
-          "List, upsert, delete, import, or export custom user shortcuts in ~/.config/keysight/custom_shortcuts.json.",
-          {
-              "action": {"type": "string", "enum": ["list", "upsert", "delete", "import", "export"]},
-              "id": {"type": "string"},
-              "app_id": {"type": "string"},
-              "app_name": {"type": "string"},
-              "category": {"type": "string"},
-              "title": {"type": "string"},
-              "description": {"type": "string"},
-              "tokens": {"type": "array", "items": {"type": "string"}},
-              "keys": {"type": "string"},
-              "is_global": {"type": "boolean"},
-              "keywords": {"type": "array", "items": {"type": "string"}},
-              "shortcuts": {"type": "array"},
-              "merge": {"type": "boolean"},
-          }, required=["action"], idempotent=False),
-    _tool("keysight_trainer", "Interactive SM-2 Spaced-Repetition Trainer",
-          "Inspect mastery stats, draw highest-priority due card, submit recall answers, or reset SM-2 deck progress.",
-          {
-              "action": {"type": "string", "enum": ["stats", "next_card", "submit_answer", "reset_deck"]},
-              "app": {"type": "string"},
-              "shortcut_id": {"type": "string"},
-              "answer": {"type": "string"},
-              "correct": {"type": "boolean"},
-              "quality": {"type": "integer", "minimum": 0, "maximum": 5},
-              "reaction_ms": {"type": "number"},
-          }, required=["action"], idempotent=False),
-    _tool("keysight_keychron", "Keychron Q12 HE / QMK/VIA Layer Studio",
-          "Inspect live/saved Keychron QMK/VIA layers, update layer or rotary encoder bindings (allowlisted keycodes only; EEPROM flashing needs the user-set agent_allow_hardware_flash opt-in plus an on-screen confirmation for every flash), and export cross-OS JSON profiles.",
-          {
-              "action": {"type": "string", "enum": ["status", "list_layers", "set_layer_binding", "export_profile"]},
-              "layer": {"type": "integer", "minimum": 0, "maximum": 7},
-              "row": {"type": "integer", "minimum": 0, "maximum": 5},
-              "col": {"type": "integer", "minimum": 0, "maximum": 18},
-              "key": {"type": "string"},
-              "keycode": {"type": "string"},
-              "encoder_direction": {"type": "string", "enum": ["cw", "ccw"]},
-              "flash_eeprom": {"type": "boolean"},
-          }, required=["action"], idempotent=False),
-    _tool("keysight_config", "Get or Update KeySight Configuration",
-          "Read ~/.config/keysight/config.json (secrets redacted) or update display preferences (hotkey, theme, overlay_opacity, peek/echo toggles). The agent_* safety keys are read-only here; only the user can change them, by editing config.json.",
-          {"action": {"type": "string", "enum": ["get", "set"]}, "values": {"type": "object"}}, required=["action"]),
-    _tool("keysight_reload", "Reload Live Config Parsers & Custom Shortcuts",
-          "Immediately reload live config parsers and custom shortcuts.",
-          {"include_keychron": {"type": "boolean"}, "include_live_menus": {"type": "boolean"}}),
-]
-
-RESOURCES_SPEC: List[Dict[str, Any]] = [
-    {"uri": "keysight://status", "name": "KeySight Live Status", "mimeType": "application/json"},
-    {"uri": "keysight://shortcuts", "name": "Indexed Shortcuts Catalog", "mimeType": "application/json"},
-    {"uri": "keysight://conflicts", "name": "Shortcut Conflict Audit", "mimeType": "application/json"},
-    {"uri": "keysight://config", "name": "Sanitized KeySight Configuration", "mimeType": "application/json"},
-]
-
-PROMPTS_SPEC: List[Dict[str, Any]] = [
-    {"name": "audit-my-shortcuts", "description": "Audit live shortcut conflicts and propose zero-conflict ergonomic fixes."},
-    {"name": "learn-app-shortcuts", "description": "Run an interactive SM-2 spaced-repetition shortcut drill session.", "arguments": [{"name": "app", "required": False}]},
-    {"name": "design-ergonomic-keymap", "description": "Design a conflict-free Keychron Q12 HE / QMK/VIA layer layout.", "arguments": [{"name": "workflow", "required": False}]},
-]
 
 
 class KeySightMcpEngine:
@@ -1612,26 +1507,23 @@ class KeySightMcpEngine:
 
     def _dispatch_jsonrpc(self, rid: Any, method: str, params: Dict[str, Any]) -> Dict[str, Any]:
         if method == "initialize":
-            ver = str(params.get("protocolVersion", "2025-11-25"))
+            ver = str(params.get("protocolVersion", FALLBACK_PROTOCOL))
             return {
                 "jsonrpc": "2.0",
                 "id": rid,
                 "result": {
-                    "protocolVersion": ver if ver in SUPPORTED_PROTOCOLS else "2025-11-25",
+                    "protocolVersion": ver if ver in SUPPORTED_PROTOCOLS else FALLBACK_PROTOCOL,
                     "capabilities": {
                         "tools": {"listChanged": False},
                         "resources": {"subscribe": False, "listChanged": False},
                         "prompts": {"listChanged": False},
                     },
                     "serverInfo": {
-                        "name": "keysight",
-                        "title": "KeySight — Shortcut Overlay, Auditor, Trainer & Keychron QMK/VIA Studio",
+                        "name": SERVER_SPEC["name"],
+                        "title": SERVER_SPEC["title"],
                         "version": SERVER_VERSION,
                     },
-                    "instructions": (
-                        "Controls KeySight shortcut overlay, searches curated + live + custom shortcuts, "
-                        "audits conflicts, runs SM-2 spaced-repetition drills, and configures Keychron Q12 HE QMK/VIA layers."
-                    ),
+                    "instructions": SERVER_SPEC["instructions"],
                 },
             }
         if method == "ping":

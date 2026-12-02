@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:keysight:spec:config",
+  "$comment": "Source of truth for ~/.config/keysight/config.json in all three KeySight servers: every key, its type and its default. Keys marked readOnly are the agent_* guardrails: keysight_config(action=\"set\") never changes them, only the user can, by editing config.json. Every other key is writable through the agent API. Edit here, then run python3 spec/generate.py; config/config.example.json must list the same defaults.",
+  "title": "KeySight config.json",
+  "type": "object",
+  "properties": {
+    "hotkey_toggle_hud": {
+      "type": "string",
+      "default": "Ctrl+Alt+Win+/",
+      "description": "Global hotkey that toggles the HUD on Windows."
+    },
+    "hotkey_toggle_hud_macos": {
+      "type": "string",
+      "default": "Ctrl+Opt+Cmd+/",
+      "description": "Global hotkey that toggles the HUD on macOS."
+    },
+    "theme": {
+      "type": "string",
+      "default": "obsidian",
+      "description": "HUD color theme."
+    },
+    "overlay_opacity": {
+      "type": "number",
+      "minimum": 0.4,
+      "maximum": 1.0,
+      "default": 0.94,
+      "description": "HUD opacity."
+    },
+    "default_scope": {
+      "type": "string",
+      "enum": ["ActiveApp", "ActivePlus", "GlobalOnly", "LiveMenus", "AllApps", "Practicing", "Missed", "AuditConflicts"],
+      "default": "ActivePlus",
+      "description": "Scope the HUD opens with. The same names on every platform."
+    },
+    "hold_left_ctrl_peek_enabled": {
+      "type": "boolean",
+      "default": true,
+      "description": "Windows: holding Left Ctrl peeks at the HUD."
+    },
+    "hold_left_ctrl_delay": {
+      "type": "number",
+      "default": 0.55,
+      "description": "Windows: seconds Left Ctrl must be held before the peek."
+    },
+    "hold_left_alt_peek_enabled": {
+      "type": "boolean",
+      "default": true,
+      "description": "Windows: holding Left Alt peeks at the HUD."
+    },
+    "hold_left_alt_delay": {
+      "type": "number",
+      "default": 0.65,
+      "description": "Windows: seconds Left Alt must be held before the peek."
+    },
+    "hold_left_cmd_peek_enabled": {
+      "type": "boolean",
+      "default": true,
+      "description": "macOS: holding Left Command peeks at the HUD."
+    },
+    "hold_left_cmd_delay": {
+      "type": "number",
+      "default": 0.55,
+      "description": "macOS: seconds Left Command must be held before the peek."
+    },
+    "hold_left_opt_peek_enabled": {
+      "type": "boolean",
+      "default": true,
+      "description": "macOS: holding Left Option peeks at the HUD."
+    },
+    "hold_left_opt_delay": {
+      "type": "number",
+      "default": 0.65,
+      "description": "macOS: seconds Left Option must be held before the peek."
+    },
+    "live_modifier_ribbon_enabled": {
+      "type": "boolean",
+      "default": true,
+      "description": "Show the live modifier ribbon."
+    },
+    "mouse_to_shortcut_coach_enabled": {
+      "type": "boolean",
+      "default": true,
+      "description": "Suggest the shortcut when a menu item is clicked with the mouse."
+    },
+    "keystroke_echo_enabled": {
+      "type": "boolean",
+      "default": true,
+      "description": "Echo pressed shortcuts on screen."
+    },
+    "keystroke_echo_only_known_shortcuts": {
+      "type": "boolean",
+      "default": true,
+      "description": "Echo only chords that are known shortcuts."
+    },
+    "hide_mastered_in_hud": {
+      "type": "boolean",
+      "default": false,
+      "description": "Hide mastered shortcuts in the HUD."
+    },
+    "only_essentials_in_peek": {
+      "type": "boolean",
+      "default": false,
+      "description": "Show only essential shortcuts in the peek view."
+    },
+    "auto_master_after_uses": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 50,
+      "default": 5,
+      "description": "Live uses after which a shortcut counts as mastered."
+    },
+    "agent_mcp_enabled": {
+      "type": "boolean",
+      "default": true,
+      "readOnly": true,
+      "description": "Kill switch for the local agent API (MCP, REST, SSE)."
+    },
+    "agent_mcp_port": {
+      "type": "integer",
+      "minimum": 1024,
+      "maximum": 65535,
+      "default": 18430,
+      "readOnly": true,
+      "description": "Loopback port of the agent API."
+    },
+    "agent_allow_remote": {
+      "type": "boolean",
+      "default": false,
+      "readOnly": true,
+      "description": "Allow non-loopback callers (needs agent_remote_token)."
+    },
+    "agent_remote_token": {
+      "type": "string",
+      "default": "",
+      "readOnly": true,
+      "description": "Bearer token for remote callers. Redacted in every API response."
+    },
+    "agent_allow_hardware_flash": {
+      "type": "boolean",
+      "default": false,
+      "readOnly": true,
+      "description": "Let agents request Keychron EEPROM flashes (each one still needs an on-screen confirmation)."
+    }
+  },
+  "additionalProperties": true
+}

@@ -1,0 +1,15 @@
+{
+  "$comment": "Server identity and MCP protocol versions shared by all three KeySight servers. Edit here, then run python3 spec/generate.py.",
+  "name": "keysight",
+  "title": "KeySight — Shortcut Overlay, Auditor, Trainer & Keychron QMK/VIA Studio",
+  "version": "1.2.0",
+  "protocolVersions": [
+    "2024-11-05",
+    "2025-03-26",
+    "2025-06-18",
+    "2025-11-25",
+    "2026-01-26"
+  ],
+  "fallbackProtocolVersion": "2025-11-25",
+  "instructions": "Controls the KeySight shortcut HUD overlay, searches curated + live-synced + custom keyboard shortcuts, audits cross-layer conflicts, runs SM-2 spaced-repetition shortcut drills, manages ~/.config/keysight/ custom shortcuts & config, and inspects/configures Keychron Q12 HE QMK/VIA layers. Call keysight_status first if state is unknown."
+}

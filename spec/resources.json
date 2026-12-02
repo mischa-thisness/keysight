@@ -1,0 +1,29 @@
+{
+  "$comment": "Source of truth for the MCP resources of all three KeySight servers. Edit here, then run python3 spec/generate.py.",
+  "resources": [
+    {
+      "uri": "keysight://status",
+      "name": "KeySight Live Status",
+      "description": "Active app, overlay state, catalog counts, trainer metrics, and MCP status.",
+      "mimeType": "application/json"
+    },
+    {
+      "uri": "keysight://shortcuts",
+      "name": "Indexed Shortcuts Catalog",
+      "description": "Complete curated, live-synced, Keychron, and custom shortcut catalog.",
+      "mimeType": "application/json"
+    },
+    {
+      "uri": "keysight://conflicts",
+      "name": "Shortcut Conflict Audit",
+      "description": "Cross-layer global and per-app chord conflicts.",
+      "mimeType": "application/json"
+    },
+    {
+      "uri": "keysight://config",
+      "name": "Sanitized KeySight Configuration",
+      "description": "Current ~/.config/keysight/config.json with tokens redacted.",
+      "mimeType": "application/json"
+    }
+  ]
+}

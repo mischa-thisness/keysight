@@ -1,0 +1,31 @@
+{
+  "$comment": "Source of truth for the MCP prompts (prompts/list) of all three KeySight servers. Edit here, then run python3 spec/generate.py.",
+  "prompts": [
+    {
+      "name": "audit-my-shortcuts",
+      "description": "Audit live shortcut conflicts and propose zero-conflict ergonomic fixes."
+    },
+    {
+      "name": "learn-app-shortcuts",
+      "description": "Run an interactive SM-2 spaced-repetition shortcut drill session.",
+      "arguments": [
+        {
+          "name": "app",
+          "description": "Target app name or ID (optional)",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "design-ergonomic-keymap",
+      "description": "Design a conflict-free Keychron Q12 HE / QMK/VIA layer layout.",
+      "arguments": [
+        {
+          "name": "workflow",
+          "description": "Primary workflow (e.g. coding, writing, AI, video)",
+          "required": false
+        }
+      ]
+    }
+  ]
+}
