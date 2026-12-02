@@ -152,9 +152,8 @@ public sealed class KeySightController : IDisposable
             {
                 _dispatcher.BeginInvoke(() =>
                 {
+                    // Config files never change what UI Automation scrapes from app menus, so the UIA cache stays.
                     RebuildCatalog(includeWin32Probes: false);
-                    UiaScraper.InvalidateCache();
-                    RefreshLiveMenusForActiveApp(force: true);
                     LastLiveSyncEvent = $"Live synced {src}";
                     NotifyChanged();
                 });

@@ -12,6 +12,8 @@ public final class LiveConfigParser: Sendable {
         public var auditEntries: [HotkeyAuditEntry] = []
         public var spacemanRulesSummary: String = ""
         public var syncedSources: [String] = []
+        /// Preference plists that contained NSUserKeyEquivalents in this scan (watched individually for changes).
+        public var userKeyEquivalentFiles: [String] = []
     }
 
     public init() {}
@@ -631,6 +633,7 @@ public final class LiveConfigParser: Sendable {
                   let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
                   let equivs = dict["NSUserKeyEquivalents"] as? [String: String],
                   !equivs.isEmpty else { continue }
+            result.userKeyEquivalentFiles.append(file.path)
 
             let appProfile = CuratedCatalog.profile(forBundleID: domain)
             let appID = appProfile?.id ?? domain

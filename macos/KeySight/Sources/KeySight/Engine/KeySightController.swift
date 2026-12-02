@@ -113,7 +113,6 @@ public final class KeySightController: ObservableObject {
     private var workspaceObserver: NSObjectProtocol?
     private var launchObserver: NSObjectProtocol?
     private var terminateObserver: NSObjectProtocol?
-    private var configRefreshTimer: Timer?
     private var trustPollTimer: Timer?
 
     public init() {
@@ -124,13 +123,13 @@ public final class KeySightController: ObservableObject {
         if let savedScope = HUDScope(rawValue: loaded.settings.defaultScope) {
             self.hudScope = savedScope
         }
+        setupConfigFileWatcher()
         rebuildCatalog()
         refreshRunningApps()
         captureCurrentFrontmostApp()
         setupWorkspaceObserver()
         setupEventCallbacks()
         setupKeychronLiveSync()
-        setupConfigFileWatcher()
         syncSettingsToEventEngine()
         startTimers()
     }
@@ -164,6 +163,7 @@ public final class KeySightController: ObservableObject {
 
     public func rebuildCatalog() {
         let live = liveConfigParser.parseAll()
+        configWatcher?.setUserKeyEquivalentFiles(live.userKeyEquivalentFiles)
         var sources = live.syncedSources
         if keychronSnapshot != nil && !sources.contains("Keychron Q12 HE EEPROM") {
             sources.append("Keychron Q12 HE EEPROM")
@@ -357,8 +357,11 @@ public final class KeySightController: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.rebuildCatalog()
-                self.axMenuScraper.invalidateCache()
-                self.refreshLiveMenusForActiveApp(force: true)
+                // Only App Shortcuts (NSUserKeyEquivalents) change what the menu bar scraper sees.
+                if sourceLabel == ConfigFileWatcher.userKeyEquivalentsLabel {
+                    self.axMenuScraper.invalidateCache()
+                    self.refreshLiveMenusForActiveApp(force: true)
+                }
                 self.lastLiveSyncEvent = "Live synced \(sourceLabel)"
             }
         }
@@ -1351,12 +1354,8 @@ public final class KeySightController: ObservableObject {
                 }
             }
         }
-
-        configRefreshTimer = Timer.scheduledTimer(withTimeInterval: 90.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.rebuildCatalog()
-            }
-        }
+        // No periodic catalog rebuild: ConfigFileWatcher re-arms after atomic saves, picks up files and folders
+        // created after launch, and runs its own slow signature check that reports only real changes.
     }
 
     private func applyLaunchAtLogin(_ enabled: Bool) {

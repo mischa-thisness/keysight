@@ -210,6 +210,32 @@ public sealed class LiveConfigParser
             res.SyncedSources.Add("DeskPresence BLE");
     }
 
+    private static readonly (string Dir, string Key, string Prop, string Id, string Title, string Desc, bool Essential)[] PowerToysModuleSpecs =
+    {
+        ("FancyZones", "FancyZones", "fancyzones_editor_hotkey", "pt.fancyzones_editor", "FancyZones Layout Editor", "Opens PowerToys FancyZones zone layout editor.", true),
+        ("FancyZones", "FancyZones", "fancyzones_nextTab_hotkey", "pt.fancyzones_next_tab", "FancyZones Next Window in Zone", "Cycles to the next stacked window in the current FancyZones zone.", false),
+        ("FancyZones", "FancyZones", "fancyzones_prevTab_hotkey", "pt.fancyzones_prev_tab", "FancyZones Previous Window in Zone", "Cycles to the previous stacked window in the current FancyZones zone.", false),
+        ("FancyZones", "FancyZones", "fancyzones_monitorRotation_hotkey", "pt.fancyzones_rotate", "FancyZones Monitor Rotation", "Rotates layout across monitors in FancyZones.", false),
+        ("Peek", "Peek", "ActivationShortcut", "pt.peek", "PowerToys Peek (Quick Look)", "Instant Quick-Look file preview inside File Explorer.", true),
+        ("LightSwitch", "LightSwitch", "toggle-theme-hotkey", "pt.lightswitch", "Toggle Windows Light / Dark Theme", "PowerToys LightSwitch instant theme toggle.", true),
+        ("AlwaysOnTop", "AlwaysOnTop", "hotkey", "pt.always_on_top", "Pin Window Always On Top", "Pins the focused window above all other windows (PowerToys AlwaysOnTop).", false),
+        ("ColorPicker", "ColorPicker", "ActivationShortcut", "pt.color_picker", "PowerToys Color Picker", "Samples HEX/RGB color under cursor.", false),
+        ("TextExtractor", "TextExtractor", "ActivationShortcut", "pt.text_extractor", "PowerToys OCR Text Extractor", "Copies text from any screen region using OCR.", false),
+        ("AdvancedPaste", "AdvancedPaste", "advanced-paste-ui-hotkey", "pt.advanced_paste", "PowerToys Advanced Paste", "Paste clipboard as plain text, markdown, or JSON.", false),
+        ("Shortcut Guide", "Shortcut Guide", "open_shortcutguide", "pt.shortcut_guide", "PowerToys Shortcut Guide", "Built-in Windows key overlay (disabled in favor of KeySightWin).", false),
+        ("Workspaces", "Workspaces", "hotkey", "pt.workspaces", "PowerToys Workspaces Launcher", "Launches saved multi-app window arrangements.", false),
+    };
+
+    /// <summary>Every PowerToys file ParsePowerToys reads (watched individually by ConfigFileWatcher).</summary>
+    public static IReadOnlyList<string> PowerToysConfigFiles(string ptRoot)
+    {
+        var files = new List<string> { Path.Combine(ptRoot, "settings.json") };
+        foreach (var dir in PowerToysModuleSpecs.Select(s => s.Dir).Distinct(StringComparer.OrdinalIgnoreCase))
+            files.Add(Path.Combine(ptRoot, dir, "settings.json"));
+        files.Add(Path.Combine(ptRoot, "Keyboard Manager", "default.json"));
+        return files;
+    }
+
     private static void ParsePowerToys(LiveParseResult res)
     {
         string ptRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "PowerToys");
@@ -230,23 +256,7 @@ public sealed class LiveConfigParser
             res.SyncedSources.Add("PowerToys");
 
             // Check module hotkeys
-            var moduleSpecs = new (string Dir, string Key, string Prop, string Id, string Title, string Desc, bool Essential)[]
-            {
-                ("FancyZones", "FancyZones", "fancyzones_editor_hotkey", "pt.fancyzones_editor", "FancyZones Layout Editor", "Opens PowerToys FancyZones zone layout editor.", true),
-                ("FancyZones", "FancyZones", "fancyzones_nextTab_hotkey", "pt.fancyzones_next_tab", "FancyZones Next Window in Zone", "Cycles to the next stacked window in the current FancyZones zone.", false),
-                ("FancyZones", "FancyZones", "fancyzones_prevTab_hotkey", "pt.fancyzones_prev_tab", "FancyZones Previous Window in Zone", "Cycles to the previous stacked window in the current FancyZones zone.", false),
-                ("FancyZones", "FancyZones", "fancyzones_monitorRotation_hotkey", "pt.fancyzones_rotate", "FancyZones Monitor Rotation", "Rotates layout across monitors in FancyZones.", false),
-                ("Peek", "Peek", "ActivationShortcut", "pt.peek", "PowerToys Peek (Quick Look)", "Instant Quick-Look file preview inside File Explorer.", true),
-                ("LightSwitch", "LightSwitch", "toggle-theme-hotkey", "pt.lightswitch", "Toggle Windows Light / Dark Theme", "PowerToys LightSwitch instant theme toggle.", true),
-                ("AlwaysOnTop", "AlwaysOnTop", "hotkey", "pt.always_on_top", "Pin Window Always On Top", "Pins the focused window above all other windows (PowerToys AlwaysOnTop).", false),
-                ("ColorPicker", "ColorPicker", "ActivationShortcut", "pt.color_picker", "PowerToys Color Picker", "Samples HEX/RGB color under cursor.", false),
-                ("TextExtractor", "TextExtractor", "ActivationShortcut", "pt.text_extractor", "PowerToys OCR Text Extractor", "Copies text from any screen region using OCR.", false),
-                ("AdvancedPaste", "AdvancedPaste", "advanced-paste-ui-hotkey", "pt.advanced_paste", "PowerToys Advanced Paste", "Paste clipboard as plain text, markdown, or JSON.", false),
-                ("Shortcut Guide", "Shortcut Guide", "open_shortcutguide", "pt.shortcut_guide", "PowerToys Shortcut Guide", "Built-in Windows key overlay (disabled in favor of KeySightWin).", false),
-                ("Workspaces", "Workspaces", "hotkey", "pt.workspaces", "PowerToys Workspaces Launcher", "Launches saved multi-app window arrangements.", false),
-            };
-
-            foreach (var spec in moduleSpecs)
+            foreach (var spec in PowerToysModuleSpecs)
             {
                 bool isEnabled = enabledMap.TryGetValue(spec.Key, out bool en) && en;
                 string modFile = Path.Combine(ptRoot, spec.Dir, "settings.json");
