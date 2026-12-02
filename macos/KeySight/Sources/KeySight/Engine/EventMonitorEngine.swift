@@ -264,18 +264,24 @@ public final class EventMonitorEngine {
             mask |= (1 << CGEventType.leftMouseUp.rawValue)
         }
 
+        // The tap's run-loop source is added to the main run loop (below), so this C callback always runs on
+        // the main thread. Say so to the compiler with MainActor.assumeIsolated (which also traps if that ever
+        // stops being true) instead of touching main-actor state from a nonisolated context.
         let callback: CGEventTapCallBack = { _, type, event, refcon in
             guard let refcon else { return Unmanaged.passUnretained(event) }
             let engine = Unmanaged<EventMonitorEngine>.fromOpaque(refcon).takeUnretainedValue()
 
-            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                if let tap = engine.eventTap {
-                    CGEvent.tapEnable(tap: tap, enable: true)
+            var result: Unmanaged<CGEvent>? = Unmanaged.passUnretained(event)
+            MainActor.assumeIsolated {
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    if let tap = engine.eventTap {
+                        CGEvent.tapEnable(tap: tap, enable: true)
+                    }
+                    return
                 }
-                return Unmanaged.passUnretained(event)
+                result = engine.handleCGEvent(type: type, event: event)
             }
-
-            return engine.handleCGEvent(type: type, event: event)
+            return result
         }
 
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
