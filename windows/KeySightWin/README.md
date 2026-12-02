@@ -68,3 +68,14 @@ dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile
 .\publish\KeySightWin.exe --self-test
 Get-Content "$env:TEMP\keysightwin-selftest.json"
 ```
+
+## Install & Launch at Logon
+
+```powershell
+.\windows\build.ps1
+.\windows\install.ps1             # per-user: %LOCALAPPDATA%\Programs\KeySight, normal rights
+.\windows\install.ps1 -Elevated   # from an elevated PowerShell: %ProgramFiles%\KeySight, elevated task
+.\windows\uninstall.ps1           # removes task, install folder and PATH entry; keeps your settings
+```
+
+`install.ps1` registers the `\KeySightWin-Tray` logon task from `windows\KeySightWin-Tray.xml` and adds the install folder (with `keysight.cmd`) to your user `PATH`. Elevation is opt-in: it lets KeySight see keystrokes in administrator windows, and the elevated task only ever starts the copy under Program Files, which only administrators can change.

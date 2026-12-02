@@ -220,9 +220,13 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/us.thisness.keysight.pli
 git clone https://github.com/mischa-thisness/keysight.git
 cd keysight
 .\windows\build.ps1
-.\windows\KeySightWin\publish\KeySightWin.exe --tray
+.\windows\install.ps1
 ```
-Pass `-RestartTray` to `.\windows\build.ps1 -RestartTray` when updating a running `\KeySightWin-Tray` scheduled task.
+`install.ps1` copies the build to `%LOCALAPPDATA%\Programs\KeySight`, adds that folder to your user `PATH` (so `keysight` works in new terminals) and registers the `\KeySightWin-Tray` logon task (defined in [windows/KeySightWin-Tray.xml](windows/KeySightWin-Tray.xml)) with normal rights. Options: `-NoAutostart`, `-NoPath`, `-NoStart`. Re-run it after each build to upgrade.
+
+KeySight only sees keystrokes in administrator windows when it runs elevated. To get that, run `.\windows\install.ps1 -Elevated` from an elevated PowerShell instead: it installs to `%ProgramFiles%\KeySight` (writable only by Administrators and SYSTEM) and registers the task with `RunLevel=HighestAvailable`. Never point an elevated task at the repository or a folder in your profile; any program running as you could swap the file and gain administrator rights. If you set up `\KeySightWin-Tray` by hand to start `windows\KeySightWin\publish\KeySightWin.exe`, re-run `install.ps1 -Elevated` (elevated) to replace it.
+
+`.\windows\uninstall.ps1` removes the task, the install folder and the `PATH` entry (run it elevated after an `-Elevated` install); your settings in `~/.config/keysight` and `%LOCALAPPDATA%\KeySightWin` are kept. For a quick development run without installing: `.\windows\KeySightWin\publish\KeySightWin.exe --tray`.
 
 #### Universal Python MCP Server (macOS / Windows / Linux)
 ```bash
