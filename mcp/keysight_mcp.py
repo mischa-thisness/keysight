@@ -124,7 +124,7 @@ def is_agent_safe_keycode(code: int) -> bool:
         return (code & 0xFF) <= 0xE7
     if 0x5000 <= code <= 0x52DF:
         return True
-    return 0x7700 <= code <= 0x771F
+    return 0x7700 <= code <= 0x770F
 
 
 def is_allowed_local_host(host_header: Optional[str], port: int) -> bool:
@@ -2201,8 +2201,8 @@ def run_self_test() -> int:
         ok_kc_guard, kc_guard = engine.execute_tool("keysight_keychron", {"action": "set_layer_binding", "layer": 2, "key": "F13", "keycode": "0x0D38", "flash_eeprom": True})
         check("Keychron opt-in EEPROM flash guard blocks by default", (not ok_kc_guard) and kc_guard.get("error") == "hardware_flash_disabled")
         # Keycode allowlist: firmware/bootloader/EEPROM/vendor keycodes can never be bound through the agent API
-        blocked_codes = ["0x7C00", "0x7C01", "0x7C03", "0x7000", "0x7820", "0x7E0E", "0x52E0", "0x5300", "0xFFFF", "0x00E8", "0x01FF", 31744]
-        allowed_codes = ["0x0000", "0x0001", "0x0004", "0x00A8", "0x00E7", "0x0D38", "0x2F29", "0x4129", "0x5021", "0x5223", "0x5264", "0x52A2", "0x7700", "0x771F", "Ctrl+Alt+K"]
+        blocked_codes = ["0x7C00", "0x7C01", "0x7C03", "0x7000", "0x7820", "0x7E0E", "0x52E0", "0x5300", "0xFFFF", "0x00E8", "0x01FF", "0x7710", "0x771F", 31744]
+        allowed_codes = ["0x0000", "0x0001", "0x0004", "0x00A8", "0x00E7", "0x0D38", "0x2F29", "0x4129", "0x5021", "0x5223", "0x5264", "0x52A2", "0x7700", "0x770F", "Ctrl+Alt+K"]
         blocked_res = [engine.execute_tool("keysight_keychron", {"action": "set_layer_binding", "layer": 4, "key": "F14", "keycode": c}) for c in blocked_codes]
         allowed_res = [engine.execute_tool("keysight_keychron", {"action": "set_layer_binding", "layer": 4, "key": "F14", "keycode": c}) for c in allowed_codes]
         check("Keychron keycode allowlist rejects quantum/boot/EEPROM/vendor codes",

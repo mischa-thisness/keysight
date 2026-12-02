@@ -375,7 +375,7 @@ public enum QMKKeycodeCodec {
         if code <= 0x00E7 { return true }
         if code >= 0x0100 && code <= 0x4FFF { return (code & 0x00FF) <= 0x00E7 }
         if code >= 0x5000 && code <= 0x52DF { return true }
-        return code >= 0x7700 && code <= 0x771F
+        return code >= 0x7700 && code <= 0x770F
     }
 
     // MARK: - Encode KeySight KeyChord -> 16-bit QMK Hardware Keycode

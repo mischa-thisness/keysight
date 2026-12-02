@@ -315,7 +315,7 @@ public static class QmkKeycodeCodec
         if (code <= 0x00E7) return true;
         if (code is >= 0x0100 and <= 0x4FFF) return (code & 0xFF) <= 0xE7;
         if (code is >= 0x5000 and <= 0x52DF) return true;
-        return code is >= 0x7700 and <= 0x771F;
+        return code is >= 0x7700 and <= 0x770F;
     }
 
     public static ushort? Encode(KeyChord chord)

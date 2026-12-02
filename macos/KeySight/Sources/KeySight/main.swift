@@ -276,8 +276,8 @@ func runSelfTest() -> Int32 {
           KeySightSharedConfig.isAgentWritableConfigKey("theme") && KeySightSharedConfig.isAgentWritableConfigKey("overlay_opacity"))
 
     // 14. Agent keycode allowlist: firmware/bootloader/EEPROM/vendor keycodes are never agent-bindable
-    let agentBlockedCodes: [UInt16] = [0x7C00, 0x7C01, 0x7C03, 0x7000, 0x7820, 0x7E0E, 0x52E0, 0x5300, 0xFFFF, 0x00E8, 0x01FF]
-    let agentAllowedCodes: [UInt16] = [0x0000, 0x0001, 0x0004, 0x00A8, 0x00E7, 0x0D38, 0x2F29, 0x4129, 0x5021, 0x5223, 0x5264, 0x52A2, 0x7700, 0x771F]
+    let agentBlockedCodes: [UInt16] = [0x7C00, 0x7C01, 0x7C03, 0x7000, 0x7820, 0x7E0E, 0x52E0, 0x5300, 0xFFFF, 0x00E8, 0x01FF, 0x7710, 0x771F]
+    let agentAllowedCodes: [UInt16] = [0x0000, 0x0001, 0x0004, 0x00A8, 0x00E7, 0x0D38, 0x2F29, 0x4129, 0x5021, 0x5223, 0x5264, 0x52A2, 0x7700, 0x770F]
     check("Agent keycode allowlist rejects quantum/boot/EEPROM/vendor codes", agentBlockedCodes.allSatisfy { !QMKKeycodeCodec.isAgentSafeKeycode($0) })
     check("Agent keycode allowlist accepts basic/modifier/layer/macro codes", agentAllowedCodes.allSatisfy { QMKKeycodeCodec.isAgentSafeKeycode($0) })
 
