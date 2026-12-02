@@ -134,6 +134,8 @@ if (-not $NoAutostart) {
     if (-not $check -or -not (Test-SameDir (Get-KeySightTaskExe $check) $destExe)) {
         throw "\$KeySightTaskName was not registered with $destExe."
     }
+    # The task replaces a Startup (Run) entry added from Settings, so KeySight does not start twice.
+    if (Remove-KeySightRunEntry) { Write-Host "==> Removed the KeySight Startup (Run) entry; the task starts KeySight now" }
 }
 elseif ($existing -and -not (Test-SameDir (Get-KeySightTaskExe $existing) $destExe)) {
     Write-Warning "\$KeySightTaskName still starts $(Get-KeySightTaskExe $existing). Run .\windows\uninstall.ps1 or re-run without -NoAutostart to replace it."

@@ -79,3 +79,5 @@ Get-Content "$env:TEMP\keysightwin-selftest.json"
 ```
 
 `install.ps1` registers the `\KeySightWin-Tray` logon task from `windows\KeySightWin-Tray.xml` and adds the install folder (with `keysight.cmd`) to your user `PATH`. Elevation is opt-in: it lets KeySight see keystrokes in administrator windows, and the elevated task only ever starts the copy under Program Files, which only administrators can change.
+
+**Settings → Appearance & Startup → Launch KeySight at Windows Logon** is off by default and shows the real state, read when Settings opens: on when `\KeySightWin-Tray` is enabled or a per-user Startup entry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\KeySight`) exists. With the task installed, the toggle enables or disables it (an elevated task can only be changed from an elevated KeySight). Without the task, turning it on adds the Startup entry, which starts KeySight with normal rights; the app never creates an elevated task itself. Failures are shown and logged instead of being ignored.

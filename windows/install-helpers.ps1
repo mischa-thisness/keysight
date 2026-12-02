@@ -84,3 +84,15 @@ function Remove-UserPathEntry([string]$dir) {
     Set-UserPathEntries $kept
     return $true
 }
+
+# Per-user Startup entry that the Settings toggle adds when no \KeySightWin-Tray task exists.
+function Remove-KeySightRunEntry {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Run', $true)
+    if (-not $key) { return $false }
+    try {
+        if ($null -eq $key.GetValue('KeySight')) { return $false }
+        $key.DeleteValue('KeySight', $false)
+        return $true
+    }
+    finally { $key.Dispose() }
+}

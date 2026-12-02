@@ -447,7 +447,13 @@ public partial class App : System.Windows.Application
             // 12. Hardened writes: random temp names, links refused when enforced (temp-folder fixtures only)
             bool safeFileOk = SafeFile.RunFixtureSelfCheck(out string safeFileDetail);
 
-            bool ok = slashAndRangeOk && mediaNextOk && qmkOk && crossOsBackupOk && persistenceOk && safeFileOk
+            // 13. Launch-at-logon reads Settings/Enabled from the task XML, not a trigger's Enabled
+            bool logonParseOk = LogonLaunch.ParseTaskEnabled("<Task><Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers><Settings><Enabled>false</Enabled></Settings></Task>") == false
+                             && LogonLaunch.ParseTaskEnabled("<Task><Triggers><LogonTrigger><Enabled>false</Enabled></LogonTrigger></Triggers><Settings><Priority>7</Priority></Settings></Task>")
+                             && LogonLaunch.ParseTaskEnabled("<Task><Settings>\r\n  <Enabled>true</Enabled>\r\n</Settings></Task>")
+                             && !new KeySightSettings().LaunchAtLogin;
+
+            bool ok = slashAndRangeOk && mediaNextOk && qmkOk && crossOsBackupOk && persistenceOk && safeFileOk && logonParseOk
                    && conflictDetectionOk && uniqueIdsOk && toursValidOk
                    && plainLetterRejected && spaceWinIndexed && agentAuthOk && agentHostGuardOk && agentGuardrailKeysOk && agentKeycodeAllowlistOk;
 
@@ -466,6 +472,7 @@ public partial class App : System.Windows.Application
                 persistence_detail = persistenceDetail,
                 safe_file_ok = safeFileOk,
                 safe_file_detail = safeFileDetail,
+                logon_task_parse_ok = logonParseOk,
                 media_next_vk_ok = mediaNextOk,
                 qmk_ok = qmkOk,
                 cross_os_backup_ok = crossOsBackupOk,

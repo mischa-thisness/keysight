@@ -475,7 +475,7 @@ public sealed class KeySightSettings
     public bool OnlyEssentialsInPeek { get; set; } = false;
     public double HudOpacity { get; set; } = 0.94;
     public int AutoMasterAfterUses { get; set; } = 5;
-    public bool LaunchAtLogin { get; set; } = true;
+    public bool LaunchAtLogin { get; set; } = false;
     public string DefaultScope { get; set; } = nameof(HudScope.ActivePlus);
 }
 

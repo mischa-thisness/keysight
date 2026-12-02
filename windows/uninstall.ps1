@@ -43,6 +43,7 @@ if ($task -and -not $KeepTask) {
     Write-Host "==> Removing \$KeySightTaskName (it started $taskExe) ..."
     Unregister-ScheduledTask -TaskName $KeySightTaskName -TaskPath $KeySightTaskFolder -Confirm:$false
 }
+if (Remove-KeySightRunEntry) { Write-Host "==> Removed the KeySight Startup (Run) entry" }
 
 foreach ($dir in @($machineDir, $userDir)) {
     if (Remove-UserPathEntry $dir) { Write-Host "==> Removed $dir from your PATH" }
