@@ -6,6 +6,28 @@ APP_NAME="KeySight"
 APP_BUNDLE="/Applications/${APP_NAME}.app"
 CLI_DEST="$HOME/.local/bin/keysight"
 
+# Code signing.
+#   KEYSIGHT_SIGN_IDENTITY  "Developer ID Application: <name> (<team id>)" from
+#                           `security find-identity -v -p codesigning`. A stable identity keeps the
+#                           Accessibility grant across rebuilds. Unset: ad-hoc signature (local use only;
+#                           every rebuild changes it, so macOS asks for Accessibility again).
+#   KEYSIGHT_NOTARY_PROFILE notarytool keychain profile (`xcrun notarytool store-credentials`). When set,
+#                           the signed app is notarized and stapled. Needs KEYSIGHT_SIGN_IDENTITY.
+SIGN_IDENTITY="${KEYSIGHT_SIGN_IDENTITY:--}"
+NOTARY_PROFILE="${KEYSIGHT_NOTARY_PROFILE:-}"
+if [[ -n "$NOTARY_PROFILE" && "$SIGN_IDENTITY" == "-" ]]; then
+  echo "error: KEYSIGHT_NOTARY_PROFILE needs KEYSIGHT_SIGN_IDENTITY (notarization rejects ad-hoc signatures)" >&2
+  exit 1
+fi
+
+# Hardened runtime (--options runtime) makes dyld ignore DYLD_* variables, so no library can be injected
+# into the process that holds KeySight's Accessibility grant. No entitlements are added; in particular
+# never com.apple.security.cs.allow-dyld-environment-variables or com.apple.security.cs.disable-library-validation.
+SIGN_ARGS=(--force --options runtime --sign "$SIGN_IDENTITY")
+if [[ "$SIGN_IDENTITY" != "-" ]]; then
+  SIGN_ARGS+=(--timestamp)
+fi
+
 echo "==> Building ${APP_NAME} (arm64 release)..."
 cd "$PROJECT_DIR"
 BUILD_OUT="${PROJECT_DIR}/.build/release-direct"
@@ -118,10 +140,45 @@ cp "${PROJECT_DIR}/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
 cp "${ICON_TMP}/AppIcon.icns" "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
 rm -rf "$ICON_TMP"
 
-echo "==> Ad-hoc code signing ${APP_BUNDLE}..."
-codesign --force --deep --sign - "$APP_BUNDLE"
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+  echo "==> Ad-hoc code signing ${APP_BUNDLE} (hardened runtime; set KEYSIGHT_SIGN_IDENTITY for a stable signature)..."
+else
+  echo "==> Code signing ${APP_BUNDLE} with ${SIGN_IDENTITY} (hardened runtime)..."
+fi
+# Sign nested code (each framework, helper or login item) explicitly before the bundle, instead of --deep
+# (which signs whatever it finds with the outer options). The bundle currently has no nested code; the main executable is signed with the bundle.
+for nested in "${APP_BUNDLE}/Contents/Frameworks" "${APP_BUNDLE}/Contents/Helpers" "${APP_BUNDLE}/Contents/Library/LoginItems"; do
+  [[ -d "$nested" ]] || continue
+  while IFS= read -r -d '' item; do
+    codesign "${SIGN_ARGS[@]}" "$item"
+  done < <(find "$nested" -mindepth 1 -maxdepth 1 -print0 | sort -z)
+done
+codesign "${SIGN_ARGS[@]}" "$APP_BUNDLE"
+codesign --verify --strict --verbose=2 "$APP_BUNDLE"
+
+SIG_INFO="$(codesign -dv --verbose=2 "$APP_BUNDLE" 2>&1)"
+RUNTIME_RE='flags=0x[0-9a-f]+\([^)]*runtime'
+if [[ ! "$SIG_INFO" =~ $RUNTIME_RE ]]; then
+  echo "error: ${APP_BUNDLE} is not signed with the hardened runtime" >&2
+  exit 1
+fi
+ENTITLEMENTS="$(codesign -d --entitlements - "$APP_BUNDLE" 2>/dev/null || true)"
+if [[ "$ENTITLEMENTS" == *allow-dyld-environment-variables* || "$ENTITLEMENTS" == *disable-library-validation* ]]; then
+  echo "error: ${APP_BUNDLE} carries an entitlement that re-enables library injection" >&2
+  exit 1
+fi
+
+if [[ -n "$NOTARY_PROFILE" ]]; then
+  echo "==> Notarizing ${APP_BUNDLE} (profile ${NOTARY_PROFILE})..."
+  NOTARY_TMP="$(mktemp -d)"
+  ditto -c -k --keepParent "$APP_BUNDLE" "${NOTARY_TMP}/${APP_NAME}.zip"
+  xcrun notarytool submit "${NOTARY_TMP}/${APP_NAME}.zip" --keychain-profile "$NOTARY_PROFILE" --wait
+  xcrun stapler staple "$APP_BUNDLE"
+  rm -rf "$NOTARY_TMP"
+fi
 
 echo "==> Installing CLI companion to ${CLI_DEST}..."
+codesign "${SIGN_ARGS[@]}" --identifier us.thisness.keysight.cli "$CLI_BIN"
 mkdir -p "$(dirname "$CLI_DEST")"
 cp "$CLI_BIN" "$CLI_DEST"
 chmod +x "$CLI_DEST"

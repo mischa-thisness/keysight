@@ -167,8 +167,7 @@ See [mcp/README.md](mcp/README.md) for full schemas, Bearer token setup, and sel
 ```text
 keysight/
 ├── macos/
-│   ├── KeySight/                 # Native Swift / AppKit / SwiftUI KeySight.app + KeySightCLI + Embedded MCP
-│   └── launchagents/             # us.thisness.keysight.plist LaunchAgent template
+│   └── KeySight/                 # Native Swift / AppKit / SwiftUI KeySight.app + KeySightCLI + Embedded MCP
 ├── windows/
 │   ├── KeySightWin/              # Native .NET 8 WPF + Win32 tray app, Named Pipe IPC, Keychron HID & Embedded MCP
 │   ├── bin/                      # keysight.ps1 and keysight.cmd CLI shims
@@ -210,9 +209,12 @@ cd keysight/macos/KeySight
 ./build.sh
 open /Applications/KeySight.app
 ```
-To launch automatically at login, copy `macos/launchagents/us.thisness.keysight.plist` to `~/Library/LaunchAgents/` and run:
+`build.sh` signs the app with the hardened runtime, so no library can be injected into the process that holds the Accessibility permission. Set `KEYSIGHT_SIGN_IDENTITY` to your "Developer ID Application" identity (see `security find-identity -v -p codesigning`) for a stable signature that keeps the Accessibility grant across rebuilds, and `KEYSIGHT_NOTARY_PROFILE` to a `notarytool` keychain profile to notarize and staple it. Without an identity the app is ad-hoc signed for local use, and macOS asks for Accessibility again after each rebuild.
+
+To launch automatically at login, turn on **Launch KeySight at Login** in KeySight's Settings (it registers the app with `SMAppService`). The LaunchAgent template that used to live in `macos/launchagents/` is gone; if you installed it, remove it so KeySight does not start twice:
 ```bash
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/us.thisness.keysight.plist
+launchctl bootout gui/$(id -u)/us.thisness.keysight
+rm ~/Library/LaunchAgents/us.thisness.keysight.plist
 ```
 
 #### Windows 11
