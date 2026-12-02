@@ -14,7 +14,10 @@
         Installs to %ProgramFiles%\KeySight, which only Administrators and SYSTEM can write, and
         registers the task with RunLevel HighestAvailable so shortcuts also work inside
         administrator windows. The elevated task is never pointed at the repository or at a
-        folder under your user profile.
+        folder under your user profile. It still runs with your user environment, and .NET reads
+        per-user variables such as DOTNET_ROOT and the CORECLR_* profiler settings, so a program
+        already running as you can still get code into the elevated process. Use -Elevated only
+        if you accept that; the default install does not run elevated.
 
     Re-run the script to upgrade. It replaces an existing \KeySightWin-Tray task, including an
     older hand-made one that started KeySightWin.exe from the repository's publish folder.
@@ -65,6 +68,7 @@ if ($Elevated) {
     if (-not $isAdmin) {
         throw 'The elevated install needs administrator rights. Open PowerShell with "Run as administrator" and run .\windows\install.ps1 -Elevated again, or leave out -Elevated for a per-user install.'
     }
+    Write-Warning 'The elevated task runs with your user environment. .NET reads per-user variables such as DOTNET_ROOT and CORECLR_* profiler settings, so any program running as you can still get code into the elevated KeySight. Install without -Elevated unless you need shortcuts in administrator windows.'
     $dest = Get-KeySightMachineDir
     $otherDest = Get-KeySightUserDir
     $runLevel = 'HighestAvailable'
