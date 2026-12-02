@@ -665,7 +665,8 @@ public sealed class SettingsWindow : Window
                 {
                     try
                     {
-                        var psi = new ProcessStartInfo("schtasks.exe", $"/change /tn \"\\KeySightWin-Tray\" {(v ? "/enable" : "/disable")}")
+                        // Full path: a bare name would be looked up in the app folder first.
+                        var psi = new ProcessStartInfo(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "schtasks.exe"), $"/change /tn \"\\KeySightWin-Tray\" {(v ? "/enable" : "/disable")}")
                         {
                             CreateNoWindow = true,
                             UseShellExecute = false

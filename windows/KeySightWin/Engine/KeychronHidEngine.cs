@@ -337,7 +337,7 @@ public sealed class KeychronHidEngine : IDisposable
         {
             Directory.CreateDirectory(BackupsDirectory);
             string path = Path.Combine(BackupsDirectory, $"q12he_{label}_{DateTime.Now:yyyy-MM-dd_HH-mm-ss}.json");
-            File.WriteAllText(path, JsonSerializer.Serialize(snap, new JsonSerializerOptions { WriteIndented = true }));
+            SafeFile.WriteAllTextAtomic(path, JsonSerializer.Serialize(snap, new JsonSerializerOptions { WriteIndented = true }));
             return path;
         }
         catch { return null; }

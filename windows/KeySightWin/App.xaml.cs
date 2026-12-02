@@ -305,7 +305,7 @@ public partial class App : System.Windows.Application
                 synced_sources = _ctrl?.SyncedConfigSources,
                 audit_entries = _ctrl?.AuditEntries.Count ?? 0
             };
-            File.WriteAllText(PersistenceStore.StatusPath,
+            SafeFile.WriteAllTextAtomic(PersistenceStore.StatusPath,
                 JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }));
         }
         catch { }
@@ -444,7 +444,10 @@ public partial class App : System.Windows.Application
             // 11. state.json: old layouts load intact, unreadable files are kept aside (temp-folder fixtures only)
             bool persistenceOk = PersistenceStore.RunFixtureSelfCheck(out string persistenceDetail);
 
-            bool ok = slashAndRangeOk && mediaNextOk && qmkOk && crossOsBackupOk && persistenceOk
+            // 12. Hardened writes: random temp names, links refused when enforced (temp-folder fixtures only)
+            bool safeFileOk = SafeFile.RunFixtureSelfCheck(out string safeFileDetail);
+
+            bool ok = slashAndRangeOk && mediaNextOk && qmkOk && crossOsBackupOk && persistenceOk && safeFileOk
                    && conflictDetectionOk && uniqueIdsOk && toursValidOk
                    && plainLetterRejected && spaceWinIndexed && agentAuthOk && agentHostGuardOk && agentGuardrailKeysOk && agentKeycodeAllowlistOk;
 
@@ -461,6 +464,8 @@ public partial class App : System.Windows.Application
                 slash_and_range_ok = slashAndRangeOk,
                 persistence_ok = persistenceOk,
                 persistence_detail = persistenceDetail,
+                safe_file_ok = safeFileOk,
+                safe_file_detail = safeFileDetail,
                 media_next_vk_ok = mediaNextOk,
                 qmk_ok = qmkOk,
                 cross_os_backup_ok = crossOsBackupOk,
@@ -482,12 +487,12 @@ public partial class App : System.Windows.Application
                 spacewin_o1_indexed = spaceWinIndexed,
                 chord_lookup_10k_ms = Math.Round(sw.Elapsed.TotalMilliseconds, 3)
             };
-            File.WriteAllText(outPath, JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }));
+            SafeFile.WriteAllText(outPath, JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }));
             return ok ? 0 : 1;
         }
         catch (Exception ex)
         {
-            File.WriteAllText(outPath, JsonSerializer.Serialize(new { ok = false, error = ex.ToString() }, new JsonSerializerOptions { WriteIndented = true }));
+            SafeFile.WriteAllText(outPath, JsonSerializer.Serialize(new { ok = false, error = ex.ToString() }, new JsonSerializerOptions { WriteIndented = true }));
             return 1;
         }
     }

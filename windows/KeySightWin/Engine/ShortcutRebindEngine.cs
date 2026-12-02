@@ -154,7 +154,7 @@ public sealed class ShortcutRebindEngine
         try
         {
             string orig = File.ReadAllText(path);
-            File.WriteAllText(path + ".keysight.bak", orig);
+            SafeFile.WriteAllText(path + ".keysight.bak", orig);
 
             string newChord = FormatPlusChord(chord);
             var lines = orig.Replace("\r\n", "\n").Split('\n').ToList();
@@ -200,7 +200,7 @@ public sealed class ShortcutRebindEngine
             }
             lines.Insert(secEnd, $"\"{newChord}\" = \"{cmd}\"");
 
-            File.WriteAllText(path, string.Join(Environment.NewLine, lines));
+            SafeFile.WriteAllText(path, string.Join(Environment.NewLine, lines));
             return (true, $"Updated SpaceWin {cmd} → {newChord} in config.toml (backup saved; SpaceWin hot-reloads automatically).");
         }
         catch (Exception ex) { return (false, ex.Message); }
@@ -237,7 +237,7 @@ public sealed class ShortcutRebindEngine
                     lines.RemoveAt(i);
                 }
             }
-            File.WriteAllText(path, string.Join(Environment.NewLine, lines));
+            SafeFile.WriteAllText(path, string.Join(Environment.NewLine, lines));
             return (true, $"Restored default SpaceWin binding for {cmd}.");
         }
         catch (Exception ex) { return (false, ex.Message); }
@@ -250,7 +250,7 @@ public sealed class ShortcutRebindEngine
         try
         {
             string orig = File.ReadAllText(path);
-            File.WriteAllText(path + ".keysight.bak", orig);
+            SafeFile.WriteAllText(path + ".keysight.bak", orig);
             var root = JsonNode.Parse(orig)!.AsObject();
 
             var keys = new JsonArray();
@@ -269,7 +269,7 @@ public sealed class ShortcutRebindEngine
             }
             else root[jsonKey] = obj;
 
-            File.WriteAllText(path, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            SafeFile.WriteAllText(path, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
             return (true, $"Updated Hex {jsonKey} → {chord.DisplayString} (backup saved).");
         }
         catch (Exception ex) { return (false, ex.Message); }
@@ -285,7 +285,7 @@ public sealed class ShortcutRebindEngine
         try
         {
             string orig = File.ReadAllText(cfg);
-            File.WriteAllText(cfg + ".keysight.bak", orig);
+            SafeFile.WriteAllText(cfg + ".keysight.bak", orig);
             var root = JsonNode.Parse(orig, documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true })!.AsObject();
             string wtChord = FormatPlusChord(chord);
             string fullId = actionId.StartsWith("Terminal.", StringComparison.Ordinal) ? actionId : $"Terminal.{actionId}";
@@ -314,7 +314,7 @@ public sealed class ShortcutRebindEngine
                 kb.Add(new JsonObject { ["id"] = fullId, ["keys"] = wtChord });
                 root["keybindings"] = kb;
             }
-            File.WriteAllText(cfg, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            SafeFile.WriteAllText(cfg, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
             return (true, $"Updated Windows Terminal {fullId} → {wtChord}.");
         }
         catch (Exception ex) { return (false, ex.Message); }
@@ -329,7 +329,7 @@ public sealed class ShortcutRebindEngine
         try
         {
             string orig = File.ReadAllText(path);
-            File.WriteAllText(path + ".keysight.bak", orig);
+            SafeFile.WriteAllText(path + ".keysight.bak", orig);
             var root = JsonNode.Parse(orig)!.AsObject();
             var props = root["properties"]!.AsObject();
             var hkNode = new JsonObject
@@ -346,7 +346,7 @@ public sealed class ShortcutRebindEngine
             else
                 props[parts[1]] = hkNode;
 
-            File.WriteAllText(path, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            SafeFile.WriteAllText(path, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
             return (true, $"Updated PowerToys {parts[0]} ({parts[1]}) → {chord.DisplayString}.");
         }
         catch (Exception ex) { return (false, ex.Message); }
@@ -360,7 +360,7 @@ public sealed class ShortcutRebindEngine
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             var root = File.Exists(path) ? JsonNode.Parse(File.ReadAllText(path))!.AsObject() : new JsonObject();
             root[command] = new JsonArray(FormatPlusChord(chord));
-            File.WriteAllText(path, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            SafeFile.WriteAllText(path, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
             return (true, $"Saved {command} → {FormatPlusChord(chord)} in antigravity-cli/keybindings.json.");
         }
         catch (Exception ex) { return (false, ex.Message); }
@@ -374,7 +374,7 @@ public sealed class ShortcutRebindEngine
         {
             var root = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
             root.Remove(command);
-            File.WriteAllText(path, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            SafeFile.WriteAllText(path, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
             return (true, $"Reset Antigravity CLI binding for {command}.");
         }
         catch (Exception ex) { return (false, ex.Message); }
@@ -393,7 +393,7 @@ public sealed class ShortcutRebindEngine
             if (File.Exists(path))
             {
                 string orig = File.ReadAllText(path);
-                File.WriteAllText(path + ".keysight.bak", orig);
+                SafeFile.WriteAllText(path + ".keysight.bak", orig);
                 arr = JsonNode.Parse(orig, documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true })!.AsArray();
             }
             else
@@ -413,7 +413,7 @@ public sealed class ShortcutRebindEngine
             }
             if (!updated)
                 arr.Add(new JsonObject { ["key"] = formatted, ["command"] = command });
-            File.WriteAllText(path, arr.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            SafeFile.WriteAllText(path, arr.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
             return (true, $"Updated {command} → {formatted} in {folder} keybindings.json (backup saved).");
         }
         catch (Exception ex) { return (false, ex.Message); }
@@ -434,7 +434,7 @@ public sealed class ShortcutRebindEngine
                 if (arr[i] is JsonObject jo && string.Equals(jo["command"]?.GetValue<string>(), command, StringComparison.OrdinalIgnoreCase))
                     arr.RemoveAt(i);
             }
-            File.WriteAllText(path, arr.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            SafeFile.WriteAllText(path, arr.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
             return (true, $"Removed {command} from {folder} keybindings.json.");
         }
         catch (Exception ex) { return (false, ex.Message); }
@@ -450,14 +450,14 @@ public sealed class ShortcutRebindEngine
             byte[] data = File.ReadAllBytes(path);
             if (data.Length < 0x44 || data[0] != 0x4C || data[1] != 0x00 || data[2] != 0x00 || data[3] != 0x00)
                 return (false, $"{lnkName} does not have a valid Windows Shell Link (.lnk) header.");
-            File.WriteAllBytes(path + ".keysight.bak", data);
+            SafeFile.WriteAllBytes(path + ".keysight.bak", data);
             byte mods = 0;
             if (chord.Modifiers.HasFlag(KeyModifiers.Shift)) mods |= 0x01;
             if (chord.Modifiers.HasFlag(KeyModifiers.Control)) mods |= 0x02;
             if (chord.Modifiers.HasFlag(KeyModifiers.Alt)) mods |= 0x04;
             data[0x40] = (byte)(chord.VirtualKey!.Value & 0xFF);
             data[0x41] = mods;
-            File.WriteAllBytes(path, data);
+            SafeFile.WriteAllBytes(path, data);
             return (true, $"Updated {lnkName} hotkey → {chord.DisplayString} (Explorer reloads automatically).");
         }
         catch (Exception ex) { return (false, ex.Message); }

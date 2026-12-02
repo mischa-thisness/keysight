@@ -165,6 +165,7 @@ public sealed class PersistenceStore
         {
             string dir = Path.GetDirectoryName(_statePath) ?? DataDir;
             string copy = Path.Combine(dir, $"{Path.GetFileNameWithoutExtension(_statePath)}.from-v{foundVersion}-{DateTime.Now:yyyyMMdd-HHmmss}{Path.GetExtension(_statePath)}");
+            SafeFile.EnsureNotRedirected(copy);
             File.Copy(_statePath, copy, overwrite: true);
             LoadNotice = $"Your saved KeySight progress was written by a newer version (layout {foundVersion}). A copy was kept as {Path.GetFileName(copy)} in {dir}.";
             LogStore("PersistenceStore: " + LoadNotice);
@@ -189,6 +190,7 @@ public sealed class PersistenceStore
         catch { }
         try
         {
+            SafeFile.EnsureNotRedirected(target);
             File.Copy(path, target, overwrite: true);
             return target;
         }
@@ -259,10 +261,7 @@ public sealed class PersistenceStore
         {
             try
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(_statePath) ?? DataDir);
-                string tmp = _statePath + ".tmp";
-                File.WriteAllText(tmp, json);
-                File.Move(tmp, _statePath, overwrite: true);
+                SafeFile.WriteAllTextAtomic(_statePath, json);
             }
             catch { }
         }
@@ -361,6 +360,7 @@ public sealed class PersistenceStore
             try
             {
                 Directory.CreateDirectory(DataDir);
+                SafeFile.EnsureNotRedirected(LogPath);
                 if (File.Exists(LogPath) && new FileInfo(LogPath).Length > MaxLogBytes)
                 {
                     string rotated = LogPath + ".1";

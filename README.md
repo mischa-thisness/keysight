@@ -241,7 +241,7 @@ python3 mcp/keysight_mcp.py --http --port 18430
 
 ## Configuration (`~/.config/keysight/`)
 
-Both desktop apps and `mcp/keysight_mcp.py` share a clean, portable configuration directory at `~/.config/keysight/` (override via `KEYSIGHT_CONFIG_DIR`):
+Both desktop apps and `mcp/keysight_mcp.py` share a clean, portable configuration directory at `~/.config/keysight/` (override via `KEYSIGHT_CONFIG_DIR`; an elevated `KeySightWin.exe` ignores the override):
 
 - `config.json` — Preferences & AI Agent guardrails (copy from [config/config.example.json](config/config.example.json)):
   - `agent_mcp_enabled` (default `true`): Master kill switch for `/mcp` and `/api/v1/*`.

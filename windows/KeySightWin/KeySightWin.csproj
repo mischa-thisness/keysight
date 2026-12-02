@@ -13,6 +13,10 @@
     <ApplicationIcon Condition="Exists('Assets\keysight.ico')">Assets\keysight.ico</ApplicationIcon>
     <Version>1.2.0</Version>
     <Product>KeySightWin — Native Windows Shortcut Overlay, Auditor, Trainer &amp; MCP Server</Product>
+    <!-- KeySight can run elevated (windows/install.ps1 -Elevated). Do not let a user-set
+         DOTNET_STARTUP_HOOKS load code into it, and keep BinaryFormatter off (nothing here uses it). -->
+    <StartupHookSupport>false</StartupHookSupport>
+    <EnableUnsafeBinaryFormatterSerialization>false</EnableUnsafeBinaryFormatterSerialization>
   </PropertyGroup>
 
 </Project>

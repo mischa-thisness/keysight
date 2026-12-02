@@ -4,6 +4,7 @@ using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows.Media.Imaging;
+using KeySightWin.Engine;
 using Microsoft.Win32;
 
 namespace KeySightWin.UI;
@@ -242,7 +243,7 @@ public static class TrayIconRenderer
             foreach (var sz in sizes) bitmaps.Add(RenderAppIconBitmap(sz));
             var dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            File.WriteAllBytes(path, BuildMultiSizeIco(bitmaps));
+            SafeFile.WriteAllBytes(path, BuildMultiSizeIco(bitmaps));
         }
         finally
         {

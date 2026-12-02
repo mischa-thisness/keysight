@@ -21,7 +21,7 @@ namespace KeySightWin.Services;
 
 /// <summary>
 /// Shared cross-OS configuration and portable state files in ~/.config/keysight/
-/// (overridable via KEYSIGHT_CONFIG_DIR for isolated testing).
+/// (overridable via KEYSIGHT_CONFIG_DIR for isolated testing, except in an elevated process).
 /// </summary>
 public static class KeySightSharedConfig
 {
@@ -38,7 +38,9 @@ public static class KeySightSharedConfig
     {
         get
         {
-            var envDir = Environment.GetEnvironmentVariable("KEYSIGHT_CONFIG_DIR");
+            // Any program running as the user can set this variable, so an elevated KeySight ignores it
+            // rather than let it choose where administrator writes go.
+            var envDir = SafeFile.ProcessIsElevated ? null : Environment.GetEnvironmentVariable("KEYSIGHT_CONFIG_DIR");
             if (!string.IsNullOrWhiteSpace(envDir))
                 return Path.GetFullPath(envDir.Trim());
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config", "keysight");
@@ -108,10 +110,7 @@ public static class KeySightSharedConfig
         {
             try
             {
-                Directory.CreateDirectory(ConfigDir);
-                string tmp = ConfigPath + ".tmp";
-                File.WriteAllText(tmp, cfg.ToJsonString(PrettyOpts) + Environment.NewLine, new UTF8Encoding(false));
-                File.Move(tmp, ConfigPath, overwrite: true);
+                SafeFile.WriteAllTextAtomic(ConfigPath, cfg.ToJsonString(PrettyOpts) + Environment.NewLine, new UTF8Encoding(false));
             }
             catch { }
         }
@@ -174,7 +173,8 @@ public static class KeySightSharedConfig
                         File.Delete(path); // empty or corrupt: regenerate
                     }
                     Directory.CreateDirectory(ConfigDir);
-                    string fresh = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+                    SafeFile.EnsureNotRedirected(path);
+                    string fresh =Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
                     using (var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                     {
                         var bytes = Encoding.ASCII.GetBytes(fresh + "\n");
@@ -374,9 +374,7 @@ public static class KeySightSharedConfig
                     ["updated_utc"] = DateTime.UtcNow.ToString("O"),
                     ["shortcuts"] = arr
                 };
-                string tmp = CustomShortcutsPath + ".tmp";
-                File.WriteAllText(tmp, root.ToJsonString(PrettyOpts) + Environment.NewLine, new UTF8Encoding(false));
-                File.Move(tmp, CustomShortcutsPath, overwrite: true);
+                SafeFile.WriteAllTextAtomic(CustomShortcutsPath, root.ToJsonString(PrettyOpts) + Environment.NewLine, new UTF8Encoding(false));
             }
             catch { }
         }
@@ -490,10 +488,7 @@ public static class KeySightSharedConfig
         {
             try
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                string tmp = path + ".tmp";
-                File.WriteAllText(tmp, obj.ToJsonString(PrettyOpts) + Environment.NewLine, new UTF8Encoding(false));
-                File.Move(tmp, path, overwrite: true);
+                SafeFile.WriteAllTextAtomic(path, obj.ToJsonString(PrettyOpts) + Environment.NewLine, new UTF8Encoding(false));
             }
             catch { }
         }
@@ -2442,7 +2437,7 @@ public sealed class KeySightAgentServer : IDisposable
                 string fileName = $"keychron_profile_{DateTime.UtcNow:yyyy-MM-dd_HH-mm-ss}.json";
                 string exportPath = Path.Combine(KeySightSharedConfig.KeychronBackupsDir, fileName);
                 object exportObj = liveSnap != null ? liveSnap : profile;
-                File.WriteAllText(exportPath, JsonSerializer.Serialize(exportObj, PrettyJson) + Environment.NewLine, new UTF8Encoding(false));
+                SafeFile.WriteAllTextAtomic(exportPath, JsonSerializer.Serialize(exportObj, PrettyJson) + Environment.NewLine, new UTF8Encoding(false));
                 return (true, new
                 {
                     ok = true,
