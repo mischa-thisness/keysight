@@ -133,9 +133,12 @@ class ToolTests(IsolatedConfigTestCase):
         self.assertEqual(out["search_query"], "terminal")
 
     def test_custom_shortcut_upsert_conflict_export_delete(self) -> None:
+        # Collide with the curated HUD chord as this platform spells it (⌃⌥⌘/ on macOS, Ctrl Alt Win / elsewhere),
+        # so the conflict is found on every OS the CI matrix runs on.
+        hud_tokens = next(s["tokens"] for s in ks.build_curated_shortcuts() if s["id"] == "ks.toggle_hud")
         ok, up = self.engine.execute_tool("keysight_custom_shortcuts", {
             "action": "upsert", "id": "custom.test1", "app_id": "layer.custom", "app_name": "Custom",
-            "title": "Test Colliding Global", "tokens": ["Ctrl", "Alt", "Win", "/"], "is_global": True,
+            "title": "Test Colliding Global", "tokens": list(hud_tokens), "is_global": True,
         })
         self.assertTrue(ok)
         self.assertIs(up["created"], True)

@@ -6,20 +6,36 @@ on:
   pull_request:
 
 jobs:
-  python-mcp-and-pii:
-    name: Python MCP Self-Test & Zero-PII Audit
+  python-mcp:
+    name: Python MCP (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # keysight_mcp.py has Windows- and Darwin-specific branches, so the suite runs on all three.
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Syntax check & isolated MCP self-test (unittest suite in mcp/tests)
+        shell: bash
+        run: |
+          python -m py_compile mcp/keysight_mcp.py
+          python mcp/keysight_mcp.py --self-test
+          python mcp/keysight_mcp.py --print-config http
+          python mcp/keysight_mcp.py --print-config vscode
+
+  zero-pii:
+    name: Zero-PII & Secret Hygiene Audit
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Syntax check & isolated MCP self-test
-        run: |
-          python3 -m py_compile mcp/keysight_mcp.py
-          python3 mcp/keysight_mcp.py --self-test
-          python3 mcp/keysight_mcp.py --print-config http
-          python3 mcp/keysight_mcp.py --print-config vscode
       - name: Verify zero-PII & secret hygiene across tracked files
         run: |
           python3 - <<'PY'
@@ -53,24 +69,40 @@ jobs:
           print("Zero-PII & secret hygiene audit passed (0 leaks).")
           PY
 
-  windows-dotnet-build:
-    name: Windows KeySightWin (.NET 8 Build & MCP CLI)
+  windows-dotnet:
+    name: Windows KeySightWin (.NET 8 build, tests, publish, self-test & live server)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.0.x"
-      - name: Build KeySightWin (Release)
-        run: dotnet build windows/KeySightWin/KeySightWin.csproj -c Release
+      - name: Build KeySightWin (Release, warnings as errors)
+        run: dotnet build windows/KeySightWin/KeySightWin.csproj -c Release -warnaserror
       - name: Unit tests (KeySightWin.Tests)
-        run: dotnet test windows/KeySightWin.Tests -c Release
-      - name: Verify KeySightWin --mcp-config & --mcp stdio handshake
+        run: dotnet test windows/KeySightWin.Tests -c Release -warnaserror
+      - name: Publish single-file exe (same command as windows/build.ps1)
+        run: >-
+          dotnet publish windows/KeySightWin/KeySightWin.csproj
+          -c Release -r win-x64 --self-contained false
+          -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
+          -warnaserror -o windows/KeySightWin/publish_stage
+      - name: Native --self-test (published exe)
         shell: pwsh
         run: |
-          $exe = "windows\KeySightWin\bin\Release\net8.0-windows\KeySightWin.exe"
+          # KeySightWin is a GUI-subsystem exe: wait for it and read its exit code explicitly.
+          # The runner is a throwaway VM, so the self-test's writes to the runner's own state are harmless.
+          $exe = (Resolve-Path "windows\KeySightWin\publish_stage\KeySightWin.exe").Path
+          $p = Start-Process -FilePath $exe -ArgumentList "--self-test" -Wait -PassThru
+          $report = Join-Path ([System.IO.Path]::GetTempPath()) "keysightwin-selftest.json"
+          if (Test-Path $report) { Get-Content $report -Raw | Write-Host } else { Write-Host "No self-test report at $report" }
+          if ($p.ExitCode -ne 0) { throw "KeySightWin --self-test failed with exit code $($p.ExitCode)" }
+      - name: Verify KeySightWin --mcp-config & --mcp stdio handshake (published exe)
+        shell: pwsh
+        run: |
+          $exe = "windows\KeySightWin\publish_stage\KeySightWin.exe"
           & $exe --mcp-config http
-          $tmpDir = Join-Path $env:TEMP "keysight-ci-cfg"
+          $tmpDir = Join-Path $env:RUNNER_TEMP "keysight-ci-cfg"
           New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
           $env:KEYSIGHT_CONFIG_DIR = $tmpDir
           $req = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-01-26"}}'
@@ -79,3 +111,94 @@ jobs:
           if ($resp -notmatch '"protocolVersion":"2026-01-26"') {
             throw "Unexpected MCP initialize response: $resp"
           }
+      - name: Live agent server smoke test (published exe on an ephemeral port)
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          # Starts the real tray app so the embedded TcpListener server runs, on a free port with a
+          # throwaway token, then checks auth and the MCP/REST routes over HTTP.
+          $exe = (Resolve-Path "windows\KeySightWin\publish_stage\KeySightWin.exe").Path
+          $cfgDir = Join-Path $env:RUNNER_TEMP "keysight-live-cfg"
+          New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null
+          $probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+          $probe.Start(); $port = $probe.LocalEndpoint.Port; $probe.Stop()
+          $token = [guid]::NewGuid().ToString("N") + [guid]::NewGuid().ToString("N")
+          $env:KEYSIGHT_CONFIG_DIR = $cfgDir
+          $env:KEYSIGHT_MCP_PORT = "$port"
+          $env:KEYSIGHT_MCP_TOKEN = $token
+          $base = "http://127.0.0.1:$port"
+          $auth = @{ Authorization = "Bearer $token" }
+          $proc = Start-Process -FilePath $exe -PassThru
+          try {
+            $status = $null
+            for ($i = 0; $i -lt 60 -and -not $status; $i++) {
+              if ($proc.HasExited) { throw "KeySightWin exited during start-up with code $($proc.ExitCode)" }
+              try { $status = Invoke-RestMethod -Uri "$base/api/v1/status" -Headers $auth -TimeoutSec 5 } catch { Start-Sleep -Seconds 1 }
+            }
+            if (-not $status) { throw "The agent server did not answer on $base within 60 s" }
+            Write-Host "status: $($status | ConvertTo-Json -Depth 3 -Compress)"
+
+            $noToken = Invoke-WebRequest -Uri "$base/api/v1/status" -TimeoutSec 5 -SkipHttpErrorCheck
+            if ($noToken.StatusCode -ne 403) { throw "A request without a token returned $($noToken.StatusCode), expected 403" }
+            $wrongToken = Invoke-WebRequest -Uri "$base/api/v1/status" -Headers @{ Authorization = "Bearer wrong" } -TimeoutSec 5 -SkipHttpErrorCheck
+            if ($wrongToken.StatusCode -ne 403) { throw "A request with a wrong token returned $($wrongToken.StatusCode), expected 403" }
+            $plainPost = Invoke-WebRequest -Uri "$base/mcp" -Method Post -Headers $auth -ContentType "text/plain" -Body "{}" -TimeoutSec 5 -SkipHttpErrorCheck
+            if ($plainPost.StatusCode -ne 415) { throw "A text/plain POST returned $($plainPost.StatusCode), expected 415" }
+
+            $rpc = { param($id, $method, $params)
+              $body = @{ jsonrpc = "2.0"; id = $id; method = $method; params = $params } | ConvertTo-Json -Depth 6 -Compress
+              Invoke-RestMethod -Uri "$base/mcp" -Method Post -Headers $auth -ContentType "application/json" -Body $body -TimeoutSec 15
+            }
+            $init = & $rpc 1 "initialize" @{ protocolVersion = "2026-01-26" }
+            if ($init.result.protocolVersion -ne "2026-01-26") { throw "Unexpected initialize result: $($init | ConvertTo-Json -Depth 6 -Compress)" }
+            $tools = & $rpc 2 "tools/list" @{}
+            $names = @($tools.result.tools | ForEach-Object { $_.name })
+            Write-Host "tools: $($names -join ', ')"
+            if ($names.Count -lt 10) { throw "tools/list returned $($names.Count) tools, expected at least 10" }
+            foreach ($route in "openapi.json", ".well-known/agent.json", "api/v1/config", "api/v1/conflicts") {
+              $null = Invoke-RestMethod -Uri "$base/$route" -Headers $auth -TimeoutSec 15
+              Write-Host "GET /$route ok"
+            }
+          }
+          finally {
+            if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+          }
+      - name: Upload published KeySightWin.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: KeySightWin-win-x64
+          path: windows/KeySightWin/publish_stage/KeySightWin.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  macos-swift:
+    name: macOS KeySight (Swift build, tests, self-test & build.sh)
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: macos/KeySight
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+      - name: Build (SwiftPM, release)
+        run: swift build -c release
+      - name: Unit tests (KeySightTests)
+        run: swift test
+      - name: Built-in --self-test (isolated HOME)
+        timeout-minutes: 5
+        run: |
+          BIN="$(swift build -c release --show-bin-path)/KeySight"
+          # Accessibility is not granted on the runner, so the self-test skips its live AX menu check.
+          export HOME="$(mktemp -d)"
+          export KEYSIGHT_CONFIG_DIR="$HOME/.config/keysight"
+          "$BIN" --self-test
+      - name: Build & package with build.sh (the path users run; ad-hoc signed)
+        run: |
+          # build.sh compiles with swiftc directly rather than Package.swift, so build both until they are one.
+          # On this throwaway runner it installs into /Applications and ~/.local/bin, which is harmless.
+          ./build.sh
+          codesign --verify --strict --verbose=2 /Applications/KeySight.app

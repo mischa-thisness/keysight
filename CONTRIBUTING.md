@@ -36,6 +36,17 @@ Contributions, bug reports, catalog additions, and cross-OS parity improvements 
 - New behaviour gets a test in `mcp/tests/` (stdlib `unittest`, no pytest). Derive from
   `_support.IsolatedConfigTestCase` so the test gets its own temporary config directory.
 
+### Continuous Integration
+`.github/workflows/ci.yml` runs on every pull request, so contributors without a Mac (or without Windows) still
+see whether they broke the other platform:
+- **Python:** the `mcp/tests` suite on Ubuntu, macOS and Windows with Python 3.11 and 3.13.
+- **Windows:** `dotnet build` and `dotnet test` with warnings as errors, the same single-file `dotnet publish` as
+  `windows/build.ps1` (uploaded as the `KeySightWin-win-x64` artifact), the published exe's `--self-test`,
+  the `--mcp` stdio handshake, and a smoke test of the embedded HTTP server on an ephemeral port.
+- **macOS:** `swift build -c release`, `swift test`, the built binary's `--self-test` with a throwaway `HOME`,
+  and `build.sh` itself (ad-hoc signed).
+- **Zero-PII audit** over the whole tree.
+
 ## Standards & Pull Request Checklist
 
 1. **Cross-OS & MCP Parity:** Keep tool names, parameters, annotations, resources, and prompts synchronized across `windows/KeySightWin/Services/KeySightAgentServer.cs`, `macos/KeySight/Sources/KeySight/Engine/KeySightAgentServer.swift`, and `mcp/keysight_mcp.py`.

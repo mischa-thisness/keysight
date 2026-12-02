@@ -180,7 +180,7 @@ keysight/
 │   └── keysight/SKILL.md         # Portable cross-agent skill definition
 ├── config/
 │   └── config.example.json       # Shared ~/.config/keysight/config.json schema
-├── .github/workflows/ci.yml      # Automated Windows .NET 8 build, Python MCP self-test & zero-PII audit
+├── .github/workflows/ci.yml      # CI: Windows build/tests/publish/self-test/live server, macOS Swift build/tests/self-test, Python on 3 OSes, zero-PII audit
 ├── llms.txt                      # Machine-readable AI discovery index
 ├── AGENTS.md                     # Developer / coding-agent quick context
 ├── SECURITY.md                   # Security policy & threat model
