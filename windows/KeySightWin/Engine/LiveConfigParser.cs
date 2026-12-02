@@ -16,6 +16,18 @@ public sealed class LiveParseResult
     public List<ShortcutItem> ExtraShortcuts { get; } = new();
     public List<HotkeyAuditEntry> AuditEntries { get; } = new();
     public string PowerToysSummary { get; set; } = "";
+
+    /// <summary>Appends another source's result, with the same precedence as parsing it after this one.</summary>
+    internal void MergeFrom(LiveParseResult other)
+    {
+        SyncedSources.AddRange(other.SyncedSources);
+        foreach (var kv in other.TokenOverrides) TokenOverrides[kv.Key] = kv.Value;
+        foreach (var kv in other.DescriptionOverrides) DescriptionOverrides[kv.Key] = kv.Value;
+        DisabledIds.UnionWith(other.DisabledIds);
+        ExtraShortcuts.AddRange(other.ExtraShortcuts);
+        AuditEntries.AddRange(other.AuditEntries);
+        if (!string.IsNullOrEmpty(other.PowerToysSummary)) PowerToysSummary = other.PowerToysSummary;
+    }
 }
 
 /// <summary>
@@ -23,27 +35,95 @@ public sealed class LiveParseResult
 /// Parses real config files across PowerToys, Hex, Raycast, Windows Terminal, Antigravity/VS Code/CLI,
 /// Chrome Extensions, Start Menu .lnk hotkeys, Lenovo Legion Toolkit, and Windows Registry,
 /// AND runs non-destructive Win32 RegisterHotKey occupancy probes to detect real conflicts.
+/// Each source's result is cached and keyed by the size and write time of the files it reads, so a re-parse after
+/// one config change only re-reads that config. ParseAll is thread-safe and meant to run off the UI thread.
 /// </summary>
 public sealed class LiveConfigParser
 {
+    private readonly object _lock = new();
+    private readonly Dictionary<string, (string Sig, LiveParseResult Part)> _sourceCache = new(StringComparer.Ordinal);
+    private (string Sig, Dictionary<string, string> Names)? _extensionNames;
+    private readonly Dictionary<string, (long Ticks, long Length, List<string> Tokens)> _lnkCache = new(StringComparer.OrdinalIgnoreCase);
+    private RaycastLogState? _raycastLog;
+
     public LiveParseResult ParseAll(bool includeWin32Probes = true)
     {
-        var res = new LiveParseResult();
+        lock (_lock)
+        {
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string roaming = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            var res = new LiveParseResult();
 
-        ParseSpaceWin(res);
-        ParseDeskLuxAndPixel(res);
-        ParsePowerToys(res);
-        ParseHex(res);
-        ParseRaycast(res);
-        ParseWindowsTerminal(res);
-        ParseVsCodeAndAntigravity(res);
-        ParseChromeExtensions(res);
-        ParseStartMenuHotkeys(res);
-        ParseWindowsRegistry(res);
-        if (includeWin32Probes) RunWin32HotkeyOccupancyAudit(res);
-        DetectLogicalConflicts(res);
+            Cached(res, "spacewin", new[] { Path.Combine(home, ".config", "spacewin", "config.toml") }, ParseSpaceWin);
+            Cached(res, "desklux", new[]
+            {
+                Path.Combine(home, ".config", "desk-brightness", "config.json"),
+                Path.Combine(home, ".config", "pixel-bridge", "config.json"),
+                Path.Combine(home, ".config", "desk-presence", "config.json")
+            }, ParseDeskLuxAndPixel);
+            Cached(res, "powertoys", PowerToysConfigFiles(Path.Combine(local, "Microsoft", "PowerToys")), ParsePowerToys);
+            Cached(res, "hex", new[] { Path.Combine(roaming, "hex", "settings.json") }, ParseHex);
+            ParseRaycast(res);
+            Cached(res, "terminal", WindowsTerminalSettingsFiles(local), ParseWindowsTerminal);
+            Cached(res, "ide", new[]
+            {
+                Path.Combine(roaming, "Antigravity", "User", "keybindings.json"),
+                Path.Combine(roaming, "Code", "User", "keybindings.json"),
+                Path.Combine(home, ".gemini", "antigravity-cli", "keybindings.json")
+            }, ParseVsCodeAndAntigravity);
+            string chromeUser = Path.Combine(local, "Google", "Chrome", "User Data", "Default");
+            var ext = ChromeExtensionNames(Path.Combine(chromeUser, "Extensions"));
+            Cached(res, "chrome", new[] { Path.Combine(chromeUser, "Preferences") },
+                r => ParseChromeExtensions(r, ext.Names), extraSig: ext.Sig);
+            ParseStartMenuHotkeys(res);
+            ParseWindowsRegistry(res);
+            if (includeWin32Probes) RunWin32HotkeyOccupancyAudit(res);
+            DetectLogicalConflicts(res);
 
-        return res;
+            return res;
+        }
+    }
+
+    private void Cached(LiveParseResult res, string key, IEnumerable<string> inputs, Action<LiveParseResult> parse, string extraSig = "")
+    {
+        string sig = string.Join("|", inputs.Select(FileSignature)) + "|" + extraSig;
+        if (_sourceCache.TryGetValue(key, out var hit) && hit.Sig == sig)
+        {
+            res.MergeFrom(hit.Part);
+            return;
+        }
+        var part = new LiveParseResult();
+        parse(part);
+        _sourceCache[key] = (sig, part);
+        res.MergeFrom(part);
+    }
+
+    /// <summary>Cheap identity of a file: size and last write time ("-" when missing).</summary>
+    internal static string FileSignature(string path)
+    {
+        try
+        {
+            var fi = new FileInfo(path);
+            return fi.Exists ? $"{fi.Length}:{fi.LastWriteTimeUtc.Ticks}" : "-";
+        }
+        catch { return "-"; }
+    }
+
+    private static List<string> WindowsTerminalSettingsFiles(string local)
+    {
+        var files = new List<string>();
+        string pkgs = Path.Combine(local, "Packages");
+        try
+        {
+            if (Directory.Exists(pkgs))
+            {
+                foreach (var dir in Directory.GetDirectories(pkgs, "Microsoft.WindowsTerminal*").OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
+                    files.Add(Path.Combine(dir, "LocalState", "settings.json"));
+            }
+        }
+        catch { }
+        return files;
     }
 
     private static readonly Dictionary<string, (string Id, string DefaultChord)> SpaceWinCmdMap = new(StringComparer.OrdinalIgnoreCase)
@@ -438,7 +518,20 @@ public sealed class LiveConfigParser
         return outToks;
     }
 
-    private static void ParseRaycast(LiveParseResult res)
+    /// <summary>Incremental scan state for the newest Raycast log (only the appended tail is read).</summary>
+    private sealed class RaycastLogState
+    {
+        public string Path = "";
+        public long Offset;
+        public string Tail = "";
+        public bool HasDoubleTap;
+        public bool HasLeftWin;
+        public string? FirstTotalWithHotkeys;
+    }
+
+    private const int RaycastTailOverlap = 64;
+
+    private void ParseRaycast(LiveParseResult res)
     {
         string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
@@ -454,16 +547,13 @@ public sealed class LiveConfigParser
             {
                 try
                 {
-                    using var fs = new FileStream(latestLog, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                    using var sr = new StreamReader(fs);
-                    string txt = sr.ReadToEnd();
-                    if (txt.Contains("DoubleTapHotkey", StringComparison.OrdinalIgnoreCase) && txt.Contains("LeftWin", StringComparison.OrdinalIgnoreCase))
+                    var st = ScanRaycastLog(latestLog);
+                    if (st.HasDoubleTap && st.HasLeftWin)
                     {
                         res.TokenOverrides["ray.open"] = new() { "Double-Tap", "Win" };
                         res.SyncedSources.Add("Raycast Logs");
                     }
-                    var m = Regex.Match(txt, @"totalWithHotkeys:\s*(\d+)");
-                    if (m.Success && m.Groups[1].Value == "0")
+                    if (st.FirstTotalWithHotkeys == "0")
                     {
                         res.AuditEntries.Add(new HotkeyAuditEntry("Hyper + Window Mgmt", "Raycast Command Hotkeys", "PARITY GAP (0 bound)", "Global",
                             "Raycast Windows has 0 command hotkeys registered (tip: bind Hyper + Window Management hotkeys for cross-OS parity).", true));
@@ -473,6 +563,54 @@ public sealed class LiveConfigParser
             }
         }
 
+        // Script commands: re-read only when a *.ps1 is added, removed or changed.
+        string scriptsSig;
+        try
+        {
+            var di = new DirectoryInfo(scriptsDir);
+            scriptsSig = di.Exists
+                ? string.Join("|", di.EnumerateFiles("*.ps1")
+                    .Select(f => $"{f.Name}:{f.Length}:{f.LastWriteTimeUtc.Ticks}")
+                    .OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+                : "-";
+        }
+        catch { scriptsSig = "-"; }
+        Cached(res, "raycast-scripts", Array.Empty<string>(), part => ParseRaycastScripts(part, scriptsDir), extraSig: scriptsSig);
+    }
+
+    /// <summary>
+    /// Reads only what was appended to the Raycast log since the last scan (the whole file after a rotation or
+    /// truncation) and keeps the same facts the full-file scan used to derive.
+    /// </summary>
+    private RaycastLogState ScanRaycastLog(string path)
+    {
+        var st = _raycastLog;
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        if (st == null || !string.Equals(st.Path, path, StringComparison.OrdinalIgnoreCase) || fs.Length < st.Offset)
+            st = new RaycastLogState { Path = path };
+        if (fs.Length > st.Offset)
+        {
+            fs.Seek(st.Offset, SeekOrigin.Begin);
+            using var sr = new StreamReader(fs);
+            string appended = sr.ReadToEnd();
+            st.Offset = fs.Length;
+            string txt = st.Tail + appended;
+            if (txt.Contains("DoubleTapHotkey", StringComparison.OrdinalIgnoreCase)) st.HasDoubleTap = true;
+            if (txt.Contains("LeftWin", StringComparison.OrdinalIgnoreCase)) st.HasLeftWin = true;
+            if (st.FirstTotalWithHotkeys == null)
+            {
+                var m = Regex.Match(txt, @"totalWithHotkeys:\s*(\d+)");
+                // A number that touches the end of what was read may still be growing; take it on the next scan.
+                if (m.Success && m.Index + m.Length < txt.Length) st.FirstTotalWithHotkeys = m.Groups[1].Value;
+            }
+            st.Tail = txt.Length > RaycastTailOverlap ? txt[^RaycastTailOverlap..] : txt;
+        }
+        _raycastLog = st;
+        return st;
+    }
+
+    private static void ParseRaycastScripts(LiveParseResult res, string scriptsDir)
+    {
         if (Directory.Exists(scriptsDir))
         {
             res.SyncedSources.Add("Raycast Scripts");
@@ -629,52 +767,74 @@ public sealed class LiveConfigParser
         }
     }
 
-    private static void ParseChromeExtensions(LiveParseResult res)
+    /// <summary>
+    /// Extension id -> display name from the newest version folder of each installed extension. Cached until an
+    /// extension folder is added, removed or gains a new version folder (their write times are the signature).
+    /// </summary>
+    private (string Sig, Dictionary<string, string> Names) ChromeExtensionNames(string extDir)
+    {
+        string[] dirs;
+        try { dirs = Directory.Exists(extDir) ? Directory.GetDirectories(extDir) : Array.Empty<string>(); }
+        catch { dirs = Array.Empty<string>(); }
+        Array.Sort(dirs, StringComparer.OrdinalIgnoreCase);
+        string sig = string.Join("|", dirs.Select(d =>
+        {
+            try { return $"{Path.GetFileName(d)}:{Directory.GetLastWriteTimeUtc(d).Ticks}"; }
+            catch { return Path.GetFileName(d); }
+        }));
+        if (_extensionNames is { } cachedNames && cachedNames.Sig == sig) return cachedNames;
+
+        var extNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var dir in dirs)
+        {
+            string eid = Path.GetFileName(dir);
+            string? man = null;
+            try
+            {
+                man = Directory.GetDirectories(dir)
+                    .OrderByDescending(v => Path.GetFileName(v), StringComparer.Ordinal)
+                    .Select(v => Path.Combine(v, "manifest.json"))
+                    .FirstOrDefault(File.Exists);
+            }
+            catch { }
+            if (man == null) continue;
+            try
+            {
+                using var mdoc = JsonDocument.Parse(File.ReadAllText(man));
+                string name = mdoc.RootElement.TryGetProperty("name", out var np) ? np.GetString() ?? eid : eid;
+                if (name.StartsWith("__MSG_", StringComparison.Ordinal) && name.EndsWith("__", StringComparison.Ordinal) && name.Length > 8)
+                {
+                    string msgKey = name[6..^2];
+                    foreach (var loc in new[] { "en", "en_US" })
+                    {
+                        string locPath = Path.Combine(Path.GetDirectoryName(man)!, "_locales", loc, "messages.json");
+                        if (!File.Exists(locPath)) continue;
+                        using var ldoc = JsonDocument.Parse(File.ReadAllText(locPath));
+                        foreach (var lp in ldoc.RootElement.EnumerateObject())
+                        {
+                            if (string.Equals(lp.Name, msgKey, StringComparison.OrdinalIgnoreCase) && lp.Value.TryGetProperty("message", out var mp))
+                            {
+                                name = mp.GetString() ?? name;
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+                extNames[eid] = name;
+            }
+            catch { }
+        }
+        _extensionNames = (sig, extNames);
+        return (sig, extNames);
+    }
+
+    private static void ParseChromeExtensions(LiveParseResult res, Dictionary<string, string> extNames)
     {
         string chromeUser = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "Google", "Chrome", "User Data", "Default");
         string prefsPath = Path.Combine(chromeUser, "Preferences");
-        string extDir = Path.Combine(chromeUser, "Extensions");
         if (!File.Exists(prefsPath)) return;
-
-        // Build extension id -> name map from locally installed extension manifests
-        var extNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        if (Directory.Exists(extDir))
-        {
-            var enumOpts = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true };
-            foreach (var dir in Directory.GetDirectories(extDir))
-            {
-                string eid = Path.GetFileName(dir);
-                var man = Directory.GetFiles(dir, "manifest.json", enumOpts).OrderByDescending(f => f).FirstOrDefault();
-                if (man == null) continue;
-                try
-                {
-                    using var mdoc = JsonDocument.Parse(File.ReadAllText(man));
-                    string name = mdoc.RootElement.TryGetProperty("name", out var np) ? np.GetString() ?? eid : eid;
-                    if (name.StartsWith("__MSG_", StringComparison.Ordinal) && name.EndsWith("__", StringComparison.Ordinal) && name.Length > 8)
-                    {
-                        string msgKey = name[6..^2];
-                        foreach (var loc in new[] { "en", "en_US" })
-                        {
-                            string locPath = Path.Combine(Path.GetDirectoryName(man)!, "_locales", loc, "messages.json");
-                            if (!File.Exists(locPath)) continue;
-                            using var ldoc = JsonDocument.Parse(File.ReadAllText(locPath));
-                            foreach (var lp in ldoc.RootElement.EnumerateObject())
-                            {
-                                if (string.Equals(lp.Name, msgKey, StringComparison.OrdinalIgnoreCase) && lp.Value.TryGetProperty("message", out var mp))
-                                {
-                                    name = mp.GetString() ?? name;
-                                    break;
-                                }
-                            }
-                            break;
-                        }
-                    }
-                    extNames[eid] = name;
-                }
-                catch { }
-            }
-        }
 
         try
         {
@@ -725,7 +885,7 @@ public sealed class LiveConfigParser
         catch { }
     }
 
-    private static void ParseStartMenuHotkeys(LiveParseResult res)
+    private void ParseStartMenuHotkeys(LiveParseResult res)
     {
         var roots = new[]
         {
@@ -736,17 +896,34 @@ public sealed class LiveConfigParser
 
         var enumOpts = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true };
         int found = 0;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var r in roots)
         {
             if (!Directory.Exists(r)) continue;
-            IEnumerable<string> lnks;
-            try { lnks = Directory.EnumerateFiles(r, "*.lnk", enumOpts); }
+            List<FileInfo> lnks;
+            try { lnks = new DirectoryInfo(r).EnumerateFiles("*.lnk", enumOpts).ToList(); }
             catch { continue; }
 
-            foreach (var lnk in lnks)
+            foreach (var fi in lnks)
             {
-                var tokens = ReadLnkHotkey(lnk);
+                string lnk = fi.FullName;
+                seen.Add(lnk);
+                // Only open shortcuts whose size or write time changed since the last scan.
+                long ticks, len;
+                try { ticks = fi.LastWriteTimeUtc.Ticks; len = fi.Length; }
+                catch { continue; }
+                List<string> tokens;
+                if (_lnkCache.TryGetValue(lnk, out var hit) && hit.Ticks == ticks && hit.Length == len)
+                {
+                    tokens = hit.Tokens;
+                }
+                else
+                {
+                    tokens = ReadLnkHotkey(lnk);
+                    _lnkCache[lnk] = (ticks, len, tokens);
+                }
                 if (tokens.Count == 0) continue;
+                tokens = new List<string>(tokens);
                 found++;
                 string name = Path.GetFileNameWithoutExtension(lnk);
                 bool isDisplayOff = name.Contains("Turn Off Display", StringComparison.OrdinalIgnoreCase);
@@ -773,6 +950,7 @@ public sealed class LiveConfigParser
                 }
             }
         }
+        foreach (var stale in _lnkCache.Keys.Where(k => !seen.Contains(k)).ToList()) _lnkCache.Remove(stale);
         if (found > 0) res.SyncedSources.Add($"Start Menu .lnk ({found})");
     }
 

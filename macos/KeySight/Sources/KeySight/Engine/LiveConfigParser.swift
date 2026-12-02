@@ -3,7 +3,13 @@ import Foundation
 /// Live-parses local macOS configuration files so KeySight always reflects actual bindings
 /// (Spaceman config.toml, Hammerspoon init.lua, Hex settings.json, InstantSpaceSwitcher plist,
 /// Ghostty config, tmux.conf, Antigravity CLI keybindings.json, NSUserKeyEquivalents, and macOS symbolic hotkeys).
-public final class LiveConfigParser: Sendable {
+///
+/// Each source's result is cached and keyed by the signature (inode, size, mtime) of the files it reads, so a
+/// re-parse after one config change only re-reads that config. `parseAll()` is thread-safe and meant to run off
+/// the main thread; `shared` is the instance both the controller and the agent server use.
+public final class LiveConfigParser: @unchecked Sendable {
+    public static let shared = LiveConfigParser()
+
     public struct LiveSyncResult: Sendable {
         public var extraShortcuts: [ShortcutItem] = []
         public var tokenOverrides: [String: [String]] = [:]
@@ -14,24 +20,92 @@ public final class LiveConfigParser: Sendable {
         public var syncedSources: [String] = []
         /// Preference plists that contained NSUserKeyEquivalents in this scan (watched individually for changes).
         public var userKeyEquivalentFiles: [String] = []
+
+        public init() {}
+
+        /// Appends another source's result, with the same precedence as parsing it after this one.
+        mutating func merge(_ other: LiveSyncResult) {
+            extraShortcuts.append(contentsOf: other.extraShortcuts)
+            tokenOverrides.merge(other.tokenOverrides) { _, new in new }
+            descriptionOverrides.merge(other.descriptionOverrides) { _, new in new }
+            disabledIDs.formUnion(other.disabledIDs)
+            auditEntries.append(contentsOf: other.auditEntries)
+            if !other.spacemanRulesSummary.isEmpty { spacemanRulesSummary = other.spacemanRulesSummary }
+            syncedSources.append(contentsOf: other.syncedSources)
+            userKeyEquivalentFiles.append(contentsOf: other.userKeyEquivalentFiles)
+        }
     }
+
+    private struct CachedSource {
+        let signature: String
+        let result: LiveSyncResult
+    }
+
+    private struct CachedEquivalents {
+        let signature: String
+        let equivalents: [String: String]
+    }
+
+    /// Serialises parses; guards every cache below.
+    private let lock = NSLock()
+    private var sourceCache: [String: CachedSource] = [:]
+    private var equivalentsCache: [String: CachedEquivalents] = [:]
+    private var extensionNamesCache: (signature: String, names: [String: String])?
 
     public init() {}
 
     public func parseAll() -> LiveSyncResult {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let appSupport = home.appendingPathComponent("Library/Application Support")
+        let prefs = home.appendingPathComponent("Library/Preferences")
         var result = LiveSyncResult()
-        parseSpacemanConfig(into: &result)
-        parseHammerspoonInit(into: &result)
-        parseHexSettings(into: &result)
-        parseInstantSpaceSwitcher(into: &result)
-        parseGhosttyConfig(into: &result)
-        parseTmuxConfig(into: &result)
-        parseVsCodeAndAntigravity(into: &result)
-        parseAntigravityCLIKeybindings(into: &result)
-        parseChromeExtensions(into: &result)
-        parseSymbolicHotkeys(into: &result)
+
+        func cached(_ key: String, _ inputs: [URL], extra: String = "", _ parse: (inout LiveSyncResult) -> Void) {
+            let sig = inputs.map { Self.fileSignature($0.path) }.joined(separator: "|") + extra
+            if let hit = sourceCache[key], hit.signature == sig {
+                result.merge(hit.result)
+                return
+            }
+            var fresh = LiveSyncResult()
+            parse(&fresh)
+            sourceCache[key] = CachedSource(signature: sig, result: fresh)
+            result.merge(fresh)
+        }
+
+        cached("spaceman", [appSupport.appendingPathComponent("Spaceman/config.toml")]) { parseSpacemanConfig(into: &$0) }
+        cached("hammerspoon", [home.appendingPathComponent(".hammerspoon/init.lua")]) { parseHammerspoonInit(into: &$0) }
+        cached("hex", [appSupport.appendingPathComponent("hex/settings.json")]) { parseHexSettings(into: &$0) }
+        cached("instantspaceswitcher", [prefs.appendingPathComponent("com.interversehq.InstantSpaceSwitcher.cmdtab.plist")]) {
+            parseInstantSpaceSwitcher(into: &$0)
+        }
+        cached("ghostty", [home.appendingPathComponent(".config/ghostty/config")]) { parseGhosttyConfig(into: &$0) }
+        cached("tmux", [home.appendingPathComponent(".tmux.conf")]) { parseTmuxConfig(into: &$0) }
+        cached("ide", [
+            appSupport.appendingPathComponent("Antigravity/User/keybindings.json"),
+            appSupport.appendingPathComponent("Code/User/keybindings.json")
+        ]) { parseVsCodeAndAntigravity(into: &$0) }
+        cached("antigravity-cli", [home.appendingPathComponent(".gemini/antigravity-cli/keybindings.json")]) {
+            parseAntigravityCLIKeybindings(into: &$0)
+        }
+        let chromeDefault = appSupport.appendingPathComponent("Google/Chrome/Default")
+        let extensionNames = chromeExtensionNames(extDir: chromeDefault.appendingPathComponent("Extensions"))
+        cached("chrome", [chromeDefault.appendingPathComponent("Preferences")], extra: "|ext:\(extensionNames.signature)") {
+            parseChromeExtensions(into: &$0, extNames: extensionNames.names)
+        }
+        cached("symbolichotkeys", [prefs.appendingPathComponent("com.apple.symbolichotkeys.plist")]) { parseSymbolicHotkeys(into: &$0) }
+        // NSUserKeyEquivalents keeps its own per-plist cache: a directory listing plus one stat per plist.
         parseUserKeyEquivalents(into: &result)
         return result
+    }
+
+    /// Cheap identity of a file: inode, size and modification time ("-" when missing).
+    public static func fileSignature(_ path: String) -> String {
+        var st = stat()
+        guard stat(path, &st) == 0 else { return "-" }
+        return "\(st.st_ino):\(st.st_size):\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)"
     }
 
     // MARK: - 1. Spaceman config.toml
@@ -489,15 +563,16 @@ public final class LiveConfigParser: Sendable {
 
     // MARK: - 9. Chrome Extensions (macOS Preferences + _locales parity with Windows!)
 
-    private func parseChromeExtensions(into result: inout LiveSyncResult) {
-        let chromeDefault = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Google/Chrome/Default")
-        let prefsURL = chromeDefault.appendingPathComponent("Preferences")
-        let extDir = chromeDefault.appendingPathComponent("Extensions")
-        guard let data = try? Data(contentsOf: prefsURL),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let extObj = root["extensions"] as? [String: Any],
-              let cmdsObj = extObj["commands"] as? [String: [String: Any]] else { return }
+    /// Extension id -> display name from the newest version folder of each installed extension. Cached until an
+    /// extension folder is added, removed or gains a new version folder (their mtimes are the signature).
+    private func chromeExtensionNames(extDir: URL) -> (signature: String, names: [String: String]) {
+        let ids = ((try? FileManager.default.contentsOfDirectory(atPath: extDir.path)) ?? []).sorted()
+        let signature = Self.fileSignature(extDir.path) + "/" + ids.map {
+            "\($0)=\(Self.fileSignature(extDir.appendingPathComponent($0).path))"
+        }.joined(separator: ",")
+        if let cachedNames = extensionNamesCache, cachedNames.signature == signature {
+            return cachedNames
+        }
 
         var extNames: [String: String] = [:]
         if let dirs = try? FileManager.default.contentsOfDirectory(at: extDir, includingPropertiesForKeys: nil) {
@@ -526,6 +601,17 @@ public final class LiveConfigParser: Sendable {
                 extNames[eid] = name
             }
         }
+        extensionNamesCache = (signature, extNames)
+        return (signature, extNames)
+    }
+
+    private func parseChromeExtensions(into result: inout LiveSyncResult, extNames: [String: String]) {
+        let prefsURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Google/Chrome/Default/Preferences")
+        guard let data = try? Data(contentsOf: prefsURL),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let extObj = root["extensions"] as? [String: Any],
+              let cmdsObj = extObj["commands"] as? [String: [String: Any]] else { return }
 
         result.syncedSources.append("Chrome Extensions")
         for (key, info) in cmdsObj {
@@ -624,16 +710,31 @@ public final class LiveConfigParser: Sendable {
         let prefsDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Preferences")
         guard let files = try? FileManager.default.contentsOfDirectory(at: prefsDir, includingPropertiesForKeys: nil) else { return }
         var foundCount = 0
-        for file in files where file.pathExtension == "plist" {
+        var seenPaths = Set<String>()
+        for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where file.pathExtension == "plist" {
             let domain = file.deletingPathExtension().lastPathComponent
             if domain.hasPrefix("com.apple.") && domain != "com.apple.finder" && domain != "com.apple.Safari" {
                 continue
             }
-            guard let data = try? Data(contentsOf: file),
-                  let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-                  let equivs = dict["NSUserKeyEquivalents"] as? [String: String],
-                  !equivs.isEmpty else { continue }
-            result.userKeyEquivalentFiles.append(file.path)
+            // Only re-read plists whose inode/size/mtime changed since the last scan.
+            let path = file.path
+            seenPaths.insert(path)
+            let sig = Self.fileSignature(path)
+            let equivs: [String: String]
+            if let hit = equivalentsCache[path], hit.signature == sig {
+                equivs = hit.equivalents
+            } else {
+                if let data = try? Data(contentsOf: file),
+                   let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                   let found = dict["NSUserKeyEquivalents"] as? [String: String] {
+                    equivs = found
+                } else {
+                    equivs = [:]
+                }
+                equivalentsCache[path] = CachedEquivalents(signature: sig, equivalents: equivs)
+            }
+            guard !equivs.isEmpty else { continue }
+            result.userKeyEquivalentFiles.append(path)
 
             let appProfile = CuratedCatalog.profile(forBundleID: domain)
             let appID = appProfile?.id ?? domain
@@ -670,6 +771,9 @@ public final class LiveConfigParser: Sendable {
                     keywords: ["custom", menuTitle.lowercased(), appName.lowercased()]
                 ))
             }
+        }
+        for stale in equivalentsCache.keys where !seenPaths.contains(stale) {
+            equivalentsCache[stale] = nil
         }
         if foundCount > 0 {
             result.syncedSources.append("NSUserKeyEquivalents (\(foundCount))")

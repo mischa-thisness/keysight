@@ -153,7 +153,7 @@ public sealed class ContextHudWindow : Window
         rightBtns.Children.Add(WithGap(UiFactory.ActionButton("", () => _ctrl.OpenEditor(null), padH: 8, tooltip: "Add Custom Shortcut", fluentIcon: "\uE710")));
         rightBtns.Children.Add(WithGap(UiFactory.ActionButton("", () =>
         {
-            _ctrl.RebuildCatalog(includeWin32Probes: true);
+            _ = _ctrl.ReloadLiveConfigAsync(includeWin32Probes: true, reason: "manual rescan"); // refreshes the view when applied
             _ctrl.RefreshRunningApps();
             _ = _ctrl.KeychronEngine.RefreshAsync(notifyIfUnchanged: true);
             _ctrl.RefreshLiveMenusForActiveApp(force: true);

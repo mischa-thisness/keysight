@@ -86,7 +86,8 @@ public final class KeySightController: ObservableObject {
     @Published public var state: PersistedState
 
     // MARK: - Subsystems
-    public let liveConfigParser = LiveConfigParser()
+    /// Shared with the agent server so both reuse the same per-source parse cache.
+    public let liveConfigParser = LiveConfigParser.shared
     public let axMenuScraper = AXMenuScraper()
     public let xrayInspector = XRayInspector()
     public let persistence = PersistenceStore()
@@ -95,6 +96,10 @@ public final class KeySightController: ObservableObject {
     public let rebindEngine = ShortcutRebindEngine()
     public let keychronStudioVM = KeychronStudioVM()
     private var configWatcher: ConfigFileWatcher?
+    /// Last live config parse; `rebuildCatalog()` merges it without touching the disk.
+    private var lastLiveResult = LiveConfigParser.LiveSyncResult()
+    /// Config parsing runs here, never on the main thread (except once at launch).
+    private let liveParseQueue = DispatchQueue(label: "us.thisness.keysight.liveparse", qos: .utility)
     public var windowManager: OverlayWindowManager?
 
     private struct LiveChordKey: Hashable {
@@ -124,7 +129,7 @@ public final class KeySightController: ObservableObject {
             self.hudScope = savedScope
         }
         setupConfigFileWatcher()
-        rebuildCatalog()
+        applyLiveConfig(liveConfigParser.parseAll()) // once, synchronously, so the catalog is complete at launch
         refreshRunningApps()
         captureCurrentFrontmostApp()
         setupWorkspaceObserver()
@@ -161,9 +166,33 @@ public final class KeySightController: ObservableObject {
 
     // MARK: - Catalog & Live Config Sync
 
-    public func rebuildCatalog() {
-        let live = liveConfigParser.parseAll()
+    /// Re-parses every live config source on a background queue (cached per source, so unchanged files are not
+    /// re-read) and then applies the result on the main actor. Use this for explicit refreshes and watcher events.
+    public func reloadLiveConfig(reason: String? = nil) {
+        let parser = liveConfigParser
+        liveParseQueue.async { [weak self] in
+            let live = parser.parseAll()
+            Task { @MainActor in
+                guard let self else { return }
+                self.applyLiveConfig(live)
+                if let reason {
+                    self.lastLiveSyncEvent = "Live synced \(reason)"
+                }
+            }
+        }
+    }
+
+    /// Adopts a parse result produced off the main thread and rebuilds the merged catalog from it.
+    public func applyLiveConfig(_ live: LiveConfigParser.LiveSyncResult) {
+        lastLiveResult = live
         configWatcher?.setUserKeyEquivalentFiles(live.userKeyEquivalentFiles)
+        rebuildCatalog()
+    }
+
+    /// Rebuilds the merged catalog (curated + last live parse + overrides + firmware + custom) without re-reading
+    /// any config file. Call `reloadLiveConfig()` to pick up config changes.
+    public func rebuildCatalog() {
+        let live = lastLiveResult
         var sources = live.syncedSources
         if keychronSnapshot != nil && !sources.contains("Keychron Q12 HE EEPROM") {
             sources.append("Keychron Q12 HE EEPROM")
@@ -356,13 +385,12 @@ public final class KeySightController: ObservableObject {
         configWatcher = ConfigFileWatcher { [weak self] sourceLabel in
             Task { @MainActor in
                 guard let self else { return }
-                self.rebuildCatalog()
+                self.reloadLiveConfig(reason: sourceLabel)
                 // Only App Shortcuts (NSUserKeyEquivalents) change what the menu bar scraper sees.
                 if sourceLabel == ConfigFileWatcher.userKeyEquivalentsLabel {
                     self.axMenuScraper.invalidateCache()
                     self.refreshLiveMenusForActiveApp(force: true)
                 }
-                self.lastLiveSyncEvent = "Live synced \(sourceLabel)"
             }
         }
     }
@@ -1442,7 +1470,7 @@ public final class KeySightController: ObservableObject {
         case "search":
             toggleHUD(forceOpen: true, scope: .allApps, initialQuery: query ?? "")
         case "audit", "conflicts":
-            rebuildCatalog()
+            reloadLiveConfig()
             toggleHUD(forceOpen: true, scope: .auditConflicts)
         case "status":
             writeLiveStatusSnapshot()
@@ -1461,7 +1489,7 @@ public final class KeySightController: ObservableObject {
         case "settings":
             openSettings()
         case "refresh":
-            rebuildCatalog()
+            reloadLiveConfig(reason: "manual refresh")
             refreshRunningApps()
             refreshKeychronFirmware()
             refreshLiveMenusForActiveApp(force: true)

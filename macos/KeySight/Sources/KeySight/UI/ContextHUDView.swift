@@ -186,7 +186,7 @@ public struct ContextHUDView: View {
                 .help("Add Custom Shortcut")
 
                 Button(action: {
-                    controller.rebuildCatalog()
+                    controller.reloadLiveConfig(reason: "manual refresh")
                     controller.refreshRunningApps()
                     controller.refreshKeychronFirmware()
                     controller.refreshLiveMenusForActiveApp(force: true)

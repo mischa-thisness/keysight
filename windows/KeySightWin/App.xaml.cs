@@ -135,7 +135,8 @@ public partial class App : System.Windows.Application
             }
         };
 
-        _ctrl.RebuildCatalog(includeWin32Probes: true);
+        // Full audit including RegisterHotKey probes, off the UI thread (the constructor already parsed without them).
+        _ = _ctrl.ReloadLiveConfigAsync(includeWin32Probes: true);
         _ctrl.TrayNeedsUpdate += RefreshTrayVisuals;
         SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
         RefreshTrayVisuals();
@@ -259,7 +260,7 @@ public partial class App : System.Windows.Application
 
         AddAction(menu, "Rescan Live Menus & Local Configs", () =>
         {
-            _ctrl.RebuildCatalog(includeWin32Probes: true);
+            _ = _ctrl.ReloadLiveConfigAsync(includeWin32Probes: true, reason: "manual rescan");
             _ctrl.RefreshRunningApps();
             _ = _ctrl.KeychronEngine.RefreshAsync(notifyIfUnchanged: true);
             _ctrl.RefreshLiveMenusForActiveApp(force: true);

@@ -1157,8 +1157,10 @@ public final class KeySightAgentServer: @unchecked Sendable {
         let conflictsOnly = (args["conflicts_only"] as? Bool) ?? false
         let includeErg = (args["include_ergonomic_suggestions"] as? Bool) ?? true
 
+        // Parse on this server thread (cached per source); the main actor only merges the result.
+        let fresh = LiveConfigParser.shared.parseAll()
         guard let (audits, all) = runOnMain({ ctrl -> ([HotkeyAuditEntry], [ShortcutItem]) in
-            ctrl.rebuildCatalog()
+            ctrl.applyLiveConfig(fresh)
             return (ctrl.auditEntries, ctrl.allKnownShortcuts)
         }) else { return (false, ["ok": false, "error": "controller_unavailable"]) }
 
@@ -1775,10 +1777,11 @@ public final class KeySightAgentServer: @unchecked Sendable {
     private func executeReload(_ args: [String: Any]) -> (Bool, [String: Any]) {
         let includeKeychron = (args["include_keychron"] as? Bool) ?? true
         let includeLiveMenus = (args["include_live_menus"] as? Bool) ?? true
+        let fresh = LiveConfigParser.shared.parseAll() // off the main thread
         guard let res = runOnMain({ ctrl -> [String: Any] in
             let sharedCustom = KeySightSharedConfig.loadCustomShortcuts()
             if !sharedCustom.isEmpty { ctrl.state.customShortcuts = sharedCustom }
-            ctrl.rebuildCatalog()
+            ctrl.applyLiveConfig(fresh)
             ctrl.refreshRunningApps()
             if includeKeychron { ctrl.refreshKeychronFirmware() }
             if includeLiveMenus { ctrl.refreshLiveMenusForActiveApp(force: true) }

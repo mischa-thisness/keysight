@@ -537,6 +537,8 @@ public sealed class KeySightAgentServer : IDisposable
 
     // Standalone state (used only when --mcp runs without the GUI app)
     private List<ShortcutItem>? _standaloneCatalog;
+    /// <summary>Kept across standalone re-audits so unchanged config sources come from its per-source cache.</summary>
+    private readonly LiveConfigParser _standaloneParser = new();
     private List<HotkeyAuditEntry>? _standaloneAudits;
     private List<string> _standaloneSources = new();
 
@@ -572,7 +574,7 @@ public sealed class KeySightAgentServer : IDisposable
             }
             if (added)
             {
-                _ctrl.RebuildCatalog(includeWin32Probes: false);
+                _ctrl.RebuildCatalog();
                 _ctrl.SaveState();
             }
             else if (_ctrl.State.CustomShortcuts.Count > 0 && !File.Exists(KeySightSharedConfig.CustomShortcutsPath))
@@ -1082,7 +1084,9 @@ public sealed class KeySightAgentServer : IDisposable
                     var args = new JsonObject();
                     if (qp.TryGetValue("app", out var a)) args["app"] = a;
                     if (qp.TryGetValue("conflicts_only", out var co)) args["conflicts_only"] = co.Equals("true", StringComparison.OrdinalIgnoreCase);
-                    var (_, res) = await ExecuteToolAsync("keysight_audit_conflicts", args).ConfigureAwait(false);
+                    // Plain GET reads the live catalog (kept current by the config watcher); the RegisterHotKey
+                    // occupancy probes only run for an explicit keysight_audit_conflicts tool call.
+                    var (_, res) = await ExecuteAuditConflictsAsync(args, refreshWithProbes: false).ConfigureAwait(false);
                     return JsonResp(200, res);
                 }
                 case "api/v1/shortcuts":
@@ -1256,8 +1260,7 @@ public sealed class KeySightAgentServer : IDisposable
     private void EnsureStandaloneCatalog()
     {
         if (_standaloneCatalog != null) return;
-        var parser = new LiveConfigParser();
-        var live = parser.ParseAll(includeWin32Probes: false);
+        var live = _standaloneParser.ParseAll(includeWin32Probes: false);
         _standaloneSources = new List<string>(live.SyncedSources);
         var merged = new List<ShortcutItem>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1640,7 +1643,7 @@ public sealed class KeySightAgentServer : IDisposable
         return (true, new { ok = true, count = apps.Count, apps });
     }
 
-    private async Task<(bool, object)> ExecuteAuditConflictsAsync(JsonObject args)
+    private async Task<(bool, object)> ExecuteAuditConflictsAsync(JsonObject args, bool refreshWithProbes = true)
     {
         string appFilter = (GetString(args, "app") ?? "").Trim();
         bool conflictsOnly = GetBool(args, "conflicts_only", false);
@@ -1650,9 +1653,10 @@ public sealed class KeySightAgentServer : IDisposable
         List<ShortcutItem> all;
         if (_ctrl != null)
         {
+            // Parsing and probes run on a worker thread; the UI thread only merges the result.
+            if (refreshWithProbes) await _ctrl.ReloadLiveConfigAsync(includeWin32Probes: true).ConfigureAwait(false);
             (entries, all) = await RunOnUiAsync(() =>
             {
-                _ctrl.RebuildCatalog(includeWin32Probes: true);
                 return (new List<HotkeyAuditEntry>(_ctrl.AuditEntries), _ctrl.AllKnownShortcuts());
             }).ConfigureAwait(false);
         }
@@ -1839,7 +1843,7 @@ public sealed class KeySightAgentServer : IDisposable
                 await RunOnUiAsync(() =>
                 {
                     _ctrl.State.CustomShortcuts = updated;
-                    _ctrl.RebuildCatalog(includeWin32Probes: false);
+                    _ctrl.RebuildCatalog();
                     _ctrl.SaveState();
                     return true;
                 }).ConfigureAwait(false);
@@ -2597,11 +2601,12 @@ public sealed class KeySightAgentServer : IDisposable
 
         if (_ctrl != null)
         {
+            await _ctrl.ReloadLiveConfigAsync(includeWin32Probes: true).ConfigureAwait(false); // off the UI thread
             var res = await RunOnUiAsync(() =>
             {
                 var sharedCustom = KeySightSharedConfig.LoadCustomShortcuts();
                 if (sharedCustom.Count > 0) _ctrl.State.CustomShortcuts = sharedCustom;
-                _ctrl.RebuildCatalog(includeWin32Probes: true);
+                _ctrl.RebuildCatalog();
                 _ctrl.RefreshRunningApps();
                 if (includeLiveMenus) _ctrl.RefreshLiveMenusForActiveApp(force: true);
                 return new
@@ -2896,7 +2901,7 @@ public sealed class KeySightAgentServer : IDisposable
             ["/api/v1/status"] = new { get = new { summary = "Unified live KeySight status snapshot" } },
             ["/api/v1/shortcuts"] = new { get = new { summary = "Search shortcuts across apps, categories, and key chords" } },
             ["/api/v1/apps"] = new { get = new { summary = "List indexed application profiles and counts" } },
-            ["/api/v1/conflicts"] = new { get = new { summary = "Run cross-layer shortcut conflict & Win32 occupancy audit" } },
+            ["/api/v1/conflicts"] = new { get = new { summary = "Cross-layer shortcut conflict audit of the live catalog (Win32 occupancy probes run via the keysight_audit_conflicts tool)" } },
             ["/api/v1/config"] = new { get = new { summary = "Read sanitized ~/.config/keysight/config.json" } },
             ["/api/v1/events"] = new { get = new { summary = "Real-time Server-Sent Events (SSE) state stream" } },
             ["/api/v1/tool/{tool_name}"] = new { post = new { summary = "Invoke any of the 10 KeySight MCP tools via REST JSON" } }

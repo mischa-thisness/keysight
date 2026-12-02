@@ -201,7 +201,7 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
 
     @objc private func toggleHUD() { controller.toggleHUD() }
     @objc private func openAudit() {
-        controller.rebuildCatalog()
+        controller.reloadLiveConfig()
         controller.toggleHUD(forceOpen: true, scope: .auditConflicts)
     }
     @objc private func openTrainer() { controller.openTrainer(tab: .liveArena) }
@@ -211,7 +211,7 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
     @objc private func openKeychronStudio() { controller.openKeychronStudio() }
     @objc private func grantAccessibility() { controller.requestAccessibilityPermission() }
     @objc private func rescan() {
-        controller.rebuildCatalog()
+        controller.reloadLiveConfig(reason: "manual rescan")
         controller.refreshRunningApps()
         controller.refreshKeychronFirmware()
         controller.refreshLiveMenusForActiveApp(force: true)

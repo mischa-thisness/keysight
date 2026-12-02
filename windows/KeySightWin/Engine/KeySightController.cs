@@ -39,6 +39,8 @@ public sealed class KeySightController : IDisposable
     public KeychronHidEngine KeychronEngine { get; } = new();
     public ShortcutRebindEngine RebindEngine { get; } = new();
     private ConfigFileWatcher? _configWatcher;
+    /// <summary>Last live config parse; RebuildCatalog() merges it without touching the disk.</summary>
+    private LiveParseResult _lastLive = new();
 
     // Active Foreground App State (last non-KeySight window)
     public string ActiveAppProcess { get; private set; } = "Antigravity";
@@ -134,7 +136,8 @@ public sealed class KeySightController : IDisposable
             HudScope = saved;
 
         UpdateDailyStreak();
-        RebuildCatalog(includeWin32Probes: includeInitialWin32Probes);
+        // Once, synchronously, so the catalog is complete at launch; every later parse runs off the UI thread.
+        ApplyLiveResult(LiveParser.ParseAll(includeInitialWin32Probes));
         RefreshRunningApps();
         CaptureCurrentForegroundApp();
         SyncSettingsToEventEngine();
@@ -150,13 +153,8 @@ public sealed class KeySightController : IDisposable
             KeychronEngine.StartOneShotSync();
             _configWatcher = new ConfigFileWatcher(src =>
             {
-                _dispatcher.BeginInvoke(() =>
-                {
-                    // Config files never change what UI Automation scrapes from app menus, so the UIA cache stays.
-                    RebuildCatalog(includeWin32Probes: false);
-                    LastLiveSyncEvent = $"Live synced {src}";
-                    NotifyChanged();
-                });
+                // Config files never change what UI Automation scrapes from app menus, so the UIA cache stays.
+                _ = ReloadLiveConfigAsync(includeWin32Probes: false, reason: src);
             });
             _configWatcher.Start();
         }
@@ -305,9 +303,37 @@ public sealed class KeySightController : IDisposable
         NotifyChanged();
     }
 
-    public void RebuildCatalog(bool includeWin32Probes = true)
+    /// <summary>
+    /// Re-parses the live config sources on a worker thread (cached per source, so unchanged files are not re-read;
+    /// RegisterHotKey occupancy probes only when asked) and applies the result on the UI thread.
+    /// The returned task completes after the catalog has been rebuilt.
+    /// </summary>
+    public async Task ReloadLiveConfigAsync(bool includeWin32Probes, string? reason = null)
     {
-        var live = LiveParser.ParseAll(includeWin32Probes);
+        var parser = LiveParser;
+        var live = await Task.Run(() => parser.ParseAll(includeWin32Probes)).ConfigureAwait(false);
+        await _dispatcher.InvokeAsync(() =>
+        {
+            ApplyLiveResult(live);
+            if (reason != null) LastLiveSyncEvent = $"Live synced {reason}";
+            NotifyChanged();
+        });
+    }
+
+    /// <summary>Adopts a parse result and rebuilds the merged catalog from it (UI thread).</summary>
+    public void ApplyLiveResult(LiveParseResult live)
+    {
+        _lastLive = live;
+        RebuildCatalog();
+    }
+
+    /// <summary>
+    /// Rebuilds the merged catalog (curated + last live parse + overrides + firmware + custom) without re-reading any
+    /// config file. Use ReloadLiveConfigAsync to pick up config changes.
+    /// </summary>
+    public void RebuildCatalog()
+    {
+        var live = _lastLive;
         var sources = new List<string>(live.SyncedSources);
         if (KeychronSnapshot != null && !sources.Contains("Keychron Q12 HE EEPROM"))
             sources.Add("Keychron Q12 HE EEPROM");
@@ -396,7 +422,7 @@ public sealed class KeySightController : IDisposable
             if (snap != null)
             {
                 KeychronFirmwareShortcuts = KeychronHidEngine.BuildFirmwareShortcuts(snap);
-                RebuildCatalog(includeWin32Probes: false);
+                RebuildCatalog();
                 if (changed)
                 {
                     LastLiveSyncEvent = "Keychron Q12 HE firmware updated";
@@ -408,7 +434,7 @@ public sealed class KeySightController : IDisposable
             else
             {
                 KeychronFirmwareShortcuts = new();
-                RebuildCatalog(includeWin32Probes: false);
+                RebuildCatalog();
             }
             NotifyChanged();
             TrayNeedsUpdate?.Invoke();
@@ -802,7 +828,7 @@ public sealed class KeySightController : IDisposable
             {
                 State.Overrides[item.Id] = new List<string>(tokens);
             }
-            RebuildCatalog(includeWin32Probes: false);
+            RebuildCatalog();
             SaveState();
             LastLiveSyncEvent = $"Rebound {item.Title}";
             ShowToast(new CoachToast(CoachToastKind.Info, $"Shortcut Rebound: {item.Title}",
@@ -823,7 +849,7 @@ public sealed class KeySightController : IDisposable
         found.Description = string.IsNullOrWhiteSpace(description) ? "Custom user shortcut." : description;
         found.Tokens = new List<string>(tokens);
         found.IsGlobal = isGlobal;
-        RebuildCatalog(includeWin32Probes: false);
+        RebuildCatalog();
         SaveState();
         NotifyChanged();
     }
@@ -833,7 +859,7 @@ public sealed class KeySightController : IDisposable
         var existing = CuratedAndConfigShortcuts.FirstOrDefault(s => s.Id == id);
         if (existing != null) RebindEngine.ResetRealRebind(existing);
         State.Overrides.Remove(id);
-        RebuildCatalog(includeWin32Probes: false);
+        RebuildCatalog();
         SaveState();
         NotifyChanged();
     }
@@ -855,7 +881,7 @@ public sealed class KeySightController : IDisposable
             IsCustom = true,
             Keywords = new() { title.ToLowerInvariant(), appName.ToLowerInvariant(), "custom" }
         });
-        RebuildCatalog(includeWin32Probes: false);
+        RebuildCatalog();
         SaveState();
         NotifyChanged();
     }
@@ -866,7 +892,7 @@ public sealed class KeySightController : IDisposable
         State.PinnedIds.Remove(id);
         State.MasteredIds.Remove(id);
         State.Cards.Remove(id);
-        RebuildCatalog(includeWin32Probes: false);
+        RebuildCatalog();
         SaveState();
         NotifyChanged();
     }
@@ -1272,25 +1298,28 @@ public sealed class KeySightController : IDisposable
                     case "keychron": OpenKeychronStudio(); tcs.SetResult("{\"ok\":true,\"action\":\"keychron\"}"); break;
                     case "settings": OpenSettings(); tcs.SetResult("{\"ok\":true,\"action\":\"settings\"}"); break;
                     case "refresh":
-                        RebuildCatalog(includeWin32Probes: true);
                         RefreshRunningApps();
                         _ = KeychronEngine.RefreshAsync(notifyIfUnchanged: true);
                         RefreshLiveMenusForActiveApp(force: true);
-                        NotifyChanged();
-                        tcs.SetResult($"{{\"ok\":true,\"shortcuts\":{CuratedAndConfigShortcuts.Count}}}");
+                        ReloadLiveConfigAsync(includeWin32Probes: true, reason: "manual refresh").ContinueWith(_ =>
+                            _dispatcher.BeginInvoke(() =>
+                                tcs.TrySetResult($"{{\"ok\":true,\"shortcuts\":{CuratedAndConfigShortcuts.Count}}}")),
+                            TaskScheduler.Default);
                         break;
                     case "audit":
                     case "conflicts":
-                        RebuildCatalog(includeWin32Probes: true);
-                        tcs.SetResult(JsonSerializer.Serialize(new
-                        {
-                            ok = true,
-                            synced_sources = SyncedConfigSources,
-                            total_shortcuts = CuratedAndConfigShortcuts.Count,
-                            keychron_connected = KeychronSnapshot != null,
-                            conflicts = AuditEntries.Count(a => a.IsConflict),
-                            entries = AuditEntries
-                        }, new JsonSerializerOptions { WriteIndented = true }));
+                        ReloadLiveConfigAsync(includeWin32Probes: true).ContinueWith(_ =>
+                            _dispatcher.BeginInvoke(() =>
+                                tcs.TrySetResult(JsonSerializer.Serialize(new
+                                {
+                                    ok = true,
+                                    synced_sources = SyncedConfigSources,
+                                    total_shortcuts = CuratedAndConfigShortcuts.Count,
+                                    keychron_connected = KeychronSnapshot != null,
+                                    conflicts = AuditEntries.Count(a => a.IsConflict),
+                                    entries = AuditEntries
+                                }, new JsonSerializerOptions { WriteIndented = true }))),
+                            TaskScheduler.Default);
                         break;
                     case "status":
                         tcs.SetResult(JsonSerializer.Serialize(new
