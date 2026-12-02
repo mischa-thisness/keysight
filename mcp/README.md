@@ -76,7 +76,15 @@ python3 mcp/keysight_mcp.py --http --port 18430
 
 # Run isolated end-to-end self-test (zero mutation to your real ~/.config/keysight/)
 python3 mcp/keysight_mcp.py --self-test
+
+# Same suite through unittest directly (stdlib only; tests live in mcp/tests/)
+python3 -m unittest discover -s mcp/tests -v
 ```
+
+`--self-test` runs the `mcp/tests` unittest suite: protocol, tools, guardrails, HTTP auth, the stdio proxy,
+and malformed-input handling. Each test uses its own
+temporary `KEYSIGHT_CONFIG_DIR` and a closed proxy port, so it never touches your real config or a running app.
+The suite ships with the repository; a copy of `keysight_mcp.py` on its own reports that the tests are missing.
 
 ---
 

@@ -1,0 +1,266 @@
+"""MCP protocol, tool and guardrail tests for the standalone Python engine (was `--self-test` steps 1-2)."""
+from __future__ import annotations
+
+import unittest
+from pathlib import Path
+
+from _support import IsolatedConfigTestCase, ks
+
+
+class ProtocolTests(IsolatedConfigTestCase):
+    def test_initialize_negotiates_2026_01_26(self) -> None:
+        init = self.rpc("initialize", {"protocolVersion": "2026-01-26"})
+        self.assertEqual(init["result"]["protocolVersion"], "2026-01-26")
+
+    def test_initialize_falls_back_for_unknown_version(self) -> None:
+        init = self.rpc("initialize", {"protocolVersion": "1999-01-01"})
+        self.assertEqual(init["result"]["protocolVersion"], "2025-11-25")
+
+    def test_notification_gets_no_response(self) -> None:
+        self.assertIsNone(self.engine.handle_jsonrpc({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+
+    def test_ping(self) -> None:
+        self.assertEqual(self.rpc("ping")["result"], {})
+
+    def test_tools_list_has_ten_annotated_tools(self) -> None:
+        tools = self.rpc("tools/list")["result"]["tools"]
+        self.assertEqual(len(tools), 10)
+        self.assertTrue(all("annotations" in t for t in tools))
+
+    def test_every_resource_reads(self) -> None:
+        uris = [r["uri"] for r in self.rpc("resources/list")["result"]["resources"]]
+        self.assertEqual(len(uris), 4, uris)
+        for i, uri in enumerate(uris, 10):
+            with self.subTest(uri=uri):
+                rr = self.rpc("resources/read", {"uri": uri}, rid=i)
+                self.assertTrue(rr["result"]["contents"][0]["text"])
+
+    def test_unknown_resource_is_invalid_params(self) -> None:
+        self.assertEqual(self.rpc("resources/read", {"uri": "keysight://nope"})["error"]["code"], -32602)
+
+    def test_every_prompt_renders(self) -> None:
+        prompts = [p["name"] for p in self.rpc("prompts/list")["result"]["prompts"]]
+        self.assertEqual(len(prompts), 3, prompts)
+        for i, name in enumerate(prompts, 21):
+            with self.subTest(prompt=name):
+                pg = self.rpc("prompts/get", {"name": name, "arguments": {"app": "VS Code", "workflow": "coding"}}, rid=i)
+                self.assertTrue(pg["result"]["messages"])
+
+    def test_unknown_method(self) -> None:
+        self.assertEqual(self.rpc("no/such/method")["error"]["code"], -32601)
+
+
+class MalformedInputTests(IsolatedConfigTestCase):
+    """Malformed requests get a JSON-RPC error; none of them may raise out of handle_jsonrpc."""
+
+    def test_batch_array_is_invalid_request(self) -> None:
+        resp = self.engine.handle_jsonrpc([{"jsonrpc": "2.0", "id": 1, "method": "ping"}])
+        self.assertEqual(resp["error"]["code"], -32600)
+        self.assertIsNone(resp["id"])
+
+    def test_scalar_and_null_requests_are_invalid(self) -> None:
+        for req in (None, 42, "ping", True):
+            with self.subTest(req=req):
+                self.assertEqual(self.engine.handle_jsonrpc(req)["error"]["code"], -32600)
+
+    def test_non_numeric_limit_is_invalid_params(self) -> None:
+        resp = self.rpc("tools/call", {"name": "keysight_search_shortcuts", "arguments": {"limit": "abc"}}, rid=7)
+        self.assertEqual(resp["id"], 7)
+        self.assertEqual(resp["error"]["code"], -32602)
+        self.assertIn("keysight_search_shortcuts", resp["error"]["message"])
+
+    def test_null_and_overflowing_limit_are_invalid_params(self) -> None:
+        for bad in (None, float("inf"), [], {}):
+            with self.subTest(limit=bad):
+                resp = self.rpc("tools/call", {"name": "keysight_search_shortcuts", "arguments": {"limit": bad}})
+                self.assertEqual(resp["error"]["code"], -32602)
+
+    def test_array_arguments_are_invalid_params(self) -> None:
+        resp = self.rpc("tools/call", {"name": "keysight_status", "arguments": []})
+        self.assertEqual(resp["error"]["code"], -32602)
+
+    def test_string_arguments_are_invalid_params(self) -> None:
+        resp = self.rpc("tools/call", {"name": "keysight_status", "arguments": "include_sources"})
+        self.assertEqual(resp["error"]["code"], -32602)
+
+    def test_missing_arguments_mean_empty_object(self) -> None:
+        resp = self.rpc("tools/call", {"name": "keysight_status"})
+        self.assertFalse(resp["result"]["isError"])
+
+    def test_non_object_params_are_ignored(self) -> None:
+        resp = self.engine.handle_jsonrpc({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": [1, 2]})
+        self.assertEqual(len(resp["result"]["tools"]), 10)
+
+    def test_array_prompt_arguments_are_invalid_params(self) -> None:
+        resp = self.rpc("prompts/get", {"name": "learn-app-shortcuts", "arguments": ["x"]})
+        self.assertEqual(resp["error"]["code"], -32602)
+
+    def test_bad_layer_type_is_invalid_params(self) -> None:
+        resp = self.rpc("tools/call", {"name": "keysight_keychron", "arguments": {"action": "set_layer_binding", "layer": "two", "key": "F13", "keycode": "0x0D38"}})
+        self.assertEqual(resp["error"]["code"], -32602)
+
+    def test_engine_keeps_serving_after_bad_input(self) -> None:
+        self.rpc("tools/call", {"name": "keysight_search_shortcuts", "arguments": {"limit": "abc"}})
+        self.engine.handle_jsonrpc([1, 2, 3])
+        self.assertEqual(self.rpc("ping", rid=99)["result"], {})
+
+
+class ToolTests(IsolatedConfigTestCase):
+    def test_status(self) -> None:
+        ok, out = self.engine.execute_tool("keysight_status", {})
+        self.assertTrue(ok)
+        self.assertGreater(out["catalog"]["total_shortcuts"], 10)
+
+    def test_search_finds_command_palette(self) -> None:
+        ok, out = self.engine.execute_tool("keysight_search_shortcuts", {"query": "command palette"})
+        self.assertTrue(ok)
+        self.assertGreaterEqual(out["returned"], 1)
+
+    def test_search_limit_is_clamped(self) -> None:
+        ok, out = self.engine.execute_tool("keysight_search_shortcuts", {"limit": 0})
+        self.assertTrue(ok)
+        self.assertEqual(out["returned"], 1)
+
+    def test_list_apps(self) -> None:
+        ok, out = self.engine.execute_tool("keysight_list_apps", {})
+        self.assertTrue(ok)
+        self.assertGreaterEqual(out["count"], 5)
+
+    def test_overlay_filter(self) -> None:
+        ok, out = self.engine.execute_tool("keysight_overlay", {"action": "filter", "app": "VS Code", "query": "terminal"})
+        self.assertTrue(ok)
+        self.assertIs(out["hud_visible"], True)
+        self.assertEqual(out["search_query"], "terminal")
+
+    def test_custom_shortcut_upsert_conflict_export_delete(self) -> None:
+        ok, up = self.engine.execute_tool("keysight_custom_shortcuts", {
+            "action": "upsert", "id": "custom.test1", "app_id": "layer.custom", "app_name": "Custom",
+            "title": "Test Colliding Global", "tokens": ["Ctrl", "Alt", "Win", "/"], "is_global": True,
+        })
+        self.assertTrue(ok)
+        self.assertIs(up["created"], True)
+        ok, au = self.engine.execute_tool("keysight_audit_conflicts", {"conflicts_only": True})
+        self.assertTrue(ok)
+        self.assertGreaterEqual(au["conflicts_count"], 1)
+        ok, ex = self.engine.execute_tool("keysight_custom_shortcuts", {"action": "export"})
+        self.assertTrue(ok)
+        self.assertEqual(ex["count"], 1)
+        ok, dl = self.engine.execute_tool("keysight_custom_shortcuts", {"action": "delete", "id": "custom.test1"})
+        self.assertTrue(ok)
+        self.assertEqual(dl["remaining_custom"], 0)
+
+    def test_trainer_sm2_loop(self) -> None:
+        ok, nc = self.engine.execute_tool("keysight_trainer", {"action": "next_card"})
+        self.assertTrue(ok)
+        sid = nc["card"]["shortcut_id"]
+        self.assertTrue(sid)
+        ok, sa = self.engine.execute_tool("keysight_trainer", {"action": "submit_answer", "shortcut_id": sid, "correct": True, "reaction_ms": 1100})
+        self.assertTrue(ok)
+        self.assertIs(sa["correct"], True)
+        self.assertEqual(sa["card"]["repetitions"], 1)
+        ok, ts = self.engine.execute_tool("keysight_trainer", {"action": "stats"})
+        self.assertTrue(ok)
+        self.assertEqual(ts["total_correct"], 1)
+        ok, rs = self.engine.execute_tool("keysight_trainer", {"action": "reset_deck"})
+        self.assertTrue(ok)
+        self.assertEqual(rs["remaining_cards"], 0)
+
+    def test_reload(self) -> None:
+        ok, out = self.engine.execute_tool("keysight_reload", {})
+        self.assertTrue(ok)
+        self.assertIs(out["reloaded"], True)
+
+
+class KeychronGuardrailTests(IsolatedConfigTestCase):
+    BLOCKED = ["0x7C00", "0x7C01", "0x7C03", "0x7000", "0x7820", "0x7E0E", "0x52E0", "0x5300", "0xFFFF",
+               "0x00E8", "0x01FF", "0x7710", "0x771F", 31744]
+    ALLOWED = ["0x0000", "0x0001", "0x0004", "0x00A8", "0x00E7", "0x0D38", "0x2F29", "0x4129", "0x5021",
+               "0x5223", "0x5264", "0x52A2", "0x7700", "0x770F", "Ctrl+Alt+K"]
+
+    def bind(self, layer: int, key: str, keycode, **extra):
+        args = {"action": "set_layer_binding", "layer": layer, "key": key, "keycode": keycode}
+        args.update(extra)
+        return self.engine.execute_tool("keysight_keychron", args)
+
+    def test_profile_binding_saved(self) -> None:
+        ok, out = self.bind(2, "F13", "0x0D38")
+        self.assertTrue(ok)
+        self.assertEqual(out["slot"], "r0c1")
+        self.assertEqual(out["keycode"], "0x0D38")
+
+    def test_flash_is_disabled_by_default(self) -> None:
+        ok, out = self.bind(2, "F13", "0x0D38", flash_eeprom=True)
+        self.assertFalse(ok)
+        self.assertEqual(out.get("error"), "hardware_flash_disabled")
+
+    def test_keycode_allowlist_rejects_firmware_codes(self) -> None:
+        for code in self.BLOCKED:
+            with self.subTest(code=code):
+                ok, out = self.bind(4, "F14", code)
+                self.assertFalse(ok)
+                self.assertEqual(out.get("error"), "keycode_not_allowed")
+
+    def test_keycode_allowlist_accepts_basic_layer_macro_codes(self) -> None:
+        for code in self.ALLOWED:
+            with self.subTest(code=code):
+                ok, _ = self.bind(4, "F14", code)
+                self.assertTrue(ok)
+
+    def test_rejected_codes_never_reach_profiles_file(self) -> None:
+        for code in self.ALLOWED + self.BLOCKED:
+            self.bind(4, "F14", code)
+        saved = self.store.load_keychron_profiles()["layers"][4]["bindings"].get("r0c2")
+        self.assertEqual(saved, f"0x{ks.encode_qmk_keycode('Ctrl+Alt+K'):04X}")
+
+    def test_export_profile_writes_file(self) -> None:
+        ok, out = self.engine.execute_tool("keysight_keychron", {"action": "export_profile"})
+        self.assertTrue(ok)
+        self.assertTrue(Path(out["export_path"]).exists())
+        self.assertTrue(Path(out["export_path"]).resolve().is_relative_to(self.tmpdir.resolve()))
+
+
+class ConfigGuardrailTests(IsolatedConfigTestCase):
+    GUARD_VALUES = {"agent_allow_hardware_flash": True, "agent_mcp_enabled": False, "agent_mcp_port": 20000,
+                    "agent_allow_remote": True, "agent_remote_token": "agent-chosen", "AGENT_ALLOW_HARDWARE_FLASH": True}
+
+    def test_get_redacts_remote_token(self) -> None:
+        cfg = self.store.load_config()
+        cfg["agent_remote_token"] = "test-secret-token-value"
+        self.store.save_config(cfg)
+        ok, out = self.engine.execute_tool("keysight_config", {"action": "get"})
+        self.assertTrue(ok)
+        self.assertEqual(out["config"]["agent_remote_token"], "***REDACTED***")
+
+    def test_set_applies_and_clamps(self) -> None:
+        ok, out = self.engine.execute_tool("keysight_config", {"action": "set", "values": {"theme": "midnight", "overlay_opacity": 0.88}})
+        self.assertTrue(ok)
+        self.assertEqual(out["config"]["theme"], "midnight")
+        self.assertEqual(out["config"]["overlay_opacity"], 0.88)
+
+    def test_set_rejects_every_agent_key(self) -> None:
+        before = self.store.load_config()
+        ok1, g1 = self.engine.execute_tool("keysight_config", {"action": "set", "values": dict(self.GUARD_VALUES, theme="aurora")})
+        ok2, g2 = self.engine.execute_tool("keysight_config", dict(self.GUARD_VALUES, action="set"))  # flat-args form
+        after = self.store.load_config()
+        self.assertTrue(ok1 and ok2)
+        self.assertEqual(g1["applied"], {"theme": "aurora"})
+        self.assertEqual(g2["applied"], {})
+        self.assertEqual(set(g1["rejected"]), {k.lower() for k in self.GUARD_VALUES})
+        for k in ks.DEFAULT_CONFIG:
+            if k.startswith("agent_"):
+                self.assertEqual(after[k], before[k], k)
+
+    def test_no_agent_key_is_writable(self) -> None:
+        self.assertFalse(any(ks.is_agent_writable_config_key(k) for k in ks.DEFAULT_CONFIG if k.startswith("agent_")))
+        self.assertTrue(ks.is_agent_writable_config_key("theme"))
+        self.assertFalse(ks.is_agent_writable_config_key("not_a_real_key"))
+
+    def test_flash_stays_disabled_after_agent_tried_to_enable_it(self) -> None:
+        self.engine.execute_tool("keysight_config", {"action": "set", "values": self.GUARD_VALUES})
+        ok, out = self.engine.execute_tool("keysight_keychron", {"action": "set_layer_binding", "layer": 2, "key": "F13", "keycode": "0x0D38", "flash_eeprom": True})
+        self.assertFalse(ok)
+        self.assertEqual(out.get("error"), "hardware_flash_disabled")
+
+
+if __name__ == "__main__":
+    unittest.main()

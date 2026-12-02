@@ -28,8 +28,11 @@ Contributions, bug reports, catalog additions, and cross-OS parity improvements 
 - Syntax check and run the full isolated self-test (uses a temporary directory and never mutates your real `~/.config/keysight/`):
   ```bash
   python3 -m py_compile mcp/keysight_mcp.py
-  python3 mcp/keysight_mcp.py --self-test
+  python3 mcp/keysight_mcp.py --self-test          # runs the mcp/tests unittest suite
+  python3 -m unittest discover -s mcp/tests -v     # same suite, run directly
   ```
+- New behaviour gets a test in `mcp/tests/` (stdlib `unittest`, no pytest). Derive from
+  `_support.IsolatedConfigTestCase` so the test gets its own temporary config directory.
 
 ## Standards & Pull Request Checklist
 
