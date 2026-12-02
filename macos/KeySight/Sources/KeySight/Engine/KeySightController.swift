@@ -125,7 +125,7 @@ public final class KeySightController: ObservableObject {
         self.state = loaded
         self.stateLoadNotice = loadNotice
         self.isPinnedStripVisible = loaded.settings.pinnedStripVisible
-        if let savedScope = HUDScope(rawValue: loaded.settings.defaultScope) {
+        if let savedScope = HUDScope(configName: loaded.settings.defaultScope) {
             self.hudScope = savedScope
         }
         setupConfigFileWatcher()

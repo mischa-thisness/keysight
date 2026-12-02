@@ -28,30 +28,9 @@ public enum KeySightSharedConfig {
     public static let localTokenMinLength = 32
     public static var localTokenURL: URL { configDir.appendingPathComponent(localTokenFileName) }
 
+    /// Every config.json key with its default (spec/config.schema.json, shared with the Python and Windows servers).
     public static func defaultConfig() -> [String: Any] {
-        [
-            "hotkey_toggle_hud": "Ctrl+Alt+Win+/",
-            "hotkey_toggle_hud_macos": "Ctrl+Opt+Cmd+/",
-            "theme": "obsidian",
-            "overlay_opacity": 0.94,
-            "default_scope": HUDScope.activePlus.rawValue,
-            "hold_left_cmd_peek_enabled": true,
-            "hold_left_cmd_delay": 0.55,
-            "hold_left_opt_peek_enabled": true,
-            "hold_left_opt_delay": 0.65,
-            "live_modifier_ribbon_enabled": true,
-            "mouse_to_shortcut_coach_enabled": true,
-            "keystroke_echo_enabled": true,
-            "keystroke_echo_only_known_shortcuts": true,
-            "hide_mastered_in_hud": false,
-            "only_essentials_in_peek": false,
-            "auto_master_after_uses": 5,
-            "agent_mcp_enabled": true,
-            "agent_mcp_port": Int(defaultPort),
-            "agent_allow_remote": false,
-            "agent_remote_token": "",
-            "agent_allow_hardware_flash": false
-        ]
+        KeySightSpec.defaultConfig()
     }
 
     public static func loadConfig() -> [String: Any] {
@@ -163,16 +142,10 @@ public enum KeySightSharedConfig {
         return ""
     }
 
-    /// The only config keys `keysight_config(action: "set")` may change. The `agent_*` keys that guard the
-    /// agent API itself (kill switch, port, remote access, tokens, hardware-flash opt-in) are deliberately
-    /// absent: only the user can change them, by editing config.json by hand.
-    private static let agentWritableConfigKeys: Set<String> = [
-        "hotkey_toggle_hud", "hotkey_toggle_hud_macos", "theme", "overlay_opacity", "default_scope",
-        "hold_left_cmd_peek_enabled", "hold_left_cmd_delay", "hold_left_opt_peek_enabled", "hold_left_opt_delay",
-        "live_modifier_ribbon_enabled", "mouse_to_shortcut_coach_enabled", "keystroke_echo_enabled",
-        "keystroke_echo_only_known_shortcuts", "hide_mastered_in_hud", "only_essentials_in_peek",
-        "auto_master_after_uses"
-    ]
+    /// The only config keys `keysight_config(action: "set")` may change: the keys of spec/config.schema.json not
+    /// marked readOnly. The `agent_*` keys that guard the agent API itself (kill switch, port, remote access,
+    /// tokens, hardware-flash opt-in) are readOnly: only the user can change them, by editing config.json by hand.
+    private static var agentWritableConfigKeys: Set<String> { KeySightSpec.agentWritableConfigKeys }
 
     public static func isAgentWritableConfigKey(_ key: String) -> Bool {
         let k = key.lowercased()
@@ -322,10 +295,8 @@ public enum KeySightSharedConfig {
 // MARK: - Embedded Streamable HTTP MCP + REST API v1 + OpenAPI 3.1 + SSE Server (:18430)
 
 public final class KeySightAgentServer: @unchecked Sendable {
-    public static let serverVersion = "1.2.0"
-    public static let supportedProtocols: Set<String> = [
-        "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"
-    ]
+    public static let serverVersion = KeySightSpec.serverVersion
+    public static let supportedProtocols: Set<String> = KeySightSpec.protocolVersions
 
     private weak var controller: KeySightController?
     private let sessionId = "keysightmac-" + UUID().uuidString.prefix(12).lowercased()
@@ -849,8 +820,8 @@ public final class KeySightAgentServer: @unchecked Sendable {
 
         switch method {
         case "initialize":
-            let reqVer = params["protocolVersion"] as? String ?? "2025-11-25"
-            let negotiated = Self.supportedProtocols.contains(reqVer) ? reqVer : "2025-11-25"
+            let reqVer = params["protocolVersion"] as? String ?? KeySightSpec.fallbackProtocolVersion
+            let negotiated = Self.supportedProtocols.contains(reqVer) ? reqVer : KeySightSpec.fallbackProtocolVersion
             return (200, "application/json", rpcResultData(id: id, result: [
                 "protocolVersion": negotiated,
                 "capabilities": [
@@ -859,11 +830,11 @@ public final class KeySightAgentServer: @unchecked Sendable {
                     "prompts": ["listChanged": false]
                 ],
                 "serverInfo": [
-                    "name": "keysight",
-                    "title": "KeySight — Shortcut Overlay, Auditor, Trainer & Keychron QMK/VIA Studio",
+                    "name": KeySightSpec.serverName,
+                    "title": KeySightSpec.serverTitle,
                     "version": Self.serverVersion
                 ],
-                "instructions": "Controls macOS KeySight overlay, searches curated + live AXMenuBar + config + custom shortcuts, audits conflicts, drives SM-2 spaced repetition, and manages Keychron Q12 HE QMK/VIA layers."
+                "instructions": KeySightSpec.instructions
             ]), extraHeaders)
 
         case "ping":
@@ -1720,7 +1691,8 @@ public final class KeySightAgentServer: @unchecked Sendable {
             runOnMain { ctrl in
                 let s = ctrl.state.settings
                 cfg["overlay_opacity"] = (s.hudOpacity * 100).rounded() / 100
-                cfg["default_scope"] = s.defaultScope
+                // Settings keep the HUDScope raw value; config.json and the API use the shared spec names.
+                cfg["default_scope"] = HUDScope(configName: s.defaultScope)?.configName ?? s.defaultScope
                 cfg["hold_left_cmd_peek_enabled"] = s.holdLeftCmdPeekEnabled
                 cfg["hold_left_opt_peek_enabled"] = s.holdLeftOptPeekEnabled
                 cfg["live_modifier_ribbon_enabled"] = s.liveModifierRibbonEnabled
@@ -1748,6 +1720,8 @@ public final class KeySightAgentServer: @unchecked Sendable {
                     let cl = max(0.4, min(1.0, d)); cfg[kl] = cl; applied[kl] = cl
                 } else if kl == "auto_master_after_uses", let i = v as? Int {
                     let cl = max(1, min(50, i)); cfg[kl] = cl; applied[kl] = cl
+                } else if kl == "default_scope", let ds = v as? String, let scope = HUDScope(configName: ds) {
+                    cfg[kl] = scope.configName; applied[kl] = scope.configName
                 } else {
                     cfg[kl] = v; applied[kl] = v
                 }
@@ -1758,7 +1732,7 @@ public final class KeySightAgentServer: @unchecked Sendable {
                 runOnMain { ctrl in
                     ctrl.updateSettings { s in
                         if let d = savedCfg["overlay_opacity"] as? Double { s.hudOpacity = max(0.4, min(1.0, d)) }
-                        if let ds = savedCfg["default_scope"] as? String { s.defaultScope = ds }
+                        if let ds = savedCfg["default_scope"] as? String, let scope = HUDScope(configName: ds) { s.defaultScope = scope.rawValue }
                         if let b = savedCfg["hold_left_cmd_peek_enabled"] as? Bool { s.holdLeftCmdPeekEnabled = b }
                         if let b = savedCfg["hold_left_opt_peek_enabled"] as? Bool { s.holdLeftOptPeekEnabled = b }
                         if let b = savedCfg["live_modifier_ribbon_enabled"] as? Bool { s.liveModifierRibbonEnabled = b }
@@ -1896,71 +1870,10 @@ public final class KeySightAgentServer: @unchecked Sendable {
 
     // MARK: - Static Specs & Parsing Helpers
 
-    private static func toolSpec(_ name: String, _ title: String, _ desc: String, _ props: [String: Any], required: [String] = [], readOnly: Bool = false, idempotent: Bool = true) -> [String: Any] {
-        var schema: [String: Any] = ["type": "object", "properties": props]
-        if !required.isEmpty { schema["required"] = required }
-        return [
-            "name": name, "title": title, "description": desc, "inputSchema": schema,
-            "annotations": ["title": title, "readOnlyHint": readOnly, "destructiveHint": false, "idempotentHint": idempotent, "openWorldHint": false]
-        ]
-    }
-
-    private static let toolsSpec: [[String: Any]] = [
-        toolSpec("keysight_status", "Get KeySight Live Status", "Inspect active app, overlay visibility, catalog stats, live parsers, trainer summary, and MCP status.", ["include_sources": ["type": "boolean"]], readOnly: true),
-        toolSpec("keysight_search_shortcuts", "Search Keyboard Shortcuts", "Search shortcuts across apps, categories, key chords, or natural-language queries.", [
-            "query": ["type": "string"], "app": ["type": "string"], "category": ["type": "string"], "keys": ["type": "string"],
-            "global_only": ["type": "boolean"], "essential_only": ["type": "boolean"], "include_disabled": ["type": "boolean"], "limit": ["type": "integer"]
-        ], readOnly: true),
-        toolSpec("keysight_list_apps", "List Indexed Applications & Layers", "List indexed apps, global layers, running state, and shortcut counts.", [
-            "include_global_layers": ["type": "boolean"], "running_only": ["type": "boolean"]
-        ], readOnly: true),
-        toolSpec("keysight_audit_conflicts", "Audit Shortcut Conflicts & Occupancy", "Detect duplicate/conflicting global & per-app bindings, shadowed combos, and ergonomic gaps.", [
-            "app": ["type": "string"], "conflicts_only": ["type": "boolean"], "include_ergonomic_suggestions": ["type": "boolean"]
-        ], readOnly: true),
-        toolSpec("keysight_overlay", "Control Live HUD Overlay", "Show, hide, toggle, or filter the live KeySight HUD overlay, Spatial X-Ray, or Practice Strip.", [
-            "action": ["type": "string", "enum": ["show", "hide", "toggle", "filter", "xray", "strip"]],
-            "app": ["type": "string"], "query": ["type": "string"],
-            "scope": ["type": "string", "enum": ["active_app", "active_plus", "global_only", "live_menus", "all_apps", "practicing", "missed", "audit_conflicts"]]
-        ], required: ["action"], idempotent: false),
-        toolSpec("keysight_custom_shortcuts", "Manage Custom User Shortcuts", "List, upsert, delete, import, or export custom shortcuts in ~/.config/keysight/custom_shortcuts.json.", [
-            "action": ["type": "string", "enum": ["list", "upsert", "delete", "import", "export"]],
-            "id": ["type": "string"], "app_id": ["type": "string"], "app_name": ["type": "string"],
-            "category": ["type": "string"], "title": ["type": "string"], "description": ["type": "string"],
-            "tokens": ["type": "array", "items": ["type": "string"]], "keys": ["type": "string"],
-            "is_global": ["type": "boolean"], "keywords": ["type": "array", "items": ["type": "string"]],
-            "shortcuts": ["type": "array"], "merge": ["type": "boolean"]
-        ], required: ["action"], idempotent: false),
-        toolSpec("keysight_trainer", "Interactive SM-2 Spaced-Repetition Trainer", "Check mastery stats, draw due card, submit recall answers, or reset SM-2 deck progress.", [
-            "action": ["type": "string", "enum": ["stats", "next_card", "submit_answer", "reset_deck"]],
-            "app": ["type": "string"], "shortcut_id": ["type": "string"], "answer": ["type": "string"],
-            "correct": ["type": "boolean"], "quality": ["type": "integer"], "reaction_ms": ["type": "number"]
-        ], required: ["action"], idempotent: false),
-        toolSpec("keysight_keychron", "Keychron Q12 HE / QMK/VIA Layer Studio", "Inspect live/saved Keychron QMK/VIA layers, update layer or rotary encoder bindings (allowlisted keycodes only; EEPROM flashing needs the user-set agent_allow_hardware_flash opt-in plus an on-screen confirmation for every flash), and export cross-OS JSON profiles.", [
-            "action": ["type": "string", "enum": ["status", "list_layers", "set_layer_binding", "export_profile"]],
-            "layer": ["type": "integer"], "row": ["type": "integer"], "col": ["type": "integer"],
-            "key": ["type": "string"], "keycode": ["type": "string"],
-            "encoder_direction": ["type": "string", "enum": ["cw", "ccw"]], "flash_eeprom": ["type": "boolean"]
-        ], required: ["action"], idempotent: false),
-        toolSpec("keysight_config", "Get or Update KeySight Configuration", "Read ~/.config/keysight/config.json (secrets redacted) or update display preferences (hotkey, theme, overlay_opacity, peek/echo toggles). The agent_* safety keys are read-only here; only the user can change them, by editing config.json.", [
-            "action": ["type": "string", "enum": ["get", "set"]], "values": ["type": "object"]
-        ], required: ["action"]),
-        toolSpec("keysight_reload", "Reload Live Config Parsers & Custom Shortcuts", "Immediately rescan live OS/app configs, custom shortcuts, Keychron EEPROM, and live menus.", [
-            "include_keychron": ["type": "boolean"], "include_live_menus": ["type": "boolean"]
-        ])
-    ]
-
-    private static let resourcesSpec: [[String: Any]] = [
-        ["uri": "keysight://status", "name": "KeySight Live Status", "mimeType": "application/json"],
-        ["uri": "keysight://shortcuts", "name": "Indexed Shortcuts Catalog", "mimeType": "application/json"],
-        ["uri": "keysight://conflicts", "name": "Shortcut Conflict Audit", "mimeType": "application/json"],
-        ["uri": "keysight://config", "name": "Sanitized KeySight Configuration", "mimeType": "application/json"]
-    ]
-
-    private static let promptsSpec: [[String: Any]] = [
-        ["name": "audit-my-shortcuts", "description": "Audit live shortcut conflicts and propose zero-conflict ergonomic fixes."],
-        ["name": "learn-app-shortcuts", "description": "Run an interactive SM-2 spaced-repetition shortcut drill session.", "arguments": [["name": "app", "required": false]]],
-        ["name": "design-ergonomic-keymap", "description": "Design a conflict-free Keychron Q12 HE / QMK/VIA layer layout.", "arguments": [["name": "workflow", "required": false]]]
-    ]
+    // Tools, resources and prompts come from spec/ (KeySightSpec); only their behaviour lives here.
+    static var toolsSpec: [[String: Any]] { KeySightSpec.tools }
+    static var resourcesSpec: [[String: Any]] { KeySightSpec.resources }
+    static var promptsSpec: [[String: Any]] { KeySightSpec.prompts }
 
     public static func parseChordString(_ expr: String) -> [String] {
         let trimmed = expr.trimmingCharacters(in: .whitespacesAndNewlines)

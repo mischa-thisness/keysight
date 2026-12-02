@@ -112,6 +112,21 @@ func resolveAgentClientToken() -> String {
     return fresh
 }
 
+/// Absolute path of mcp/keysight_mcp.py for a stdio client entry, like the Python and Windows printers give:
+/// `KEYSIGHT_MCP_SCRIPT` if set, else `mcp/keysight_mcp.py` under the current directory (a checkout), else a
+/// placeholder with a note on stderr. A relative path would resolve against the MCP client's own directory.
+func resolvePythonServerScript() -> String {
+    let env = ProcessInfo.processInfo.environment
+    if let s = env["KEYSIGHT_MCP_SCRIPT"]?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+        return URL(fileURLWithPath: (s as NSString).expandingTildeInPath).standardizedFileURL.path
+    }
+    let local = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+        .appendingPathComponent("mcp/keysight_mcp.py").standardizedFileURL
+    if FileManager.default.fileExists(atPath: local.path) { return local.path }
+    fputs("NOTE: run this from your keysight checkout or set KEYSIGHT_MCP_SCRIPT, then replace the placeholder path.\n", stderr)
+    return "/path/to/keysight/mcp/keysight_mcp.py"
+}
+
 if cmd == "mcp-config" || cmd == "--mcp-config" {
     let client = (args.count > 1 ? args[1] : "http").lowercased()
     let port = ProcessInfo.processInfo.environment["KEYSIGHT_MCP_PORT"] ?? "18430"
@@ -119,7 +134,7 @@ if cmd == "mcp-config" || cmd == "--mcp-config" {
     let obj: [String: Any]
     if client == "stdio" || client == "claude" {
         // The stdio server reads the local token itself; nothing secret goes into the client config.
-        obj = ["mcpServers": ["keysight": ["command": "python3", "args": ["mcp/keysight_mcp.py"]]]]
+        obj = ["mcpServers": ["keysight": ["command": "python3", "args": [resolvePythonServerScript()]]]]
     } else {
         var entry: [String: Any] = ["url": url]
         if client == "vscode" { entry["type"] = "http" }

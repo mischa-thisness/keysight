@@ -314,6 +314,30 @@ public enum HUDScope: String, CaseIterable, Identifiable, Sendable {
 
     public var id: String { rawValue }
 
+    /// The platform-neutral name used in config.json (`default_scope`) and the agent API, shared with
+    /// Windows and the Python server (spec/config.schema.json). `rawValue` is the label shown in the UI.
+    public var configName: String {
+        switch self {
+        case .activeApp:      return "ActiveApp"
+        case .activePlus:     return "ActivePlus"
+        case .globalOnly:     return "GlobalOnly"
+        case .liveMenus:      return "LiveMenus"
+        case .allApps:        return "AllApps"
+        case .practicing:     return "Practicing"
+        case .missed:         return "Missed"
+        case .auditConflicts: return "AuditConflicts"
+        }
+    }
+
+    /// Accepts a config name ("ActivePlus", any case) or a UI label ("App + Global", as older versions stored).
+    public init?(configName: String) {
+        let name = configName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let match = Self.allCases.first(where: {
+            $0.configName.caseInsensitiveCompare(name) == .orderedSame || $0.rawValue == name
+        }) else { return nil }
+        self = match
+    }
+
     public var icon: String {
         switch self {
         case .activeApp:      return "app.badge"
