@@ -40,17 +40,19 @@ Contributions, bug reports, catalog additions, and cross-OS parity improvements 
 ### Continuous Integration
 `.github/workflows/ci.yml` runs on every pull request, so contributors without a Mac (or without Windows) still
 see whether they broke the other platform:
-- **Python:** the `mcp/tests` suite on Ubuntu, macOS and Windows with Python 3.11 and 3.13.
+- **Python:** the `mcp/tests` suite on Ubuntu, macOS and Windows with Python 3.11 and 3.13, `spec/generate.py --check`,
+  and the conformance corpus (`tests/conformance`) against `mcp/keysight_mcp.py --http`.
 - **Windows (.NET 10):** `dotnet build` and `dotnet test` with warnings as errors, the same single-file `dotnet publish` as
   `windows/build.ps1` (uploaded as the `KeySightWin-win-x64` artifact), the published exe's `--self-test`,
-  the `--mcp` stdio handshake, and a smoke test of the embedded HTTP server on an ephemeral port.
-- **macOS:** `swift build -c release`, `swift test`, the built binary's `--self-test` with a throwaway `HOME`,
-  and `build.sh` itself (ad-hoc signed).
+  the `--mcp` stdio handshake, and a smoke test of the embedded HTTP server on an ephemeral port; the conformance corpus
+  runs against both `--mcp` and the live server.
+- **macOS:** `swift build -c release`, `swift test`, the built binary's `--self-test` with a throwaway `HOME`, the
+  conformance corpus against the running app's embedded server, and `build.sh` itself (ad-hoc signed).
 - **Zero-PII audit** over the whole tree.
 
 ## Standards & Pull Request Checklist
 
-1. **Cross-OS & MCP Parity:** Keep tool names, parameters, annotations, resources, and prompts synchronized across `windows/KeySightWin/Services/KeySightAgentServer.cs`, `macos/KeySight/Sources/KeySight/Engine/KeySightAgentServer.swift`, and `mcp/keysight_mcp.py`.
+1. **Cross-OS & MCP Parity:** Tool names, input schemas, annotations, descriptions, resources, prompts, the server version and protocol versions, and every `config.json` key with its default live only in `spec/` (`mcp-tools.json`, `resources.json`, `prompts.json`, `server.json`, `config.schema.json`). Change them there, run `python3 spec/generate.py` (it rewrites `KeySightSpec.generated.swift`; never edit that file by hand) and keep `config/config.example.json` in step. Behaviour still lives in the three servers (`windows/KeySightWin/Services/KeySightAgentServer.cs`, `macos/KeySight/Sources/KeySight/Engine/KeySightAgentServer.swift`, `mcp/keysight_mcp.py`); a behaviour change that every server must share gets a case in `tests/conformance/cases.json`.
 2. **Zero-PII Hygiene:** Never commit personal hostnames, LAN/Tailscale IPs, device serial numbers, personal emails, hardcoded user home paths, or tokens. Use RFC 5737 / RFC 6598 documentation IPs and generic labels in examples.
 3. **Tests:** Cover new parsers, writers, auth and codec logic with unit tests: `mcp/tests` (Python `unittest`), `windows/KeySightWin.Tests` (xUnit) and `macos/KeySight/Tests/KeySightTests` (XCTest). Writers that touch other apps' files take temporary roots in tests (`RebindRoots` on Windows, `homeDirectory` on macOS) and must never run against real dotfiles. Codec changes update `spec/qmk_golden.json`, which all three suites read.
 4. **Zero External Dependencies:** Keep `mcp/keysight_mcp.py` 100% Python stdlib, `KeySightWin` 100% .NET 10 BCL, and `KeySight.app` 100% Apple system frameworks. Test-only packages (xUnit in `windows/KeySightWin.Tests`) are fine; they never ship.

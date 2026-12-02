@@ -27,6 +27,28 @@ jobs:
           python mcp/keysight_mcp.py --self-test
           python mcp/keysight_mcp.py --print-config http
           python mcp/keysight_mcp.py --print-config vscode
+      - name: Spec copies up to date & conformance (python mcp/keysight_mcp.py --http)
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          # spec/ is the source of truth; the Swift copy is generated from it.
+          python spec/generate.py --check
+          # Run the shared corpus in tests/conformance against the real --http process on a free port,
+          # with a throwaway config dir and token.
+          export KEYSIGHT_CONFIG_DIR="$(mktemp -d)"
+          export KEYSIGHT_MCP_TOKEN="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+          PORT="$(python -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+          python mcp/keysight_mcp.py --http --port "$PORT" &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+          python -c 'import socket, sys, time
+          for _ in range(100):
+              try:
+                  socket.create_connection(("127.0.0.1", int(sys.argv[1])), 0.5).close(); sys.exit(0)
+              except OSError:
+                  time.sleep(0.2)
+          sys.exit("the --http server did not start")' "$PORT"
+          python tests/conformance/conformance.py --http "http://127.0.0.1:$PORT/mcp"
 
   zero-pii:
     name: Zero-PII & Secret Hygiene Audit
@@ -78,6 +100,10 @@ jobs:
         with:
           # Matches global.json (SDK 10.0, rollForward latestFeature).
           dotnet-version: "10.0.x"
+      - uses: actions/setup-python@v5
+        with:
+          # Runs tests/conformance/conformance.py against the published exe.
+          python-version: "3.13"
       - name: Build KeySightWin (Release, warnings as errors)
         run: dotnet build windows/KeySightWin/KeySightWin.csproj -c Release -warnaserror
       - name: Unit tests (KeySightWin.Tests)
@@ -112,6 +138,18 @@ jobs:
           if ($resp -notmatch '"protocolVersion":"2026-01-26"') {
             throw "Unexpected MCP initialize response: $resp"
           }
+      - name: Conformance corpus against KeySightWin --mcp (published exe, standalone engine)
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          # A throwaway config dir, and a port nothing listens on so --mcp answers itself instead of forwarding.
+          $env:KEYSIGHT_CONFIG_DIR = Join-Path $env:RUNNER_TEMP "keysight-conformance-cfg"
+          New-Item -ItemType Directory -Force -Path $env:KEYSIGHT_CONFIG_DIR | Out-Null
+          $probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+          $probe.Start(); $env:KEYSIGHT_MCP_PORT = "$($probe.LocalEndpoint.Port)"; $probe.Stop()
+          $exe = (Resolve-Path "windows\KeySightWin\publish_stage\KeySightWin.exe").Path
+          python tests/conformance/conformance.py --stdio $exe --mcp
+          if ($LASTEXITCODE -ne 0) { throw "KeySightWin --mcp does not conform to spec/" }
       - name: Live agent server smoke test (published exe on an ephemeral port)
         shell: pwsh
         timeout-minutes: 5
@@ -160,6 +198,9 @@ jobs:
               $null = Invoke-RestMethod -Uri "$base/$route" -Headers $auth -TimeoutSec 15
               Write-Host "GET /$route ok"
             }
+            # The shared corpus (token from KEYSIGHT_MCP_TOKEN, set above).
+            python tests/conformance/conformance.py --http "$base/mcp"
+            if ($LASTEXITCODE -ne 0) { throw "The live KeySightWin server does not conform to spec/" }
           }
           finally {
             if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
@@ -197,6 +238,25 @@ jobs:
           export HOME="$(mktemp -d)"
           export KEYSIGHT_CONFIG_DIR="$HOME/.config/keysight"
           "$BIN" --self-test
+      - name: Live agent server conformance (built binary on an ephemeral port)
+        timeout-minutes: 5
+        run: |
+          # Starts the real app so its embedded server runs, with a throwaway HOME, config dir, port and
+          # token, then runs the shared corpus in tests/conformance against it.
+          BIN="$(swift build -c release --show-bin-path)/KeySight"
+          export HOME="$(mktemp -d)"
+          export KEYSIGHT_CONFIG_DIR="$HOME/.config/keysight"
+          export KEYSIGHT_MCP_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+          export KEYSIGHT_MCP_PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+          "$BIN" &
+          APP_PID=$!
+          trap 'kill "$APP_PID" 2>/dev/null || true' EXIT
+          for i in $(seq 1 60); do
+            if ! kill -0 "$APP_PID" 2>/dev/null; then echo "KeySight exited during start-up"; exit 1; fi
+            if curl -fsS -H "Authorization: Bearer $KEYSIGHT_MCP_TOKEN" "http://127.0.0.1:$KEYSIGHT_MCP_PORT/api/v1/status" >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          python3 ../../tests/conformance/conformance.py --http "http://127.0.0.1:$KEYSIGHT_MCP_PORT/mcp"
       - name: Build & package with build.sh (the path users run; ad-hoc signed)
         run: |
           # build.sh compiles with swiftc directly rather than Package.swift, so build both until they are one.
