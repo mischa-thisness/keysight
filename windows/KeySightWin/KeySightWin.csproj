@@ -24,4 +24,14 @@
     <InternalsVisibleTo Include="KeySightWin.Tests" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- The shared spec (tools, resources, prompts, server version/protocols, config keys and defaults) that
+         mcp/keysight_mcp.py and KeySight.app also use. Read at run time by Services/KeySightSpec.cs. -->
+    <EmbeddedResource Include="..\..\spec\server.json" LogicalName="KeySight.spec.server.json" />
+    <EmbeddedResource Include="..\..\spec\mcp-tools.json" LogicalName="KeySight.spec.mcp-tools.json" />
+    <EmbeddedResource Include="..\..\spec\resources.json" LogicalName="KeySight.spec.resources.json" />
+    <EmbeddedResource Include="..\..\spec\prompts.json" LogicalName="KeySight.spec.prompts.json" />
+    <EmbeddedResource Include="..\..\spec\config.schema.json" LogicalName="KeySight.spec.config.schema.json" />
+  </ItemGroup>
+
 </Project>

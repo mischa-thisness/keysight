@@ -58,30 +58,8 @@ public static class KeySightSharedConfig
     public const int LocalTokenMinLength = 32;
     public static string LocalTokenPath => Path.Combine(ConfigDir, LocalTokenFileName);
 
-    public static JsonObject DefaultConfig() => new()
-    {
-        ["hotkey_toggle_hud"] = "Ctrl+Alt+Win+/",
-        ["hotkey_toggle_hud_macos"] = "Ctrl+Opt+Cmd+/",
-        ["theme"] = "obsidian",
-        ["overlay_opacity"] = 0.94,
-        ["default_scope"] = nameof(HudScope.ActivePlus),
-        ["hold_left_ctrl_peek_enabled"] = true,
-        ["hold_left_ctrl_delay"] = 0.55,
-        ["hold_left_alt_peek_enabled"] = true,
-        ["hold_left_alt_delay"] = 0.65,
-        ["live_modifier_ribbon_enabled"] = true,
-        ["mouse_to_shortcut_coach_enabled"] = true,
-        ["keystroke_echo_enabled"] = true,
-        ["keystroke_echo_only_known_shortcuts"] = true,
-        ["hide_mastered_in_hud"] = false,
-        ["only_essentials_in_peek"] = false,
-        ["auto_master_after_uses"] = 5,
-        ["agent_mcp_enabled"] = true,
-        ["agent_mcp_port"] = DefaultPort,
-        ["agent_allow_remote"] = false,
-        ["agent_remote_token"] = "",
-        ["agent_allow_hardware_flash"] = false
-    };
+    /// <summary>Every config.json key with its default (spec/config.schema.json, shared with the Python and macOS servers).</summary>
+    public static JsonObject DefaultConfig() => KeySightSpec.DefaultConfig();
 
     public static JsonObject LoadConfig()
     {
@@ -226,18 +204,11 @@ public static class KeySightSharedConfig
     }
 
     /// <summary>
-    /// The only config keys keysight_config(action="set") may change. The agent_* keys that guard the agent
-    /// API itself (kill switch, port, remote access, tokens, hardware-flash opt-in) are deliberately absent:
-    /// only the user can change them, by editing config.json by hand.
+    /// The only config keys keysight_config(action="set") may change: the keys of spec/config.schema.json not
+    /// marked readOnly. The agent_* keys that guard the agent API itself (kill switch, port, remote access,
+    /// tokens, hardware-flash opt-in) are readOnly: only the user can change them, by editing config.json by hand.
     /// </summary>
-    private static readonly HashSet<string> AgentWritableConfigKeys = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "hotkey_toggle_hud", "hotkey_toggle_hud_macos", "theme", "overlay_opacity", "default_scope",
-        "hold_left_ctrl_peek_enabled", "hold_left_ctrl_delay", "hold_left_alt_peek_enabled", "hold_left_alt_delay",
-        "live_modifier_ribbon_enabled", "mouse_to_shortcut_coach_enabled", "keystroke_echo_enabled",
-        "keystroke_echo_only_known_shortcuts", "hide_mastered_in_hud", "only_essentials_in_peek",
-        "auto_master_after_uses"
-    };
+    private static IReadOnlySet<string> AgentWritableConfigKeys => KeySightSpec.AgentWritableConfigKeys;
 
     public static bool IsAgentWritableConfigKey(string? key) =>
         !string.IsNullOrEmpty(key)
@@ -502,11 +473,8 @@ public static class KeySightSharedConfig
 /// </summary>
 public sealed class KeySightAgentServer : IDisposable
 {
-    public const string ServerVersion = "1.2.0";
-    private static readonly HashSet<string> SupportedProtocols = new(StringComparer.Ordinal)
-    {
-        "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"
-    };
+    public static readonly string ServerVersion = KeySightSpec.ServerVersion;
+    private static IReadOnlySet<string> SupportedProtocols => KeySightSpec.ProtocolVersions;
 
     private static readonly JsonSerializerOptions CompactJson = new()
     {
@@ -1159,8 +1127,8 @@ public sealed class KeySightAgentServer : IDisposable
             {
                 case "initialize":
                 {
-                    var reqVer = paramObj["protocolVersion"]?.GetValue<string>() ?? "2025-11-25";
-                    var negotiated = SupportedProtocols.Contains(reqVer) ? reqVer : "2025-11-25";
+                    var reqVer = paramObj["protocolVersion"]?.GetValue<string>() ?? KeySightSpec.FallbackProtocolVersion;
+                    var negotiated = SupportedProtocols.Contains(reqVer) ? reqVer : KeySightSpec.FallbackProtocolVersion;
                     var result = new JsonObject
                     {
                         ["protocolVersion"] = negotiated,
@@ -1172,14 +1140,11 @@ public sealed class KeySightAgentServer : IDisposable
                         },
                         ["serverInfo"] = new JsonObject
                         {
-                            ["name"] = "keysight",
-                            ["title"] = "KeySight — Shortcut Overlay, Auditor, Trainer & Keychron QMK/VIA Studio",
+                            ["name"] = KeySightSpec.ServerName,
+                            ["title"] = KeySightSpec.ServerTitle,
                             ["version"] = ServerVersion
                         },
-                        ["instructions"] =
-                            "Controls KeySight shortcut HUD overlay, searches curated + live-synced + custom keyboard shortcuts, " +
-                            "audits cross-layer conflicts, runs SM-2 spaced-repetition shortcut drills, manages ~/.config/keysight/ custom shortcuts & config, " +
-                            "and inspects/configures Keychron Q12 HE QMK/VIA layers. Call keysight_status first if state is unknown."
+                        ["instructions"] = KeySightSpec.Instructions
                     };
                     return JsonRpcResult(idNode, result);
                 }
@@ -2647,149 +2612,10 @@ public sealed class KeySightAgentServer : IDisposable
     // MCP Tools / Resources / Prompts / OpenAPI / Manifest Specs
     // -----------------------------------------------------------------------
 
-    private static JsonObject ToolDef(string name, string title, string desc, JsonObject props, string[]? required = null, bool readOnly = false, bool idempotent = true)
-    {
-        var schema = new JsonObject { ["type"] = "object", ["properties"] = props };
-        if (required is { Length: > 0 })
-        {
-            var reqArr = new JsonArray();
-            foreach (var r in required) reqArr.Add(r);
-            schema["required"] = reqArr;
-        }
-        return new JsonObject
-        {
-            ["name"] = name,
-            ["title"] = title,
-            ["description"] = desc,
-            ["inputSchema"] = schema,
-            ["annotations"] = new JsonObject
-            {
-                ["title"] = title,
-                ["readOnlyHint"] = readOnly,
-                ["destructiveHint"] = false,
-                ["idempotentHint"] = idempotent,
-                ["openWorldHint"] = false
-            }
-        };
-    }
+    // Tools, resources and prompts come from spec/ (KeySightSpec); only their behaviour lives here.
+    public static JsonArray BuildToolsList() => KeySightSpec.ToolsList();
 
-    public static JsonArray BuildToolsList() => new()
-    {
-        ToolDef("keysight_status", "Get KeySight Live Status",
-            "Inspect active app/window, overlay visibility, catalog stats, live config parsers, SM-2 trainer summary, Keychron status, and MCP state.",
-            new JsonObject { ["include_sources"] = new JsonObject { ["type"] = "boolean" } }, readOnly: true),
-
-        ToolDef("keysight_search_shortcuts", "Search Keyboard Shortcuts",
-            "Search shortcuts across apps, categories, key chords, or natural-language action queries.",
-            new JsonObject
-            {
-                ["query"] = new JsonObject { ["type"] = "string" },
-                ["app"] = new JsonObject { ["type"] = "string" },
-                ["category"] = new JsonObject { ["type"] = "string" },
-                ["keys"] = new JsonObject { ["type"] = "string" },
-                ["global_only"] = new JsonObject { ["type"] = "boolean" },
-                ["essential_only"] = new JsonObject { ["type"] = "boolean" },
-                ["include_disabled"] = new JsonObject { ["type"] = "boolean" },
-                ["limit"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = 200 }
-            }, readOnly: true),
-
-        ToolDef("keysight_list_apps", "List Indexed Applications & Layers",
-            "List all indexed application profiles, global layers, running status, and shortcut counts.",
-            new JsonObject
-            {
-                ["include_global_layers"] = new JsonObject { ["type"] = "boolean" },
-                ["running_only"] = new JsonObject { ["type"] = "boolean" }
-            }, readOnly: true),
-
-        ToolDef("keysight_audit_conflicts", "Audit Shortcut Conflicts & Occupancy",
-            "Detect duplicate/conflicting global & per-app bindings, shadowed combos, Win32 hotkey occupancy, and ergonomic gaps.",
-            new JsonObject
-            {
-                ["app"] = new JsonObject { ["type"] = "string" },
-                ["conflicts_only"] = new JsonObject { ["type"] = "boolean" },
-                ["include_ergonomic_suggestions"] = new JsonObject { ["type"] = "boolean" }
-            }, readOnly: true),
-
-        ToolDef("keysight_overlay", "Control Live HUD Overlay",
-            "Show, hide, toggle, or filter the live KeySight HUD overlay, Spatial X-Ray badges, or Pinned Practice Strip.",
-            new JsonObject
-            {
-                ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("show", "hide", "toggle", "filter", "xray", "strip") },
-                ["app"] = new JsonObject { ["type"] = "string" },
-                ["query"] = new JsonObject { ["type"] = "string" },
-                ["scope"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("active_app", "active_plus", "global_only", "live_menus", "all_apps", "practicing", "missed", "audit_conflicts") }
-            }, required: new[] { "action" }, idempotent: false),
-
-        ToolDef("keysight_custom_shortcuts", "Manage Custom User Shortcuts",
-            "List, upsert, delete, import, or export custom user shortcuts persisted in ~/.config/keysight/custom_shortcuts.json.",
-            new JsonObject
-            {
-                ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("list", "upsert", "delete", "import", "export") },
-                ["id"] = new JsonObject { ["type"] = "string" },
-                ["app_id"] = new JsonObject { ["type"] = "string" },
-                ["app_name"] = new JsonObject { ["type"] = "string" },
-                ["category"] = new JsonObject { ["type"] = "string" },
-                ["title"] = new JsonObject { ["type"] = "string" },
-                ["description"] = new JsonObject { ["type"] = "string" },
-                ["tokens"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" } },
-                ["keys"] = new JsonObject { ["type"] = "string" },
-                ["is_global"] = new JsonObject { ["type"] = "boolean" },
-                ["keywords"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" } },
-                ["shortcuts"] = new JsonObject { ["type"] = "array" },
-                ["merge"] = new JsonObject { ["type"] = "boolean" }
-            }, required: new[] { "action" }, idempotent: false),
-
-        ToolDef("keysight_trainer", "Interactive SM-2 Spaced-Repetition Trainer",
-            "Check mastery stats, draw the highest-priority due card, submit recall answers, or reset SM-2 deck progress.",
-            new JsonObject
-            {
-                ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("stats", "next_card", "submit_answer", "reset_deck") },
-                ["app"] = new JsonObject { ["type"] = "string" },
-                ["shortcut_id"] = new JsonObject { ["type"] = "string" },
-                ["answer"] = new JsonObject { ["type"] = "string" },
-                ["correct"] = new JsonObject { ["type"] = "boolean" },
-                ["quality"] = new JsonObject { ["type"] = "integer", ["minimum"] = 0, ["maximum"] = 5 },
-                ["reaction_ms"] = new JsonObject { ["type"] = "number" }
-            }, required: new[] { "action" }, idempotent: false),
-
-        ToolDef("keysight_keychron", "Keychron Q12 HE / QMK/VIA Layer Studio",
-            "Inspect live/saved Keychron QMK/VIA layers, update layer or rotary encoder bindings (allowlisted keycodes only; EEPROM flashing needs the user-set agent_allow_hardware_flash opt-in plus an on-screen confirmation for every flash), and export cross-OS JSON profiles.",
-            new JsonObject
-            {
-                ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("status", "list_layers", "set_layer_binding", "export_profile") },
-                ["layer"] = new JsonObject { ["type"] = "integer", ["minimum"] = 0, ["maximum"] = 7 },
-                ["row"] = new JsonObject { ["type"] = "integer", ["minimum"] = 0, ["maximum"] = 5 },
-                ["col"] = new JsonObject { ["type"] = "integer", ["minimum"] = 0, ["maximum"] = 18 },
-                ["key"] = new JsonObject { ["type"] = "string" },
-                ["keycode"] = new JsonObject { ["type"] = "string" },
-                ["encoder_direction"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("cw", "ccw") },
-                ["flash_eeprom"] = new JsonObject { ["type"] = "boolean" }
-            }, required: new[] { "action" }, idempotent: false),
-
-        ToolDef("keysight_config", "Get or Update KeySight Configuration",
-            "Read ~/.config/keysight/config.json (secrets redacted) or update display preferences (hotkey, theme, overlay_opacity, peek/echo toggles). The agent_* safety keys are read-only here; only the user can change them, by editing config.json.",
-            new JsonObject
-            {
-                ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("get", "set") },
-                ["values"] = new JsonObject { ["type"] = "object" }
-            }, required: new[] { "action" }),
-
-        ToolDef("keysight_reload", "Reload Live Config Parsers & Custom Shortcuts",
-            "Immediately rescan live OS/app configuration files, custom shortcuts, Keychron EEPROM, and active app UI menus.",
-            new JsonObject
-            {
-                ["include_keychron"] = new JsonObject { ["type"] = "boolean" },
-                ["include_live_menus"] = new JsonObject { ["type"] = "boolean" }
-            })
-    };
-
-    private static JsonArray BuildResourcesList() => new()
-    {
-        new JsonObject { ["uri"] = "keysight://status", ["name"] = "KeySight Live Status", ["description"] = "Active app, overlay state, catalog counts, trainer metrics, and MCP status.", ["mimeType"] = "application/json" },
-        new JsonObject { ["uri"] = "keysight://shortcuts", ["name"] = "Indexed Shortcuts Catalog", ["description"] = "Complete curated, live-synced, Keychron, and custom shortcut catalog.", ["mimeType"] = "application/json" },
-        new JsonObject { ["uri"] = "keysight://conflicts", ["name"] = "Shortcut Conflict & Occupancy Audit", ["description"] = "Cross-layer global and per-app chord conflicts plus Win32 occupancy audit.", ["mimeType"] = "application/json" },
-        new JsonObject { ["uri"] = "keysight://config", ["name"] = "Sanitized KeySight Configuration", ["description"] = "Current ~/.config/keysight/config.json with tokens automatically redacted.", ["mimeType"] = "application/json" }
-    };
+    internal static JsonArray BuildResourcesList() => KeySightSpec.ResourcesList();
 
     private async Task<string?> ReadResourceAsync(string uri)
     {
@@ -2811,22 +2637,7 @@ public sealed class KeySightAgentServer : IDisposable
         }
     }
 
-    private static JsonArray BuildPromptsList() => new()
-    {
-        new JsonObject { ["name"] = "audit-my-shortcuts", ["description"] = "Inspect live KeySight status and run a full cross-layer conflict & ergonomic audit." },
-        new JsonObject
-        {
-            ["name"] = "learn-app-shortcuts",
-            ["description"] = "Run an interactive SM-2 spaced-repetition shortcut drill session for an application.",
-            ["arguments"] = new JsonArray { new JsonObject { ["name"] = "app", ["description"] = "Target app name or ID (optional)", ["required"] = false } }
-        },
-        new JsonObject
-        {
-            ["name"] = "design-ergonomic-keymap",
-            ["description"] = "Design a zero-conflict Keychron Q12 HE / QMK/VIA layer keymap tailored to a workflow.",
-            ["arguments"] = new JsonArray { new JsonObject { ["name"] = "workflow", ["description"] = "Primary workflow (e.g. coding, writing, AI, video)", ["required"] = false } }
-        }
-    };
+    internal static JsonArray BuildPromptsList() => KeySightSpec.PromptsList();
 
     private static JsonObject? GetPrompt(string name, JsonObject args)
     {
