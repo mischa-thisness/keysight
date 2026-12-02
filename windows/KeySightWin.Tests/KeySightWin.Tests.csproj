@@ -2,7 +2,7 @@
   <!-- Unit tests for KeySightWin. Test-only packages; the shipped app stays dependency-free.
        Run: dotnet test windows/KeySightWin.Tests -c Release -->
   <PropertyGroup>
-    <TargetFramework>net8.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <IsPackable>false</IsPackable>

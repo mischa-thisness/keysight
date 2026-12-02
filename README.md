@@ -169,10 +169,10 @@ keysight/
 ├── macos/
 │   └── KeySight/                 # Native Swift / AppKit / SwiftUI KeySight.app + KeySightCLI + Embedded MCP
 ├── windows/
-│   ├── KeySightWin/              # Native .NET 8 WPF + Win32 tray app, Named Pipe IPC, Keychron HID & Embedded MCP
+│   ├── KeySightWin/              # Native .NET 10 WPF + Win32 tray app, Named Pipe IPC, Keychron HID & Embedded MCP
 │   ├── bin/                      # keysight.ps1 and keysight.cmd CLI shims
 │   ├── raycast/                  # Windows Raycast Script Command (keysight-hud.ps1)
-│   └── build.ps1                 # Single-file .NET 8 Release publisher (supports -RestartTray)
+│   └── build.ps1                 # Single-file .NET 10 Release publisher (supports -RestartTray)
 ├── mcp/
 │   ├── keysight_mcp.py           # Universal zero-dependency Python 3.9+ stdlib MCP server (stdio + --http + --self-test)
 │   └── README.md                 # MCP client configs (Claude, Cursor, Antigravity, Codex, VS Code) & REST/SSE reference
@@ -197,7 +197,7 @@ keysight/
 | Platform | Required | Optional |
 |---|---|---|
 | **macOS** | macOS 14+ (Apple Silicon), Xcode Command Line Tools (`swiftc`) | Accessibility permission (live `AXMenuBar` scraping, Hold-Peek & X-Ray), Keychron Q12 HE USB keyboard |
-| **Windows 11** | Windows 11 (x64), [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) (or .NET 8 SDK to build from source) | Raycast, PowerToys, Keychron Q12 HE USB keyboard |
+| **Windows 11** | Windows 11 (x64), [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0) (or .NET 10 SDK to build from source) | Raycast, PowerToys, Keychron Q12 HE USB keyboard |
 | **Headless / Linux MCP** | Python 3.9+ (zero pip dependencies) | Any MCP-compatible AI agent client |
 
 ### Build & Run

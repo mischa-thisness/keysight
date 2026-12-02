@@ -70,13 +70,14 @@ jobs:
           PY
 
   windows-dotnet:
-    name: Windows KeySightWin (.NET 8 build, tests, publish, self-test & live server)
+    name: Windows KeySightWin (.NET 10 build, tests, publish, self-test & live server)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: "8.0.x"
+          # Matches global.json (SDK 10.0, rollForward latestFeature).
+          dotnet-version: "10.0.x"
       - name: Build KeySightWin (Release, warnings as errors)
         run: dotnet build windows/KeySightWin/KeySightWin.csproj -c Release -warnaserror
       - name: Unit tests (KeySightWin.Tests)

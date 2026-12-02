@@ -1,6 +1,6 @@
 # KeySightWin — Native Windows 11 Shortcut Overlay, Auditor, Trainer & MCP Server
 
-**KeySightWin** is a 100% native .NET 8 WPF + Win32 Windows 11 companion to macOS `KeySight.app` (`us.thisness.keysight`), engineered for full feature, catalog, Keychron Q12 HE VIA v12 HID, and **embedded AI-native MCP / REST / OpenAPI 3.1 / SSE** parity.
+**KeySightWin** is a 100% native .NET 10 WPF + Win32 Windows 11 companion to macOS `KeySight.app` (`us.thisness.keysight`), engineered for full feature, catalog, Keychron Q12 HE VIA v12 HID, and **embedded AI-native MCP / REST / OpenAPI 3.1 / SSE** parity.
 
 ## Zero-Conflict Triggers
 

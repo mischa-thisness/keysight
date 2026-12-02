@@ -11,7 +11,7 @@ $candidates = @(
     (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) "Programs\KeySight\KeySightWin.exe"),
     (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) "KeySight\KeySightWin.exe"),
     (Join-Path $PSScriptRoot "..\KeySightWin\publish\KeySightWin.exe"),
-    (Join-Path $PSScriptRoot "..\KeySightWin\bin\Release\net8.0-windows\KeySightWin.exe")
+    (Join-Path $PSScriptRoot "..\KeySightWin\bin\Release\net10.0-windows\KeySightWin.exe")
 )
 $exe = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 if ($exe) {

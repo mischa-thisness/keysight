@@ -1,7 +1,7 @@
 #!/usr/bin/env pwsh
 <#
 .SYNOPSIS
-    Build and publish KeySightWin (.NET 8 WPF single-file) into windows/KeySightWin/publish.
+    Build and publish KeySightWin (.NET 10 WPF single-file) into windows/KeySightWin/publish.
     Supports live hot-redeploy via publish_stage when -RestartTray is passed.
     This is a development build inside the repository. To install it (and to run it at logon,
     optionally elevated) use windows/install.ps1, which copies it out of the repository first.

@@ -1,6 +1,6 @@
 # KeySight — Cross-OS Native Shortcut Overlay, Auditor, Trainer & Keychron QMK/VIA Studio (v1.2.0)
 
-> Zero-cloud, native macOS (SwiftUI/AppKit) and Windows 11 (.NET 8 WPF/Win32) shortcut overlay HUD, live menu/UI Automation scraper, conflict auditor, SM-2 muscle-memory trainer, Keychron Q12 HE USB Raw HID (VIA v12) studio, and embedded MCP/REST/OpenAPI/SSE AI agent server.
+> Zero-cloud, native macOS (SwiftUI/AppKit) and Windows 11 (.NET 10 WPF/Win32) shortcut overlay HUD, live menu/UI Automation scraper, conflict auditor, SM-2 muscle-memory trainer, Keychron Q12 HE USB Raw HID (VIA v12) studio, and embedded MCP/REST/OpenAPI/SSE AI agent server.
 
 ## Quick AI Agent Connection
 
