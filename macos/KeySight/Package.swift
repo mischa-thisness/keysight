@@ -31,6 +31,12 @@ let package = Package(
                 .linkedFramework("AppKit"),
                 .linkedFramework("Foundation")
             ]
+        ),
+        // Unit tests (XCTest, no third-party packages): `swift test` in macos/KeySight.
+        .testTarget(
+            name: "KeySightTests",
+            dependencies: ["KeySight"],
+            path: "Tests/KeySightTests"
         )
     ]
 )

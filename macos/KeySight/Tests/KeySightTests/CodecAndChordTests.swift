@@ -1,0 +1,170 @@
+import Foundation
+import XCTest
+@testable import KeySight
+
+/// The Swift QMK codec against spec/qmk_golden.json, the file the Python and C# tests also read.
+final class QMKCodecGoldenTests: XCTestCase {
+    private var golden: [String: Any] = [:]
+
+    override func setUpWithError() throws {
+        let url = try XCTUnwrap(RepoFiles.find("spec/qmk_golden.json"), "spec/qmk_golden.json not found")
+        golden = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+    }
+
+    private func hex(_ s: Any?) -> UInt16 {
+        UInt16((s as? String ?? "").dropFirst(2), radix: 16) ?? 0xFFFF
+    }
+
+    private func modifiers(_ names: Any?) -> KeyModifiers {
+        var m: KeyModifiers = []
+        for n in names as? [String] ?? [] {
+            switch n {
+            case "Ctrl": m.insert(.control)
+            case "Alt": m.insert(.option)
+            case "Shift": m.insert(.shift)
+            case "Win": m.insert(.command)
+            default: XCTFail("unknown modifier \(n)")
+            }
+        }
+        return m
+    }
+
+    /// Swift shows modifier symbols; the golden file uses canonical names.
+    private func canonical(_ token: String) -> String {
+        switch token {
+        case "⌃": return "Ctrl"
+        case "⌥": return "Alt"
+        case "⇧": return "Shift"
+        case "⌘": return "Win"
+        default: return token
+        }
+    }
+
+    func testBasicKeysDecodeAndEncode() {
+        for case let c as [String: Any] in golden["keys"] as? [Any] ?? [] {
+            let code = hex(c["hid"])
+            let key = c["key"] as? String ?? ""
+            XCTAssertEqual(QMKKeycodeCodec.decode(code).shortLabel, key)
+            XCTAssertEqual(QMKKeycodeCodec.encode(chord: KeyChord(modifiers: [], key: key)), code, key)
+        }
+    }
+
+    func testEncodeCases() {
+        for case let c as [String: Any] in golden["encode"] as? [Any] ?? [] {
+            let chord = KeyChord(modifiers: modifiers(c["mods"]), key: c["key"] as? String ?? "")
+            XCTAssertEqual(QMKKeycodeCodec.encode(chord: chord), hex(c["code"]), "\(c)")
+        }
+    }
+
+    func testDecodeCases() {
+        for case let c as [String: Any] in golden["decode"] as? [Any] ?? [] {
+            let d = QMKKeycodeCodec.decode(hex(c["code"]))
+            let ctx = "\(c)"
+            if let full = c["full_name"] as? String {
+                XCTAssertEqual(d.fullName, full, ctx)
+            }
+            switch c["kind"] as? String ?? "" {
+            case "basic":
+                XCTAssertEqual(d.shortLabel, c["key"] as? String, ctx)
+            case "chord", "mod_tap":
+                let tokens = d.tokens.map(canonical)
+                XCTAssertEqual(tokens.last, c["key"] as? String, ctx)
+                XCTAssertEqual(Set(tokens.dropLast()), Set(c["mods"] as? [String] ?? []), ctx)
+                XCTAssertTrue(d.isCustomShortcutChord, ctx)
+                if (c["right"] as? Bool) == true {
+                    XCTAssertTrue(d.fullName.hasPrefix("Right-"), ctx)
+                }
+            case "layer_tap":
+                XCTAssertEqual(d.tokens, ["L\(c["layer"] as? Int ?? -1)", c["key"] as? String ?? ""], ctx)
+            case "macro":
+                XCTAssertEqual(d.shortLabel, "M\(c["index"] as? Int ?? -1)", ctx)
+            default:
+                break
+            }
+        }
+    }
+
+    func testAgentAllowlist() {
+        let safe = golden["agent_safe"] as? [String: Any] ?? [:]
+        for code in safe["allowed"] as? [String] ?? [] {
+            XCTAssertTrue(QMKKeycodeCodec.isAgentSafeKeycode(hex(code)), code)
+        }
+        for code in safe["blocked"] as? [String] ?? [] {
+            XCTAssertFalse(QMKKeycodeCodec.isAgentSafeKeycode(hex(code)), code)
+        }
+    }
+
+    func testEncodeRejectsGlobeModifier() {
+        XCTAssertNil(QMKKeycodeCodec.encode(chord: KeyChord(modifiers: [.fn], key: "F")))
+    }
+}
+
+final class KeyCodeMapTests: XCTestCase {
+    func testSimpleChord() {
+        let chords = KeyCodeMap.parseChords(from: ["⌘", "⇧", "P"])
+        XCTAssertEqual(chords.count, 1)
+        XCTAssertEqual(chords.first?.modifiers, [.command, .shift])
+        XCTAssertEqual(chords.first?.key, "P")
+    }
+
+    func testSlashAfterModifiersIsAKey() {
+        let chords = KeyCodeMap.parseChords(from: ["⌃", "⌥", "⌘", "/"])
+        XCTAssertEqual(chords.count, 1)
+        XCTAssertEqual(chords.first?.key, "/")
+        XCTAssertEqual(chords.first?.modifiers, [.control, .option, .command])
+    }
+
+    func testSlashBetweenKeysSeparatesAlternatives() {
+        let chords = KeyCodeMap.parseChords(from: ["⌥", "↑", "/", "↓"])
+        XCTAssertEqual(chords.map(\.key), ["↑", "↓"])
+        XCTAssertTrue(chords.allSatisfy { $0.modifiers == [.option] })
+    }
+
+    func testDigitRangeExpands() {
+        let chords = KeyCodeMap.parseChords(from: ["⌘", "1", "–", "4"])
+        XCTAssertEqual(chords.map(\.key), ["1", "2", "3", "4"])
+        XCTAssertTrue(chords.allSatisfy { $0.modifiers == [.command] })
+    }
+
+    func testWordModifiersAreAccepted() {
+        let chords = KeyCodeMap.parseChords(from: ["Ctrl", "Shift", "K"])
+        XCTAssertEqual(chords.first?.modifiers, [.control, .shift])
+        XCTAssertEqual(chords.first?.key, "K")
+    }
+
+    func testSequencesAndGesturesAreNotChords() {
+        XCTAssertTrue(KeyCodeMap.parseChords(from: ["⌘", "K", "then", "⌘", "S"]).isEmpty)
+        XCTAssertTrue(KeyCodeMap.parseChords(from: ["⌘", "Click"]).isEmpty)
+        XCTAssertTrue(KeyCodeMap.parseChords(from: []).isEmpty)
+    }
+
+    func testNormalizeKeyLabel() {
+        XCTAssertEqual(KeyCodeMap.normalizeKeyLabel("return"), "Enter")
+        XCTAssertEqual(KeyCodeMap.normalizeKeyLabel("escape"), "Esc")
+        XCTAssertEqual(KeyCodeMap.normalizeKeyLabel("k"), "K")
+        XCTAssertEqual(KeyCodeMap.normalizeKeyLabel("slash"), "/")
+    }
+}
+
+final class JSONCTextTests: XCTestCase {
+    func testStripsCommentsAndTrailingCommasOutsideStrings() throws {
+        let raw = """
+        {
+          // line comment
+          "url": "http://example.com/path", /* block */
+          "list": [1, 2, 3,],
+          "text": "keeps // and /* inside */ strings",
+        }
+        """
+        let obj = try XCTUnwrap(JSONCText.parse(raw) as? [String: Any])
+        XCTAssertEqual(obj["url"] as? String, "http://example.com/path")
+        XCTAssertEqual((obj["list"] as? [Int])?.count, 3)
+        XCTAssertEqual(obj["text"] as? String, "keeps // and /* inside */ strings")
+    }
+
+    func testBlankAndInvalid() {
+        XCTAssertTrue(JSONCText.isBlank("  // nothing here\n /* or here */ "))
+        XCTAssertFalse(JSONCText.isBlank("[]"))
+        XCTAssertNil(JSONCText.parse("[ broken"))
+    }
+}

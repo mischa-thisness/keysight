@@ -9,6 +9,7 @@ Contributions, bug reports, catalog additions, and cross-OS parity improvements 
 - Build and verify:
   ```powershell
   dotnet build windows\KeySightWin\KeySightWin.csproj -c Release
+  dotnet test windows\KeySightWin.Tests -c Release
   .\windows\build.ps1
   .\windows\KeySightWin\publish\KeySightWin.exe --self-test
   Get-Content "$env:TEMP\keysightwin-selftest.json"
@@ -21,6 +22,7 @@ Contributions, bug reports, catalog additions, and cross-OS parity improvements 
   cd macos/KeySight
   ./build.sh
   /Applications/KeySight.app/Contents/MacOS/KeySight --self-test
+  swift test
   ```
 
 ### Universal Python MCP Server (`mcp/keysight_mcp.py`)
@@ -38,5 +40,6 @@ Contributions, bug reports, catalog additions, and cross-OS parity improvements 
 
 1. **Cross-OS & MCP Parity:** Keep tool names, parameters, annotations, resources, and prompts synchronized across `windows/KeySightWin/Services/KeySightAgentServer.cs`, `macos/KeySight/Sources/KeySight/Engine/KeySightAgentServer.swift`, and `mcp/keysight_mcp.py`.
 2. **Zero-PII Hygiene:** Never commit personal hostnames, LAN/Tailscale IPs, device serial numbers, personal emails, hardcoded user home paths, or tokens. Use RFC 5737 / RFC 6598 documentation IPs and generic labels in examples.
-3. **Zero External Dependencies:** Keep `mcp/keysight_mcp.py` 100% Python stdlib, `KeySightWin` 100% .NET 8 BCL, and `KeySight.app` 100% Apple system frameworks.
-4. **Verify Reality:** Run the relevant build and `--self-test` commands before opening a PR.
+3. **Tests:** Cover new parsers, writers, auth and codec logic with unit tests: `mcp/tests` (Python `unittest`), `windows/KeySightWin.Tests` (xUnit) and `macos/KeySight/Tests/KeySightTests` (XCTest). Writers that touch other apps' files take temporary roots in tests (`RebindRoots` on Windows, `homeDirectory` on macOS) and must never run against real dotfiles. Codec changes update `spec/qmk_golden.json`, which all three suites read.
+4. **Zero External Dependencies:** Keep `mcp/keysight_mcp.py` 100% Python stdlib, `KeySightWin` 100% .NET 8 BCL, and `KeySight.app` 100% Apple system frameworks. Test-only packages (xUnit in `windows/KeySightWin.Tests`) are fine; they never ship.
+5. **Verify Reality:** Run the relevant build, unit tests and `--self-test` commands before opening a PR.

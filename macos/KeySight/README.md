@@ -63,4 +63,10 @@ Pins, mastery, trainer cards, overrides, UI-created custom shortcuts and setting
 cd macos/KeySight
 ./build.sh
 /Applications/KeySight.app/Contents/MacOS/KeySight --self-test
+swift test    # XCTest unit tests in Tests/KeySightTests (temp folders only; no real config or dotfiles)
 ```
+
+The unit tests cover the agent API token and Host checks, the shared config store under a temporary
+`KEYSIGHT_CONFIG_DIR`, the JSON rebind writers against fixture files in a temporary home folder
+(`ShortcutRebindEngine(homeDirectory:)`), `state.json` decoding across layouts, chord parsing, and the
+QMK codec cases in `spec/qmk_golden.json` that the Python and Windows tests also check.

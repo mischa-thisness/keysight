@@ -42,7 +42,12 @@ public final class ShortcutRebindEngine: Sendable {
         }
     }
 
-    public init() {}
+    /// Home folder the writers resolve their target files under (tests pass a temporary folder).
+    public let homeDirectory: URL
+
+    public init(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) {
+        self.homeDirectory = homeDirectory
+    }
 
     /// Determine which real system/app config backend owns this shortcut.
     public func backend(for item: ShortcutItem) -> RebindBackend {
@@ -216,7 +221,7 @@ public final class ShortcutRebindEngine: Sendable {
     }
 
     private func removeNSUserKeyEquivalent(bundleID: String, menuTitle: String) -> Result<String, Error> {
-        let plistPath = FileManager.default.homeDirectoryForCurrentUser
+        let plistPath = homeDirectory
             .appendingPathComponent("Library/Preferences/\(bundleID).plist")
         guard let data = try? Data(contentsOf: plistPath),
               var dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
@@ -274,7 +279,7 @@ public final class ShortcutRebindEngine: Sendable {
         parts.append(chord.key.lowercased())
         let spacemanChord = parts.joined(separator: "+")
 
-        let cfgURL = FileManager.default.homeDirectoryForCurrentUser
+        let cfgURL = homeDirectory
             .appendingPathComponent("Library/Application Support/Spaceman/config.toml")
         guard let original = try? String(contentsOf: cfgURL, encoding: .utf8) else {
             return .failure(RebindError.fileMissing(cfgURL.path))
@@ -351,7 +356,7 @@ public final class ShortcutRebindEngine: Sendable {
     }
 
     private func removeSpacemanBinding(command: String, defaultChord: String) -> Result<String, Error> {
-        let cfgURL = FileManager.default.homeDirectoryForCurrentUser
+        let cfgURL = homeDirectory
             .appendingPathComponent("Library/Application Support/Spaceman/config.toml")
         guard let original = try? String(contentsOf: cfgURL, encoding: .utf8) else {
             return .success("No Spaceman config override to remove.")
@@ -387,7 +392,7 @@ public final class ShortcutRebindEngine: Sendable {
         guard let chord = KeyCodeMap.parseChords(from: tokens).first else {
             return .failure(RebindError.invalidChord("Provide a valid single-chord binding for Hammerspoon."))
         }
-        let path = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".hammerspoon/init.lua")
+        let path = homeDirectory.appendingPathComponent(".hammerspoon/init.lua")
         guard let original = try? String(contentsOf: path, encoding: .utf8) else {
             return .failure(RebindError.fileMissing(path.path))
         }
@@ -455,7 +460,7 @@ public final class ShortcutRebindEngine: Sendable {
               let code = chord.keyCode else {
             return .failure(RebindError.invalidChord("Provide a valid chord for Hex."))
         }
-        let path = FileManager.default.homeDirectoryForCurrentUser
+        let path = homeDirectory
             .appendingPathComponent("Library/Application Support/hex/settings.json")
         guard let data = try? Data(contentsOf: path),
               var root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -494,7 +499,7 @@ public final class ShortcutRebindEngine: Sendable {
         guard let chord = KeyCodeMap.parseChords(from: tokens).first else {
             return .failure(RebindError.invalidChord("Provide a valid chord for Ghostty."))
         }
-        let path = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/ghostty/config")
+        let path = homeDirectory.appendingPathComponent(".config/ghostty/config")
         var parts: [String] = []
         if chord.modifiers.contains(.command) { parts.append("super") }
         if chord.modifiers.contains(.control) { parts.append("ctrl") }
@@ -540,7 +545,7 @@ public final class ShortcutRebindEngine: Sendable {
         parts.append(chord.key.lowercased())
         let formatted = parts.joined(separator: "+")
 
-        let path = FileManager.default.homeDirectoryForCurrentUser
+        let path = homeDirectory
             .appendingPathComponent("Library/Application Support/\(appFolder)/User/keybindings.json")
         let fm = FileManager.default
         var existing: String? = nil
@@ -565,7 +570,7 @@ public final class ShortcutRebindEngine: Sendable {
     }
 
     private func removeVsCodeKeybinding(appFolder: String, command: String) -> Result<String, Error> {
-        let path = FileManager.default.homeDirectoryForCurrentUser
+        let path = homeDirectory
             .appendingPathComponent("Library/Application Support/\(appFolder)/User/keybindings.json")
         guard let raw = try? String(contentsOf: path, encoding: .utf8) else {
             return .success("No \(appFolder) keybinding override to remove.")
@@ -656,7 +661,7 @@ public final class ShortcutRebindEngine: Sendable {
         if chord.modifiers.contains(.command) { parts.append("cmd") }
         parts.append(chord.key.lowercased())
 
-        let path = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/antigravity-cli/keybindings.json")
+        let path = homeDirectory.appendingPathComponent(".gemini/antigravity-cli/keybindings.json")
         let formatted = parts.joined(separator: "+")
         let fm = FileManager.default
         var existing: String? = nil
@@ -680,7 +685,7 @@ public final class ShortcutRebindEngine: Sendable {
     }
 
     private func removeAntigravityCLIBinding(command: String) -> Result<String, Error> {
-        let path = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/antigravity-cli/keybindings.json")
+        let path = homeDirectory.appendingPathComponent(".gemini/antigravity-cli/keybindings.json")
         guard let raw = try? String(contentsOf: path, encoding: .utf8) else {
             return .success("No CLI override to remove.")
         }
@@ -719,7 +724,7 @@ public final class ShortcutRebindEngine: Sendable {
     }
 
     public func openKeychronLauncher() {
-        let pwa = FileManager.default.homeDirectoryForCurrentUser
+        let pwa = homeDirectory
             .appendingPathComponent("Applications/Chrome Apps.localized/Keychron Launcher.app")
         if FileManager.default.fileExists(atPath: pwa.path) {
             NSWorkspace.shared.open(pwa)

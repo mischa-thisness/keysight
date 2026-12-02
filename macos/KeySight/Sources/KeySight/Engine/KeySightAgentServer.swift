@@ -874,6 +874,9 @@ public final class KeySightAgentServer: @unchecked Sendable {
 
         case "tools/call":
             let toolName = params["name"] as? String ?? ""
+            if let rawArgs = params["arguments"], !(rawArgs is NSNull), !(rawArgs is [String: Any]) {
+                return (200, "application/json", rpcErrorData(id: id, code: -32602, message: "Invalid params: tools/call arguments must be a JSON object"), extraHeaders)
+            }
             let args = params["arguments"] as? [String: Any] ?? [:]
             let (ok, payload) = executeTool(name: toolName, args: args)
             let prettyText = Self.encodeJSONString(payload, pretty: true)
@@ -900,6 +903,9 @@ public final class KeySightAgentServer: @unchecked Sendable {
 
         case "prompts/get":
             let pname = params["name"] as? String ?? ""
+            if let rawArgs = params["arguments"], !(rawArgs is NSNull), !(rawArgs is [String: Any]) {
+                return (200, "application/json", rpcErrorData(id: id, code: -32602, message: "Invalid params: prompts/get arguments must be a JSON object"), extraHeaders)
+            }
             let pargs = params["arguments"] as? [String: Any] ?? [:]
             guard let prompt = getPrompt(name: pname, args: pargs) else {
                 return (200, "application/json", rpcErrorData(id: id, code: -32602, message: "Unknown prompt: \(pname)"), extraHeaders)
