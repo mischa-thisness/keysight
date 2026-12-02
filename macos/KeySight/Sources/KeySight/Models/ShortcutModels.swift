@@ -484,7 +484,9 @@ public struct PersistedState: Codable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = PersistedState()
-        schemaVersion = try c.value(.schemaVersion, or: d.schemaVersion)
+        // A file without the field predates versioning: it has the version 1 layout, whatever
+        // `currentSchemaVersion` is by now, so `PersistenceStore.migrate` still upgrades it.
+        schemaVersion = try c.value(.schemaVersion, or: 1)
         pinnedIDs = try c.value(.pinnedIDs, or: d.pinnedIDs)
         masteredIDs = try c.value(.masteredIDs, or: d.masteredIDs)
         overrides = try c.value(.overrides, or: d.overrides)

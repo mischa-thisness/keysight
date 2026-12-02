@@ -377,7 +377,8 @@ func runSelfTest() -> Int32 {
     let oldCustomOK: Bool = oldState.customShortcuts.count == 1 && oldCustom?.source == ShortcutSource.custom && (oldCustom?.defaultTokens ?? []) == ["⌃", "1"]
     let oldCardOK: Bool = oldCard.repetitions == 3 && oldCard.totalCorrect == 7 && oldCard.lastUsedDate != nil && oldCard.streak == 0
     let oldSettingsOK: Bool = oldState.settings.hudOpacity == 0.8 && oldState.settings.holdLeftCmdDelay == KeySightSettings().holdLeftCmdDelay
-    let oldVersionOK: Bool = oldResult.notice == nil && oldState.schemaVersion == PersistedState.currentSchemaVersion
+    let undecoratedVersion: Int = (try? PersistenceStore.decodeState(Data(oldLayout.utf8)))?.schemaVersion ?? -1
+    let oldVersionOK: Bool = oldResult.notice == nil && oldState.schemaVersion == PersistedState.currentSchemaVersion && undecoratedVersion == 1
     check("State: a file with missing fields loads with its data and the defaults",
           oldVersionOK && oldListsOK && oldCustomOK && oldCardOK && oldSettingsOK)
     oldStore.save(oldResult.state)

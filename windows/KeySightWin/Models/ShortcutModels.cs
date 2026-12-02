@@ -479,7 +479,7 @@ public sealed class KeySightSettings
     public string DefaultScope { get; set; } = nameof(HudScope.ActivePlus);
 }
 
-public sealed class PersistedState
+public sealed class PersistedState : IJsonOnDeserializing
 {
     /// <summary>Version of the state.json layout this build writes. Raise it together with a step in
     /// <c>PersistenceStore.Migrate</c> whenever a field changes meaning.</summary>
@@ -487,6 +487,11 @@ public sealed class PersistedState
 
     /// <summary>Files written before this field existed have the version 1 layout.</summary>
     public int SchemaVersion { get; set; } = CurrentSchemaVersion;
+
+    /// <summary>A file without SchemaVersion predates versioning: it has the version 1 layout, whatever
+    /// <see cref="CurrentSchemaVersion"/> is by now, so <c>PersistenceStore.Migrate</c> still upgrades it.
+    /// A SchemaVersion present in the file replaces this value.</summary>
+    void IJsonOnDeserializing.OnDeserializing() => SchemaVersion = 1;
 
     public List<string> PinnedIds { get; set; } = new()
     {

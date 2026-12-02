@@ -298,6 +298,8 @@ public sealed class PersistenceStore
                   "FieldFromAnotherRelease": 42
                 }
                 """);
+            if (JsonSerializer.Deserialize<PersistedState>(File.ReadAllText(v1Path), JsonOpts)?.SchemaVersion != 1)
+                problems.Add("missing SchemaVersion not read as version 1");
             var store = new PersistenceStore(v1Path);
             var old = store.Load();
             if (store.LoadNotice != null) problems.Add("old layout raised a notice");
