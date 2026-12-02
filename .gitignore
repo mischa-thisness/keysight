@@ -10,6 +10,9 @@ dist/
 # Windows / .NET build outputs
 windows/KeySightWin/bin/
 windows/KeySightWin/obj/
+windows/KeySightWin.Tests/bin/
+windows/KeySightWin.Tests/obj/
+TestResults/
 windows/**/publish/
 windows/**/publish_stage/
 *.exe

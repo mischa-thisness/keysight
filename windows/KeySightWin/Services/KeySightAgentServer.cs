@@ -1145,7 +1145,7 @@ public sealed class KeySightAgentServer : IDisposable
 
     public async Task<JsonObject?> ProcessJsonRpcAsync(JsonObject req)
     {
-        var method = req["method"]?.GetValue<string>() ?? "";
+        var method = GetString(req, "method") ?? "";
         bool hasId = req.ContainsKey("id");
         JsonNode? idNode = hasId ? req["id"]?.DeepClone() : null;
         var paramObj = req["params"] as JsonObject ?? new JsonObject();
@@ -1193,6 +1193,8 @@ public sealed class KeySightAgentServer : IDisposable
                 case "tools/call":
                 {
                     var toolName = paramObj["name"]?.GetValue<string>() ?? "";
+                    if (paramObj["arguments"] is not (null or JsonObject))
+                        return JsonRpcError(idNode, -32602, "Invalid params: tools/call arguments must be a JSON object");
                     var args = paramObj["arguments"] as JsonObject ?? new JsonObject();
                     var (ok, payload) = await ExecuteToolAsync(toolName, args).ConfigureAwait(false);
                     var payloadNode = JsonSerializer.SerializeToNode(payload, CompactJson);
@@ -1229,6 +1231,8 @@ public sealed class KeySightAgentServer : IDisposable
                 case "prompts/get":
                 {
                     var pname = paramObj["name"]?.GetValue<string>() ?? "";
+                    if (paramObj["arguments"] is not (null or JsonObject))
+                        return JsonRpcError(idNode, -32602, "Invalid params: prompts/get arguments must be a JSON object");
                     var pargs = paramObj["arguments"] as JsonObject ?? new JsonObject();
                     var promptRes = GetPrompt(pname, pargs);
                     if (promptRes == null)

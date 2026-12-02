@@ -19,4 +19,9 @@
     <EnableUnsafeBinaryFormatterSerialization>false</EnableUnsafeBinaryFormatterSerialization>
   </PropertyGroup>
 
+  <ItemGroup>
+    <!-- Unit tests (windows/KeySightWin.Tests) reach internal helpers such as PersistenceStore.Migrate. -->
+    <InternalsVisibleTo Include="KeySightWin.Tests" />
+  </ItemGroup>
+
 </Project>

@@ -63,6 +63,8 @@ jobs:
           dotnet-version: "8.0.x"
       - name: Build KeySightWin (Release)
         run: dotnet build windows/KeySightWin/KeySightWin.csproj -c Release
+      - name: Unit tests (KeySightWin.Tests)
+        run: dotnet test windows/KeySightWin.Tests -c Release
       - name: Verify KeySightWin --mcp-config & --mcp stdio handshake
         shell: pwsh
         run: |

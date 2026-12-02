@@ -1,0 +1,185 @@
+using System.Text;
+using System.Text.Json.Nodes;
+using KeySightWin.Services;
+using Xunit;
+
+namespace KeySightWin.Tests;
+
+/// <summary>
+/// HandleHttpAsync / ProcessJsonRpcAsync on a standalone server (no controller, no listener started).
+/// Only routes that read the temp config are exercised here; nothing binds a port.
+/// </summary>
+public class AgentRoutingTests
+{
+    private static readonly Dictionary<string, string> NoHeaders = new(StringComparer.OrdinalIgnoreCase);
+
+    private static async Task<(int Status, JsonNode? Body, Dictionary<string, string>? Extra)> Call(
+        KeySightAgentServer srv, string method, string route, string? body = null)
+    {
+        var (status, _, bytes, extra) = await srv.HandleHttpAsync(method, route, "", body == null ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(body), NoHeaders);
+        JsonNode? parsed = bytes.Length > 0 ? JsonNode.Parse(bytes) : null;
+        return (status, parsed, extra);
+    }
+
+    [Fact]
+    public async Task Manifest_And_OpenApi_AreGetOnly()
+    {
+        using var cfg = new TempConfigDir();
+        using var srv = new KeySightAgentServer(null, null, 18999);
+        Assert.Equal(200, (await Call(srv, "GET", ".well-known/agent.json")).Status);
+        Assert.Equal(405, (await Call(srv, "POST", ".well-known/agent.json", "{}")).Status);
+        var oa = await Call(srv, "GET", "openapi.json");
+        Assert.Equal(200, oa.Status);
+        Assert.Equal("3.1.0", oa.Body!["openapi"]!.GetValue<string>());
+        Assert.Equal(405, (await Call(srv, "DELETE", "openapi.json")).Status);
+    }
+
+    [Fact]
+    public async Task UnknownRoute_Is404()
+    {
+        using var cfg = new TempConfigDir();
+        using var srv = new KeySightAgentServer(null, null, 18999);
+        var r = await Call(srv, "GET", "api/v1/nope");
+        Assert.Equal(404, r.Status);
+        Assert.Equal("not_found", r.Body!["error"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task Mcp_InitializeNegotiatesProtocolAndSetsSessionHeader()
+    {
+        using var cfg = new TempConfigDir();
+        using var srv = new KeySightAgentServer(null, null, 18999);
+        var r = await Call(srv, "POST", "mcp", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2026-01-26\"}}");
+        Assert.Equal(200, r.Status);
+        Assert.Equal("2026-01-26", r.Body!["result"]!["protocolVersion"]!.GetValue<string>());
+        Assert.True(r.Extra!.ContainsKey("Mcp-Session-Id"));
+    }
+
+    [Fact]
+    public async Task Mcp_ToolsListHasTenTools()
+    {
+        using var cfg = new TempConfigDir();
+        using var srv = new KeySightAgentServer(null, null, 18999);
+        var r = await Call(srv, "POST", "mcp", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}");
+        Assert.Equal(10, r.Body!["result"]!["tools"]!.AsArray().Count);
+    }
+
+    [Fact]
+    public async Task Mcp_NotificationIs202()
+    {
+        using var cfg = new TempConfigDir();
+        using var srv = new KeySightAgentServer(null, null, 18999);
+        Assert.Equal(202, (await Call(srv, "POST", "mcp", "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")).Status);
+    }
+
+    [Theory]
+    [InlineData("[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]", -32600)]
+    [InlineData("42", -32600)]
+    [InlineData("{not json", -32700)]
+    public async Task Mcp_MalformedBodiesAre400(string body, int code)
+    {
+        using var cfg = new TempConfigDir();
+        using var srv = new KeySightAgentServer(null, null, 18999);
+        var r = await Call(srv, "POST", "mcp", body);
+        Assert.Equal(400, r.Status);
+        Assert.Equal(code, r.Body!["error"]!["code"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public async Task Mcp_EmptyBodyIs400()
+    {
+        using var cfg = new TempConfigDir();
+        using var srv = new KeySightAgentServer(null, null, 18999);
+        Assert.Equal(400, (await Call(srv, "POST", "mcp", "")).Status);
+    }
+
+    [Fact]
+    public async Task Mcp_DeleteIs204_AndPutIs405()
+    {
+        using var cfg = new TempConfigDir();
+        using var srv = new KeySightAgentServer(null, null, 18999);
+        Assert.Equal(204, (await Call(srv, "DELETE", "mcp")).Status);
+        Assert.Equal(405, (await Call(srv, "PUT", "mcp", "{}")).Status);
+    }
+
+    [Fact]
+    public async Task KillSwitch_Returns503ButManifestStaysUp()
+    {
+        using var cfg = new TempConfigDir();
+        var c = KeySightSharedConfig.LoadConfig();
+        c["agent_mcp_enabled"] = false;
+        KeySightSharedConfig.SaveConfig(c);
+        using var srv = new KeySightAgentServer(null, null, 18999);
+        Assert.Equal(503, (await Call(srv, "POST", "mcp", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")).Status);
+        Assert.Equal(503, (await Call(srv, "GET", "api/v1/config")).Status);
+        Assert.Equal(200, (await Call(srv, "GET", ".well-known/agent.json")).Status);
+    }
+
+    [Fact]
+    public async Task ConfigRoute_RedactsRemoteToken()
+    {
+        using var cfg = new TempConfigDir();
+        var c = KeySightSharedConfig.LoadConfig();
+        c["agent_remote_token"] = "test-secret-token-value";
+        KeySightSharedConfig.SaveConfig(c);
+        using var srv = new KeySightAgentServer(null, null, 18999);
+        var r = await Call(srv, "GET", "api/v1/config");
+        Assert.Equal(200, r.Status);
+        Assert.Equal("***REDACTED***", r.Body!["config"]!["agent_remote_token"]!.GetValue<string>());
+        Assert.DoesNotContain("test-secret-token-value", r.Body!.ToJsonString());
+    }
+
+    [Fact]
+    public async Task RestTool_ArrayBodyIsInvalidJson()
+    {
+        using var cfg = new TempConfigDir();
+        using var srv = new KeySightAgentServer(null, null, 18999);
+        var r = await Call(srv, "POST", "api/v1/tool/keysight_config", "[]");
+        Assert.Equal(400, r.Status);
+        Assert.Equal("invalid_json", r.Body!["error"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task JsonRpc_NonObjectArgumentsAreInvalidParams()
+    {
+        using var cfg = new TempConfigDir();
+        using var srv = new KeySightAgentServer(null, null, 18999);
+        foreach (var args in new JsonNode?[] { new JsonArray(), JsonValue.Create("x"), JsonValue.Create(3) })
+        {
+            var req = new JsonObject
+            {
+                ["jsonrpc"] = "2.0", ["id"] = 5, ["method"] = "tools/call",
+                ["params"] = new JsonObject { ["name"] = "keysight_config", ["arguments"] = args }
+            };
+            var resp = await srv.ProcessJsonRpcAsync(req);
+            Assert.Equal(-32602, resp!["error"]!["code"]!.GetValue<int>());
+        }
+    }
+
+    [Fact]
+    public async Task JsonRpc_NonStringMethodIsMethodNotFound()
+    {
+        using var cfg = new TempConfigDir();
+        using var srv = new KeySightAgentServer(null, null, 18999);
+        var resp = await srv.ProcessJsonRpcAsync(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = 6, ["method"] = 42 });
+        Assert.Equal(-32601, resp!["error"]!["code"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public async Task ConfigTool_RejectsAgentKeys()
+    {
+        using var cfg = new TempConfigDir();
+        using var srv = new KeySightAgentServer(null, null, 18999);
+        var args = new JsonObject
+        {
+            ["action"] = "set",
+            ["values"] = new JsonObject { ["agent_allow_hardware_flash"] = true, ["agent_mcp_enabled"] = false, ["theme"] = "aurora" }
+        };
+        var (ok, _) = await srv.ExecuteToolAsync("keysight_config", args);
+        Assert.True(ok);
+        var after = KeySightSharedConfig.LoadConfig();
+        Assert.False(KeySightSharedConfig.IsHardwareFlashAllowed(after));
+        Assert.True(KeySightSharedConfig.IsMcpEnabled(after));
+        Assert.Equal("aurora", after["theme"]!.GetValue<string>());
+    }
+}

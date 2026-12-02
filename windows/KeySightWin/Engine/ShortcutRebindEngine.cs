@@ -25,12 +25,32 @@ public sealed record RebindBackendInfo(
     bool IsRealSystemWrite);
 
 /// <summary>
+/// Folders the rebind writers resolve their target files under. The app uses the real user folders;
+/// tests pass temporary folders so no real config file is ever touched.
+/// </summary>
+public sealed record RebindRoots(string UserProfile, string RoamingAppData, string LocalAppData)
+{
+    public static RebindRoots FromEnvironment() => new(
+        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
+}
+
+/// <summary>
 /// Two-Way Real Shortcut Rebinding Engine for Windows 11 (exact parity with ShortcutRebindEngine.swift).
 /// Writes atomic backed-up edits to Hex, Windows Terminal, PowerToys, Antigravity CLI, VS Code,
 /// and Start Menu .lnk hotkeys!
 /// </summary>
 public sealed class ShortcutRebindEngine
 {
+    private readonly RebindRoots _roots;
+
+    /// <param name="roots">Where the target config files live; defaults to the current user's folders.</param>
+    public ShortcutRebindEngine(RebindRoots? roots = null)
+    {
+        _roots = roots ?? RebindRoots.FromEnvironment();
+    }
+
     private static readonly Dictionary<string, (string Cmd, string DefaultChord)> SpaceWinRebindMap = new(StringComparer.OrdinalIgnoreCase)
     {
         ["sw.focus_left"] = ("focus left", "alt+h"),
@@ -121,13 +141,13 @@ public sealed class ShortcutRebindEngine
 
         return backend.Kind switch
         {
-            RebindBackendKind.SpaceWinToml => WriteSpaceWinToml(backend.TargetKey, chord),
-            RebindBackendKind.HexSettingsJson => WriteHexSetting(backend.TargetKey, chord),
-            RebindBackendKind.WindowsTerminalJson => WriteWindowsTerminal(backend.TargetKey, chord),
-            RebindBackendKind.PowerToysModuleJson => WritePowerToys(backend.TargetKey, chord),
-            RebindBackendKind.AntigravityCliJson => WriteAntigravityCli(backend.TargetKey, chord),
-            RebindBackendKind.VsCodeKeybindingsJson => WriteVsCode(backend.TargetKey, chord),
-            RebindBackendKind.StartMenuLnk => WriteStartMenuLnk(backend.TargetKey, chord),
+            RebindBackendKind.SpaceWinToml => WriteSpaceWinToml(_roots, backend.TargetKey, chord),
+            RebindBackendKind.HexSettingsJson => WriteHexSetting(_roots, backend.TargetKey, chord),
+            RebindBackendKind.WindowsTerminalJson => WriteWindowsTerminal(_roots, backend.TargetKey, chord),
+            RebindBackendKind.PowerToysModuleJson => WritePowerToys(_roots, backend.TargetKey, chord),
+            RebindBackendKind.AntigravityCliJson => WriteAntigravityCli(_roots, backend.TargetKey, chord),
+            RebindBackendKind.VsCodeKeybindingsJson => WriteVsCode(_roots, backend.TargetKey, chord),
+            RebindBackendKind.StartMenuLnk => WriteStartMenuLnk(_roots, backend.TargetKey, chord),
             _ => (true, "Saved in KeySightWin overlay.")
         };
     }
@@ -137,19 +157,19 @@ public sealed class ShortcutRebindEngine
         var backend = GetBackend(item);
         return backend.Kind switch
         {
-            RebindBackendKind.SpaceWinToml => RemoveSpaceWinToml(backend.TargetKey),
-            RebindBackendKind.AntigravityCliJson => RemoveAntigravityCli(backend.TargetKey),
-            RebindBackendKind.VsCodeKeybindingsJson => RemoveVsCode(backend.TargetKey),
+            RebindBackendKind.SpaceWinToml => RemoveSpaceWinToml(_roots, backend.TargetKey),
+            RebindBackendKind.AntigravityCliJson => RemoveAntigravityCli(_roots, backend.TargetKey),
+            RebindBackendKind.VsCodeKeybindingsJson => RemoveVsCode(_roots, backend.TargetKey),
             _ => (true, "Reset KeySightWin override.")
         };
     }
 
-    private static (bool, string) WriteSpaceWinToml(string target, KeyChord chord)
+    private static (bool, string) WriteSpaceWinToml(RebindRoots roots, string target, KeyChord chord)
     {
         var parts = target.Split('|');
         string cmd = parts[0];
         string defChord = parts.Length > 1 ? parts[1] : "";
-        string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config", "spacewin", "config.toml");
+        string path = Path.Combine(roots.UserProfile, ".config", "spacewin", "config.toml");
         if (!File.Exists(path)) return (false, $"SpaceWin config not found: {path}");
         try
         {
@@ -206,12 +226,12 @@ public sealed class ShortcutRebindEngine
         catch (Exception ex) { return (false, ex.Message); }
     }
 
-    private static (bool, string) RemoveSpaceWinToml(string target)
+    private static (bool, string) RemoveSpaceWinToml(RebindRoots roots, string target)
     {
         var parts = target.Split('|');
         string cmd = parts[0];
         string defChord = parts.Length > 1 ? parts[1] : "";
-        string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config", "spacewin", "config.toml");
+        string path = Path.Combine(roots.UserProfile, ".config", "spacewin", "config.toml");
         if (!File.Exists(path)) return (true, "No SpaceWin config override to remove.");
         try
         {
@@ -243,9 +263,9 @@ public sealed class ShortcutRebindEngine
         catch (Exception ex) { return (false, ex.Message); }
     }
 
-    private static (bool, string) WriteHexSetting(string jsonKey, KeyChord chord)
+    private static (bool, string) WriteHexSetting(RebindRoots roots, string jsonKey, KeyChord chord)
     {
-        string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "hex", "settings.json");
+        string path = Path.Combine(roots.RoamingAppData, "hex", "settings.json");
         if (!File.Exists(path)) return (false, $"File not found: {path}");
         try
         {
@@ -275,9 +295,9 @@ public sealed class ShortcutRebindEngine
         catch (Exception ex) { return (false, ex.Message); }
     }
 
-    private static (bool, string) WriteWindowsTerminal(string actionId, KeyChord chord)
+    private static (bool, string) WriteWindowsTerminal(RebindRoots roots, string actionId, KeyChord chord)
     {
-        string pkgs = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Packages");
+        string pkgs = Path.Combine(roots.LocalAppData, "Packages");
         var cfg = Directory.Exists(pkgs)
             ? Directory.GetDirectories(pkgs, "Microsoft.WindowsTerminal*").Select(d => Path.Combine(d, "LocalState", "settings.json")).FirstOrDefault(File.Exists)
             : null;
@@ -320,10 +340,10 @@ public sealed class ShortcutRebindEngine
         catch (Exception ex) { return (false, ex.Message); }
     }
 
-    private static (bool, string) WritePowerToys(string target, KeyChord chord)
+    private static (bool, string) WritePowerToys(RebindRoots roots, string target, KeyChord chord)
     {
         var parts = target.Split('|');
-        string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        string path = Path.Combine(roots.LocalAppData,
             "Microsoft", "PowerToys", parts[0], "settings.json");
         if (!File.Exists(path)) return (false, $"PowerToys config not found: {path}");
         try
@@ -352,9 +372,9 @@ public sealed class ShortcutRebindEngine
         catch (Exception ex) { return (false, ex.Message); }
     }
 
-    private static (bool, string) WriteAntigravityCli(string command, KeyChord chord)
+    private static (bool, string) WriteAntigravityCli(RebindRoots roots, string command, KeyChord chord)
     {
-        string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini", "antigravity-cli", "keybindings.json");
+        string path = Path.Combine(roots.UserProfile, ".gemini", "antigravity-cli", "keybindings.json");
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
@@ -366,9 +386,9 @@ public sealed class ShortcutRebindEngine
         catch (Exception ex) { return (false, ex.Message); }
     }
 
-    private static (bool, string) RemoveAntigravityCli(string command)
+    private static (bool, string) RemoveAntigravityCli(RebindRoots roots, string command)
     {
-        string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini", "antigravity-cli", "keybindings.json");
+        string path = Path.Combine(roots.UserProfile, ".gemini", "antigravity-cli", "keybindings.json");
         if (!File.Exists(path)) return (true, "No CLI override to remove.");
         try
         {
@@ -380,12 +400,12 @@ public sealed class ShortcutRebindEngine
         catch (Exception ex) { return (false, ex.Message); }
     }
 
-    private static (bool, string) WriteVsCode(string target, KeyChord chord)
+    private static (bool, string) WriteVsCode(RebindRoots roots, string target, KeyChord chord)
     {
         var parts = target.Split('|');
         string folder = parts[0] == "Code" ? "Code" : "Antigravity";
         string command = parts[1];
-        string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), folder, "User", "keybindings.json");
+        string path = Path.Combine(roots.RoamingAppData, folder, "User", "keybindings.json");
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
@@ -419,12 +439,12 @@ public sealed class ShortcutRebindEngine
         catch (Exception ex) { return (false, ex.Message); }
     }
 
-    private static (bool, string) RemoveVsCode(string target)
+    private static (bool, string) RemoveVsCode(RebindRoots roots, string target)
     {
         var parts = target.Split('|');
         string folder = parts[0] == "Code" ? "Code" : "Antigravity";
         string command = parts[1];
-        string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), folder, "User", "keybindings.json");
+        string path = Path.Combine(roots.RoamingAppData, folder, "User", "keybindings.json");
         if (!File.Exists(path)) return (true, $"No {folder} override to remove.");
         try
         {
@@ -440,9 +460,9 @@ public sealed class ShortcutRebindEngine
         catch (Exception ex) { return (false, ex.Message); }
     }
 
-    private static (bool, string) WriteStartMenuLnk(string lnkName, KeyChord chord)
+    private static (bool, string) WriteStartMenuLnk(RebindRoots roots, string lnkName, KeyChord chord)
     {
-        string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        string path = Path.Combine(roots.RoamingAppData,
             @"Microsoft\Windows\Start Menu\Programs", lnkName);
         if (!File.Exists(path)) return (false, $"Shortcut not found: {path}");
         try
