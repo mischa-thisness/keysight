@@ -44,6 +44,18 @@ public sealed class KeychronFirmwareSnapshot
 }
 
 /// <summary>
+/// The VIA request/reply channel the snapshot reader and the restore writer use: the Win32 HID session in the
+/// app, a scripted fake in tests.
+/// </summary>
+internal interface IKeychronTransport : IDisposable
+{
+    string ProductName { get; }
+    int VendorId { get; }
+    int ProductId { get; }
+    byte[]? Xfer(params byte[] payload);
+}
+
+/// <summary>
 /// Native Windows Win32 SetupAPI + HidD Raw HID (0xFF60 / 0x0061, VIA v12) bidirectional engine
 /// for Keychron Q12 HE (VID 0x3434, PID 0x0BC0).
 /// One-shot on launch + on-demand refresh (zero idle USB polling).
@@ -93,7 +105,27 @@ public sealed class KeychronHidEngine : IDisposable
     {
         using var sess = OpenRawHidSession();
         if (sess == null) return null;
+        return ReadSnapshot(sess);
+    }
 
+    /// <summary>Sends one VIA request and retries it once when the reply is missing or shorter than minReplyLength.</summary>
+    internal static byte[]? XferWithRetry(IKeychronTransport sess, int minReplyLength, params byte[] payload)
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            var rep = sess.Xfer(payload);
+            if (rep != null && rep.Length >= minReplyLength) return rep;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Reads layers, encoders and macros over a transport. Returns null when any keymap, encoder or macro chunk
+    /// still fails after one retry: a snapshot with zero-filled gaps would look complete and, saved as a backup
+    /// and restored later, write KC_NO over real keys.
+    /// </summary>
+    internal static KeychronFirmwareSnapshot? ReadSnapshot(IKeychronTransport sess)
+    {
         var proto = sess.Xfer(0x01);
         if (proto == null || proto.Length < 3) return null;
         int viaVer = (proto[1] << 8) | proto[2];
@@ -117,9 +149,9 @@ public sealed class KeychronHidEngine : IDisposable
         while (off < totalMatrixBytes)
         {
             int chunk = Math.Min(28, totalMatrixBytes - off);
-            var rep = sess.Xfer(0x12, (byte)((off >> 8) & 0xFF), (byte)(off & 0xFF), (byte)chunk);
-            if (rep != null && rep.Length >= 4 + chunk)
-                Array.Copy(rep, 4, rawMatrix, off, chunk);
+            var rep = XferWithRetry(sess, 4 + chunk, 0x12, (byte)((off >> 8) & 0xFF), (byte)(off & 0xFF), (byte)chunk);
+            if (rep == null) return null;
+            Array.Copy(rep, 4, rawMatrix, off, chunk);
             off += chunk;
         }
 
@@ -145,10 +177,11 @@ public sealed class KeychronHidEngine : IDisposable
         var encCcw = new List<ushort>(layerCount);
         for (int l = 0; l < layerCount; l++)
         {
-            var cwRep = sess.Xfer(0x14, (byte)l, 0, 1);
-            var ccwRep = sess.Xfer(0x14, (byte)l, 0, 0);
-            encCw.Add(cwRep != null && cwRep.Length >= 6 ? (ushort)((cwRep[4] << 8) | cwRep[5]) : (ushort)0);
-            encCcw.Add(ccwRep != null && ccwRep.Length >= 6 ? (ushort)((ccwRep[4] << 8) | ccwRep[5]) : (ushort)0);
+            var cwRep = XferWithRetry(sess, 6, 0x14, (byte)l, 0, 1);
+            var ccwRep = cwRep == null ? null : XferWithRetry(sess, 6, 0x14, (byte)l, 0, 0);
+            if (cwRep == null || ccwRep == null) return null;
+            encCw.Add((ushort)((cwRep[4] << 8) | cwRep[5]));
+            encCcw.Add((ushort)((ccwRep[4] << 8) | ccwRep[5]));
         }
 
         int readMacroBytes = Math.Min(Math.Max(0, macroBufSize), 4096);
@@ -157,9 +190,9 @@ public sealed class KeychronHidEngine : IDisposable
         while (mOff < readMacroBytes)
         {
             int chunk = Math.Min(28, readMacroBytes - mOff);
-            var rep = sess.Xfer(0x0E, (byte)((mOff >> 8) & 0xFF), (byte)(mOff & 0xFF), (byte)chunk);
-            if (rep != null && rep.Length >= 4 + chunk)
-                Array.Copy(rep, 4, rawMacros, mOff, chunk);
+            var rep = XferWithRetry(sess, 4 + chunk, 0x0E, (byte)((mOff >> 8) & 0xFF), (byte)(mOff & 0xFF), (byte)chunk);
+            if (rep == null) return null;
+            Array.Copy(rep, 4, rawMacros, mOff, chunk);
             mOff += chunk;
         }
 
@@ -297,7 +330,7 @@ public sealed class KeychronHidEngine : IDisposable
         }
     }
 
-    private static (bool Ok, string Error) WriteMacrosToSession(RawHidSession sess, IReadOnlyList<string> macros)
+    internal static (bool Ok, string Error) WriteMacrosToSession(IKeychronTransport sess, IReadOnlyList<string> macros)
     {
         var mbRep = sess.Xfer(0x0D);
         int maxBytes = mbRep != null && mbRep.Length >= 3 ? ((mbRep[1] << 8) | mbRep[2]) : 512;
@@ -399,54 +432,28 @@ public sealed class KeychronHidEngine : IDisposable
                 catch { return (false, "Invalid backup JSON file.", (KeychronFirmwareSnapshot?)null); }
                 if (snap == null || snap.Layers.Count == 0) return (false, "Backup JSON was empty or malformed.", null);
 
-                // Safety: auto-backup current firmware before overwriting
+                // Safety: read the current firmware completely and save it before overwriting anything. Without a
+                // complete read there is neither a safety backup nor a device to check the file against, so stop.
                 var current = ReadFullSnapshotSync();
-                if (current != null) SaveBackup(current, "pre_restore");
+                if (current == null)
+                    return (false, "The keyboard's current firmware could not be read completely, so no pre-restore backup was taken. Nothing was written.", null);
+                string? problem = RestoreProblem(snap, current);
+                if (problem != null) return (false, problem + " Nothing was written.", null);
+                string? preRestorePath = SaveBackup(current, "pre_restore");
+                if (preRestorePath == null)
+                    return (false, "The pre-restore backup could not be saved. Nothing was written.", null);
 
-                using var sess = OpenRawHidSession();
-                if (sess == null) return (false, "Keychron Q12 HE not detected on USB Raw HID.", null);
-
-                var bytes = new List<byte>();
-                foreach (var l in snap.Layers)
-                    foreach (var r in l)
-                        foreach (var kc in r)
-                        {
-                            bytes.Add((byte)((kc >> 8) & 0xFF));
-                            bytes.Add((byte)(kc & 0xFF));
-                        }
-
-                int off = 0;
-                while (off < bytes.Count)
+                var (outcome, step) = RestoreWithRollback(snap, current, OpenRawHidSession);
+                switch (outcome)
                 {
-                    int chunk = Math.Min(28, bytes.Count - off);
-                    var pkt = new byte[4 + chunk];
-                    pkt[0] = 0x13;
-                    pkt[1] = (byte)((off >> 8) & 0xFF);
-                    pkt[2] = (byte)(off & 0xFF);
-                    pkt[3] = (byte)chunk;
-                    bytes.CopyTo(off, pkt, 4, chunk);
-                    if (sess.Xfer(pkt) == null)
-                        return (false, $"Matrix restore failed at offset {off}.", null);
-                    off += chunk;
+                    case RestoreOutcome.NotConnected:
+                        return (false, "Keychron Q12 HE not detected on USB Raw HID.", null);
+                    case RestoreOutcome.FailedRolledBack:
+                        return (false, $"{step} The keyboard was rolled back to its firmware from before the restore.", null);
+                    case RestoreOutcome.FailedRollbackFailed:
+                        return (false, $"{step} Rolling back also failed, so the keyboard may be partly written: restore {Path.GetFileName(preRestorePath)} in Keychron Studio.", null);
                 }
 
-                int encCount = Math.Min(snap.EncodersCw.Count, snap.EncodersCcw.Count);
-                for (int l = 0; l < encCount; l++)
-                {
-                    ushort cw = snap.EncodersCw[l];
-                    ushort ccw = snap.EncodersCcw[l];
-                    if (sess.Xfer(0x15, (byte)l, 0, 1, (byte)((cw >> 8) & 0xFF), (byte)(cw & 0xFF)) == null ||
-                        sess.Xfer(0x15, (byte)l, 0, 0, (byte)((ccw >> 8) & 0xFF), (byte)(ccw & 0xFF)) == null)
-                        return (false, $"Encoder restore failed on layer {l}.", null);
-                }
-
-                // Restore hardware macros (VIA 0x0F) as well!
-                if (snap.Macros.Count > 0)
-                {
-                    WriteMacrosToSession(sess, snap.Macros);
-                }
-
-                sess.Dispose();
                 var updated = ReadFullSnapshotSync();
                 if (updated != null)
                 {
@@ -462,6 +469,109 @@ public sealed class KeychronHidEngine : IDisposable
         {
             _ioLock.Release();
         }
+    }
+
+    /// <summary>
+    /// Why snap must not be written to the keyboard described by device (a complete read of the connected
+    /// keyboard), or null when it fits: the same keyboard model, no more layers than the keyboard has, every
+    /// layer exactly MatrixRows x MatrixCols, one CW and one CCW knob code per layer at most, and macros that fit
+    /// the keyboard's macro buffer. A jagged layer would shift every following key in the 0x13 stream.
+    /// </summary>
+    internal static string? RestoreProblem(KeychronFirmwareSnapshot snap, KeychronFirmwareSnapshot device)
+    {
+        int rows = QmkKeycodeCodec.MatrixRows;
+        int cols = QmkKeycodeCodec.MatrixCols;
+        if (snap.VendorId != device.VendorId || snap.ProductId != device.ProductId)
+            return $"The backup is for a different keyboard (VID 0x{snap.VendorId:X} / PID 0x{snap.ProductId:X}; connected: VID 0x{device.VendorId:X} / PID 0x{device.ProductId:X}).";
+        if (snap.Layers.Count == 0) return "The backup has no layers.";
+        if (snap.Layers.Count > device.LayerCount)
+            return $"The backup has {snap.Layers.Count} layers but the keyboard has {device.LayerCount}.";
+        for (int l = 0; l < snap.Layers.Count; l++)
+        {
+            var layer = snap.Layers[l];
+            if (layer == null || layer.Count != rows)
+                return $"Layer {l} of the backup has {layer?.Count ?? 0} rows; the keyboard has {rows}.";
+            for (int r = 0; r < layer.Count; r++)
+            {
+                int n = layer[r]?.Count ?? 0;
+                if (n != cols) return $"Layer {l}, row {r} of the backup has {n} keys; the keyboard has {cols}.";
+            }
+        }
+        if (snap.EncodersCw.Count != snap.EncodersCcw.Count || snap.EncodersCw.Count > snap.Layers.Count)
+            return $"The backup's knob codes ({snap.EncodersCw.Count} CW, {snap.EncodersCcw.Count} CCW) do not match its {snap.Layers.Count} layers.";
+        if (snap.Macros.Count > 16) return $"The backup has {snap.Macros.Count} macros; the keyboard has 16 slots.";
+        int macroBytes = snap.Macros.Sum(m => Encoding.UTF8.GetByteCount(m ?? "") + 1);
+        if (snap.Macros.Count > 0 && macroBytes > device.MacroBufferSize)
+            return $"The backup's macros need {macroBytes} bytes; the keyboard's macro buffer holds {device.MacroBufferSize}.";
+        return null;
+    }
+
+    /// <summary>
+    /// Streams a snapshot's keymap (VIA 0x13 from offset 0), knob codes (0x15) and, when it has any, macros
+    /// (0x0F). Returns null on success, otherwise the step that failed.
+    /// </summary>
+    internal static string? WriteSnapshot(KeychronFirmwareSnapshot snap, IKeychronTransport sess)
+    {
+        var bytes = new List<byte>();
+        foreach (var l in snap.Layers)
+            foreach (var r in l)
+                foreach (var kc in r)
+                {
+                    bytes.Add((byte)((kc >> 8) & 0xFF));
+                    bytes.Add((byte)(kc & 0xFF));
+                }
+
+        int off = 0;
+        while (off < bytes.Count)
+        {
+            int chunk = Math.Min(28, bytes.Count - off);
+            var pkt = new byte[4 + chunk];
+            pkt[0] = 0x13;
+            pkt[1] = (byte)((off >> 8) & 0xFF);
+            pkt[2] = (byte)(off & 0xFF);
+            pkt[3] = (byte)chunk;
+            bytes.CopyTo(off, pkt, 4, chunk);
+            if (sess.Xfer(pkt) == null)
+                return $"The keymap write failed at byte {off}.";
+            off += chunk;
+        }
+
+        int encCount = Math.Min(snap.EncodersCw.Count, snap.EncodersCcw.Count);
+        for (int l = 0; l < encCount; l++)
+        {
+            ushort cw = snap.EncodersCw[l];
+            ushort ccw = snap.EncodersCcw[l];
+            if (sess.Xfer(0x15, (byte)l, 0, 1, (byte)((cw >> 8) & 0xFF), (byte)(cw & 0xFF)) == null ||
+                sess.Xfer(0x15, (byte)l, 0, 0, (byte)((ccw >> 8) & 0xFF), (byte)(ccw & 0xFF)) == null)
+                return $"The knob write failed on layer {l}.";
+        }
+
+        if (snap.Macros.Count > 0 && !WriteMacrosToSession(sess, snap.Macros).Ok)
+            return "The macro write failed.";
+        return null;
+    }
+
+    internal enum RestoreOutcome { Restored, NotConnected, FailedRolledBack, FailedRollbackFailed }
+
+    /// <summary>
+    /// Writes target; if any step fails, writes current (the complete pre-restore read) back in a fresh session
+    /// so a failed restore does not leave the keyboard half old, half new. Step names the write that failed.
+    /// </summary>
+    internal static (RestoreOutcome Outcome, string? Step) RestoreWithRollback(
+        KeychronFirmwareSnapshot target, KeychronFirmwareSnapshot current, Func<IKeychronTransport?> open)
+    {
+        string? step;
+        using (var sess = open())
+        {
+            if (sess == null) return (RestoreOutcome.NotConnected, null);
+            step = WriteSnapshot(target, sess);
+        }
+        if (step == null) return (RestoreOutcome.Restored, null);
+        using var again = open();
+        if (again == null) return (RestoreOutcome.FailedRollbackFailed, step);
+        return WriteSnapshot(current, again) == null
+            ? (RestoreOutcome.FailedRolledBack, step)
+            : (RestoreOutcome.FailedRollbackFailed, step);
     }
 
     private void EnsureInitialBackupIfNeeded()
@@ -660,7 +770,7 @@ public sealed class KeychronHidEngine : IDisposable
 
     // MARK: - Low-Level Win32 Raw HID Session (Overlapped + Timed Reads, Never Hangs!)
 
-    private sealed class RawHidSession : IDisposable
+    private sealed class RawHidSession : IKeychronTransport
     {
         private const int IoTimeoutMs = 250;
         private readonly SafeFileHandle _handle;

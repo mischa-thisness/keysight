@@ -81,6 +81,16 @@ public struct KeychronFirmwareSnapshot: Codable, Equatable, Sendable {
     }
 }
 
+/// The VIA request/reply channel the snapshot reader and the restore writer use: the IOKit session in the
+/// app, a scripted fake in tests.
+protocol KeychronHIDTransport: AnyObject {
+    var productName: String { get }
+    var vendorID: Int { get }
+    var productID: Int { get }
+    func xfer(_ bytes: [UInt8]) -> [UInt8]?
+    func close()
+}
+
 /// Native macOS IOKit Raw HID (`0xFF60/0x0061`, VIA v12) bidirectional engine for Keychron Q12 HE
 /// (and any VIA-compatible Keychron keyboard). Reads live layers/encoders/macros directly from
 /// firmware EEPROM, auto-detects edits made in Keychron Launcher, and flashes remaps directly!
@@ -129,7 +139,21 @@ public final class KeychronHIDEngine: @unchecked Sendable {
     public func readFullSnapshotSync() -> KeychronFirmwareSnapshot? {
         guard let session = openRawHIDSession() else { return nil }
         defer { session.close() }
+        return Self.readSnapshot(from: session)
+    }
 
+    /// Sends one VIA request and retries it once when the reply is missing or shorter than `minReplyLength`.
+    static func xferWithRetry(_ transport: KeychronHIDTransport, _ bytes: [UInt8], minReplyLength: Int) -> [UInt8]? {
+        for _ in 0..<2 {
+            if let rep = transport.xfer(bytes), rep.count >= minReplyLength { return rep }
+        }
+        return nil
+    }
+
+    /// Reads layers, encoders and macros over `transport`. Returns nil when any keymap, encoder or macro
+    /// chunk still fails after one retry: a snapshot with zero-filled gaps would look complete and, saved
+    /// as a backup and restored later, write KC_NO over real keys.
+    static func readSnapshot(from session: KeychronHIDTransport) -> KeychronFirmwareSnapshot? {
         guard let protoReply = session.xfer([0x01]), protoReply.count >= 3 else { return nil }
         let viaVer = Int((UInt16(protoReply[1]) << 8) | UInt16(protoReply[2]))
 
@@ -154,11 +178,9 @@ public final class KeychronHIDEngine: @unchecked Sendable {
         var off = 0
         while off < totalMatrixBytes {
             let chunk = min(28, totalMatrixBytes - off)
-            guard let rep = session.xfer([0x12, UInt8((off >> 8) & 0xFF), UInt8(off & 0xFF), UInt8(chunk)]),
-                  rep.count >= 4 + chunk else {
-                rawMatrix.append(contentsOf: [UInt8](repeating: 0, count: chunk))
-                off += chunk
-                continue
+            guard let rep = xferWithRetry(session, [0x12, UInt8((off >> 8) & 0xFF), UInt8(off & 0xFF), UInt8(chunk)],
+                                          minReplyLength: 4 + chunk) else {
+                return nil
             }
             rawMatrix.append(contentsOf: rep[4..<(4 + chunk)])
             off += chunk
@@ -187,12 +209,12 @@ public final class KeychronHIDEngine: @unchecked Sendable {
         var encCW: [UInt16] = []
         var encCCW: [UInt16] = []
         for l in 0..<clampedLayers {
-            let cwRep  = session.xfer([0x14, UInt8(l), 0, 1])
-            let ccwRep = session.xfer([0x14, UInt8(l), 0, 0])
-            let cw  = (cwRep?.count ?? 0)  >= 6 ? ((UInt16(cwRep![4]) << 8) | UInt16(cwRep![5])) : 0
-            let ccw = (ccwRep?.count ?? 0) >= 6 ? ((UInt16(ccwRep![4]) << 8) | UInt16(ccwRep![5])) : 0
-            encCW.append(cw)
-            encCCW.append(ccw)
+            guard let cwRep = xferWithRetry(session, [0x14, UInt8(l), 0, 1], minReplyLength: 6),
+                  let ccwRep = xferWithRetry(session, [0x14, UInt8(l), 0, 0], minReplyLength: 6) else {
+                return nil
+            }
+            encCW.append((UInt16(cwRep[4]) << 8) | UInt16(cwRep[5]))
+            encCCW.append((UInt16(ccwRep[4]) << 8) | UInt16(ccwRep[5]))
         }
 
         // Read full Macro EEPROM buffer (capped at 4096B safety bound)
@@ -202,12 +224,11 @@ public final class KeychronHIDEngine: @unchecked Sendable {
         var mOff = 0
         while mOff < readMacroBytes {
             let chunk = min(28, readMacroBytes - mOff)
-            if let rep = session.xfer([0x0E, UInt8((mOff >> 8) & 0xFF), UInt8(mOff & 0xFF), UInt8(chunk)]),
-               rep.count >= 4 + chunk {
-                rawMacros.append(contentsOf: rep[4..<(4 + chunk)])
-            } else {
-                rawMacros.append(contentsOf: [UInt8](repeating: 0, count: chunk))
+            guard let rep = xferWithRetry(session, [0x0E, UInt8((mOff >> 8) & 0xFF), UInt8(mOff & 0xFF), UInt8(chunk)],
+                                          minReplyLength: 4 + chunk) else {
+                return nil
             }
+            rawMacros.append(contentsOf: rep[4..<(4 + chunk)])
             mOff += chunk
         }
 
@@ -336,7 +357,7 @@ public final class KeychronHIDEngine: @unchecked Sendable {
                 DispatchQueue.main.async { completion(.failure(HIDError.deviceNotConnected)) }
                 return
             }
-            guard self.writeMacrosToSession(session, macros: macros) else {
+            guard Self.writeMacros(macros, to: session) else {
                 session.close()
                 DispatchQueue.main.async { completion(.failure(HIDError.macroBufferOverflow)) }
                 return
@@ -357,7 +378,7 @@ public final class KeychronHIDEngine: @unchecked Sendable {
         }
     }
 
-    private func writeMacrosToSession(_ session: RawHIDSession, macros: [String]) -> Bool {
+    static func writeMacros(_ macros: [String], to session: KeychronHIDTransport) -> Bool {
         let bufSizeRep = session.xfer([0x0D])
         let maxBytes = (bufSizeRep?.count ?? 0) >= 3
             ? Int((UInt16(bufSizeRep![1]) << 8) | UInt16(bufSizeRep![2]))
@@ -434,53 +455,38 @@ public final class KeychronHIDEngine: @unchecked Sendable {
                 return
             }
 
-            // Safety: snapshot current firmware before overwriting
-            if let current = self.readFullSnapshotSync() {
-                _ = self.saveBackup(current, label: "pre_restore")
+            // Safety: read the current firmware completely and save it before overwriting anything. Without a
+            // complete read there is neither a safety backup nor a device to check the file against, so stop.
+            guard let current = self.readFullSnapshotSync() else {
+                DispatchQueue.main.async { completion(.failure(HIDError.restoreRefused(
+                    "The keyboard's current firmware could not be read completely, so no pre-restore backup was taken. Nothing was written."))) }
+                return
             }
-
-            guard let session = self.openRawHIDSession() else {
-                DispatchQueue.main.async { completion(.failure(HIDError.deviceNotConnected)) }
+            if let problem = Self.restoreProblem(snap, device: current) {
+                DispatchQueue.main.async { completion(.failure(HIDError.restoreRefused(problem + " Nothing was written."))) }
+                return
+            }
+            guard let preRestoreURL = self.saveBackup(current, label: "pre_restore") else {
+                DispatchQueue.main.async { completion(.failure(HIDError.restoreRefused(
+                    "The pre-restore backup could not be saved. Nothing was written."))) }
                 return
             }
 
-            // Bulk write matrix buffer via VIA 0x13 (id_dynamic_keymap_set_buffer)
-            var bytes: [UInt8] = []
-            for layer in snap.layers {
-                for row in layer {
-                    for kc in row {
-                        bytes.append(UInt8((kc >> 8) & 0xFF))
-                        bytes.append(UInt8(kc & 0xFF))
-                    }
-                }
+            switch Self.restoreWithRollback(target: snap, current: current, open: { self.openRawHIDSession() }) {
+            case .restored:
+                break
+            case .notConnected:
+                DispatchQueue.main.async { completion(.failure(HIDError.deviceNotConnected)) }
+                return
+            case .failedRolledBack(let step):
+                DispatchQueue.main.async { completion(.failure(HIDError.restoreFailed(
+                    "\(step) The keyboard was rolled back to its firmware from before the restore."))) }
+                return
+            case .failedRollbackFailed(let step):
+                DispatchQueue.main.async { completion(.failure(HIDError.restoreFailed(
+                    "\(step) Rolling back also failed, so the keyboard may be partly written: restore \(preRestoreURL.lastPathComponent) in Keychron Studio."))) }
+                return
             }
-            var off = 0
-            while off < bytes.count {
-                let chunk = min(28, bytes.count - off)
-                var pkt: [UInt8] = [0x13, UInt8((off >> 8) & 0xFF), UInt8(off & 0xFF), UInt8(chunk)]
-                pkt.append(contentsOf: bytes[off..<(off + chunk)])
-                guard session.xfer(pkt) != nil else {
-                    session.close()
-                    DispatchQueue.main.async { completion(.failure(HIDError.writeFailed)) }
-                    return
-                }
-                off += chunk
-            }
-            for l in 0..<min(snap.encodersCW.count, snap.encodersCCW.count) {
-                let cw = snap.encodersCW[l]
-                let ccw = snap.encodersCCW[l]
-                guard session.xfer([0x15, UInt8(l), 0, 1, UInt8((cw >> 8) & 0xFF), UInt8(cw & 0xFF)]) != nil,
-                      session.xfer([0x15, UInt8(l), 0, 0, UInt8((ccw >> 8) & 0xFF), UInt8(ccw & 0xFF)]) != nil else {
-                    session.close()
-                    DispatchQueue.main.async { completion(.failure(HIDError.writeFailed)) }
-                    return
-                }
-            }
-            // Restore firmware macros (VIA 0x0F) as well!
-            if !snap.macros.isEmpty {
-                _ = self.writeMacrosToSession(session, macros: snap.macros)
-            }
-            session.close()
 
             if let updated = self.readFullSnapshotSync() {
                 self.lastChecksum = updated.checksum
@@ -494,6 +500,93 @@ public final class KeychronHIDEngine: @unchecked Sendable {
                 DispatchQueue.main.async { completion(.failure(HIDError.readBackFailed)) }
             }
         }
+    }
+
+    /// Why `snap` must not be written to the keyboard described by `device` (a complete read of the connected
+    /// keyboard), or nil when it fits: the same keyboard model, no more layers than the keyboard has, every
+    /// layer exactly matrixRows x matrixCols, one CW and one CCW knob code per layer at most, and macros that
+    /// fit the keyboard's macro buffer. A jagged layer would shift every following key in the 0x13 stream.
+    static func restoreProblem(_ snap: KeychronFirmwareSnapshot, device: KeychronFirmwareSnapshot) -> String? {
+        let rows = QMKKeycodeCodec.matrixRows
+        let cols = QMKKeycodeCodec.matrixCols
+        func hex(_ v: Int) -> String { "0x" + String(v, radix: 16, uppercase: true) }
+        if snap.vendorID != device.vendorID || snap.productID != device.productID {
+            return "The backup is for a different keyboard (VID \(hex(snap.vendorID)) / PID \(hex(snap.productID)); connected: VID \(hex(device.vendorID)) / PID \(hex(device.productID)))."
+        }
+        if snap.layers.isEmpty { return "The backup has no layers." }
+        if snap.layers.count > device.layerCount {
+            return "The backup has \(snap.layers.count) layers but the keyboard has \(device.layerCount)."
+        }
+        for (l, layer) in snap.layers.enumerated() {
+            guard layer.count == rows else { return "Layer \(l) of the backup has \(layer.count) rows; the keyboard has \(rows)." }
+            for (r, row) in layer.enumerated() where row.count != cols {
+                return "Layer \(l), row \(r) of the backup has \(row.count) keys; the keyboard has \(cols)."
+            }
+        }
+        if snap.encodersCW.count != snap.encodersCCW.count || snap.encodersCW.count > snap.layers.count {
+            return "The backup's knob codes (\(snap.encodersCW.count) CW, \(snap.encodersCCW.count) CCW) do not match its \(snap.layers.count) layers."
+        }
+        if snap.macros.count > 16 { return "The backup has \(snap.macros.count) macros; the keyboard has 16 slots." }
+        let macroBytes = snap.macros.reduce(0) { $0 + $1.utf8.count + 1 }
+        if !snap.macros.isEmpty && macroBytes > device.macroBufferSize {
+            return "The backup's macros need \(macroBytes) bytes; the keyboard's macro buffer holds \(device.macroBufferSize)."
+        }
+        return nil
+    }
+
+    /// Streams a snapshot's keymap (VIA 0x13 from offset 0), knob codes (0x15) and, when it has any, macros
+    /// (0x0F). Returns nil on success, otherwise the step that failed.
+    static func writeSnapshot(_ snap: KeychronFirmwareSnapshot, to session: KeychronHIDTransport) -> String? {
+        var bytes: [UInt8] = []
+        for layer in snap.layers {
+            for row in layer {
+                for kc in row {
+                    bytes.append(UInt8((kc >> 8) & 0xFF))
+                    bytes.append(UInt8(kc & 0xFF))
+                }
+            }
+        }
+        var off = 0
+        while off < bytes.count {
+            let chunk = min(28, bytes.count - off)
+            var pkt: [UInt8] = [0x13, UInt8((off >> 8) & 0xFF), UInt8(off & 0xFF), UInt8(chunk)]
+            pkt.append(contentsOf: bytes[off..<(off + chunk)])
+            guard session.xfer(pkt) != nil else { return "The keymap write failed at byte \(off)." }
+            off += chunk
+        }
+        for l in 0..<min(snap.encodersCW.count, snap.encodersCCW.count) {
+            let cw = snap.encodersCW[l]
+            let ccw = snap.encodersCCW[l]
+            guard session.xfer([0x15, UInt8(l), 0, 1, UInt8((cw >> 8) & 0xFF), UInt8(cw & 0xFF)]) != nil,
+                  session.xfer([0x15, UInt8(l), 0, 0, UInt8((ccw >> 8) & 0xFF), UInt8(ccw & 0xFF)]) != nil else {
+                return "The knob write failed on layer \(l)."
+            }
+        }
+        if !snap.macros.isEmpty && !writeMacros(snap.macros, to: session) {
+            return "The macro write failed."
+        }
+        return nil
+    }
+
+    enum RestoreOutcome: Equatable {
+        case restored
+        case notConnected
+        case failedRolledBack(String)
+        case failedRollbackFailed(String)
+    }
+
+    /// Writes `target`; if any step fails, writes `current` (the complete pre-restore read) back in a fresh
+    /// session so a failed restore does not leave the keyboard half old, half new.
+    static func restoreWithRollback(target: KeychronFirmwareSnapshot, current: KeychronFirmwareSnapshot,
+                                    open: () -> KeychronHIDTransport?) -> RestoreOutcome {
+        guard let session = open() else { return .notConnected }
+        let failure = writeSnapshot(target, to: session)
+        session.close()
+        guard let step = failure else { return .restored }
+        guard let again = open() else { return .failedRollbackFailed(step) }
+        let rollbackFailure = writeSnapshot(current, to: again)
+        again.close()
+        return rollbackFailure == nil ? .failedRolledBack(step) : .failedRollbackFailed(step)
     }
 
     public func listBackups() -> [URL] {
@@ -651,7 +744,7 @@ public final class KeychronHIDEngine: @unchecked Sendable {
 
     // MARK: - Low-Level IOKit Raw HID Session (Pinned Buffer + Safe Unregister)
 
-    private final class RawHIDSession {
+    private final class RawHIDSession: KeychronHIDTransport {
         let mgr: IOHIDManager
         let dev: IOHIDDevice
         let productName: String
@@ -767,7 +860,7 @@ public final class KeychronHIDEngine: @unchecked Sendable {
         "Macro M\(index) stored in \(productName) EEPROM (\(macro.count) characters; contents hidden)."
     }
 
-    private func decodeMacroBuffer(_ raw: [UInt8], count: Int) -> [String] {
+    private static func decodeMacroBuffer(_ raw: [UInt8], count: Int) -> [String] {
         var out: [String] = []
         var current: [UInt8] = []
         for b in raw {
@@ -791,6 +884,8 @@ public final class KeychronHIDEngine: @unchecked Sendable {
         case readBackFailed
         case macroBufferOverflow
         case invalidBackupFile
+        case restoreRefused(String)
+        case restoreFailed(String)
 
         public var errorDescription: String? {
             switch self {
@@ -806,6 +901,8 @@ public final class KeychronHIDEngine: @unchecked Sendable {
                 return "Macros exceed keyboard EEPROM buffer capacity."
             case .invalidBackupFile:
                 return "Backup JSON could not be parsed."
+            case .restoreRefused(let reason), .restoreFailed(let reason):
+                return reason
             }
         }
     }
