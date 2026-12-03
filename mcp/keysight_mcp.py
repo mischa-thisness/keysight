@@ -140,6 +140,19 @@ def is_well_formed_local_token(tok: str) -> bool:
     return len(tok) >= LOCAL_TOKEN_MIN_LENGTH and tok.isascii() and tok.isalnum()
 
 
+def ensure_private_dir(path: Path) -> None:
+    """Creates `path` owner-only (0700 on POSIX) and tightens it when an older version left it
+    readable by other users. On Windows the user-profile ACL already protects it."""
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "posix":
+        try:
+            mode = stat.S_IMODE(os.stat(path).st_mode)
+            if mode & 0o077:
+                os.chmod(path, mode & 0o700)
+        except OSError:
+            pass
+
+
 # Remote access (a non-loopback --host) needs a shared token of at least this many characters, for
 # example the output of: python3 -c "import secrets; print(secrets.token_hex(32))".
 REMOTE_TOKEN_MIN_LENGTH = 32
@@ -648,10 +661,15 @@ class KeySightStore:
         return None
 
     def _write_json(self, path: Path, data: Any) -> None:
+        """Atomic write into an owner-only folder; the file is created 0600 on POSIX."""
         with self._lock:
-            path.parent.mkdir(parents=True, exist_ok=True)
+            ensure_private_dir(path.parent)
             tmp = path.with_suffix(path.suffix + ".tmp")
-            tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            if os.name == "posix":
+                os.fchmod(fd, 0o600)  # a stale .tmp from an older version may still be 0644
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
             os.replace(tmp, path)
 
     def _read_config_file(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -754,7 +772,7 @@ class KeySightStore:
                     except OSError:
                         return ""
                 try:
-                    path.parent.mkdir(parents=True, exist_ok=True)
+                    ensure_private_dir(path.parent)
                     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 except FileExistsError:
                     continue
@@ -1637,7 +1655,7 @@ class KeySightMcpEngine:
                 }
 
             if action == "export_profile":
-                self.store.keychron_backups_dir.mkdir(parents=True, exist_ok=True)
+                ensure_private_dir(self.store.keychron_backups_dir)
                 stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d_%H-%M-%S")
                 export_path = self.store.keychron_backups_dir / f"keychron_profile_{stamp}.json"
                 # Macro text (often typed secrets) never leaves through the agent API: the export keeps the

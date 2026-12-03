@@ -243,6 +243,28 @@ final class AgentHandshakeTests: IsolatedConfigTestCase {
     }
 }
 
+final class ConfigFilePermissionTests: IsolatedConfigTestCase {
+    private func mode(_ url: URL) throws -> Int {
+        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+        return try XCTUnwrap(attrs[.posixPermissions] as? NSNumber).intValue & 0o777
+    }
+
+    func testConfigFolderAndFilesAreOwnerOnly() throws {
+        let dir = KeySightSharedConfig.configDir
+        try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o755)], ofItemAtPath: dir.path)
+        let url = KeySightSharedConfig.trainerStatsURL
+        try Data("{}\n".utf8).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o644)], ofItemAtPath: url.path)
+        KeySightSharedConfig.saveJSONObject(["cards": 1], to: url)
+        XCTAssertEqual(try mode(dir), 0o700)
+        XCTAssertEqual(try mode(url), 0o600)
+        let nested = KeySightSharedConfig.keychronBackupsDir.appendingPathComponent("export.json")
+        KeySightSharedConfig.saveJSONObject(["layers": [:] as [String: Any]], to: nested)
+        XCTAssertEqual(try mode(KeySightSharedConfig.keychronBackupsDir), 0o700)
+        XCTAssertEqual(try mode(nested), 0o600)
+    }
+}
+
 final class AgentUntrustedTextTests: IsolatedConfigTestCase {
     // Same vector as the Python and C# tests: newline, zero-width space, bidi override, a Unicode tag
     // character and a tab all become single spaces.

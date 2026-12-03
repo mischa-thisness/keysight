@@ -107,22 +107,37 @@ public enum KeySightSharedConfig {
         writeJSONObjectLocked(obj, to: url)
     }
 
-    /// Atomic JSON write. Call with fileLock held.
+    /// Creates `dir` owner-only (0700), and tightens it when an older version left it readable by others.
+    public static func ensurePrivateDirectory(_ dir: URL) {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: NSNumber(value: 0o700)])
+        if let perms = (try? fm.attributesOfItem(atPath: dir.path))?[.posixPermissions] as? NSNumber, perms.intValue & 0o077 != 0 {
+            try? fm.setAttributes([.posixPermissions: NSNumber(value: perms.intValue & 0o700)], ofItemAtPath: dir.path)
+        }
+    }
+
+    /// Atomic JSON write into an owner-only folder; the file ends up 0600. Call with fileLock held.
     @discardableResult
     private static func writeJSONObjectLocked(_ obj: Any, to url: URL) -> Bool {
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        ensurePrivateDirectory(url.deletingLastPathComponent())
         guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) else { return false }
         var out = data
         out.append(0x0A)
+        let fm = FileManager.default
+        let ownerOnly: [FileAttributeKey: Any] = [.posixPermissions: NSNumber(value: 0o600)]
         let tmp = url.deletingLastPathComponent().appendingPathComponent("\(url.lastPathComponent).\(UUID().uuidString).tmp")
         do {
             try out.write(to: tmp, options: .atomic)
-            _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
+            try? fm.setAttributes(ownerOnly, ofItemAtPath: tmp.path)
+            _ = try fm.replaceItemAt(url, withItemAt: tmp)
+            // replaceItemAt keeps the old file's permissions, so tighten the result as well.
+            try? fm.setAttributes(ownerOnly, ofItemAtPath: url.path)
             return true
         } catch {
-            try? FileManager.default.removeItem(at: tmp)
+            try? fm.removeItem(at: tmp)
             do {
                 try out.write(to: url, options: .atomic)
+                try? fm.setAttributes(ownerOnly, ofItemAtPath: url.path)
                 return true
             } catch {
                 return false
@@ -187,7 +202,7 @@ public enum KeySightSharedConfig {
                 }
                 try? FileManager.default.removeItem(at: url) // empty or corrupt: regenerate
             }
-            try? FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
+            ensurePrivateDirectory(configDir)
             let fd = Darwin.open(path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
             if fd < 0 {
                 if errno == EEXIST { continue } // another KeySight process just created it
@@ -1944,7 +1959,7 @@ public final class KeySightAgentServer: @unchecked Sendable {
             ])
 
         case "export_profile":
-            try? FileManager.default.createDirectory(at: KeySightSharedConfig.keychronBackupsDir, withIntermediateDirectories: true)
+            KeySightSharedConfig.ensurePrivateDirectory(KeySightSharedConfig.keychronBackupsDir)
             let df = DateFormatter(); df.dateFormat = "yyyy-MM-dd_HH-mm-ss"
             let outURL = KeySightSharedConfig.keychronBackupsDir.appendingPathComponent("keychron_profile_\(df.string(from: Date())).json")
             // Macro text (often typed secrets) never leaves through the agent API: the export keeps the layers,

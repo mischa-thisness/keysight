@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import unittest
 from pathlib import Path
 
@@ -397,6 +399,30 @@ class ConfigGuardrailTests(IsolatedConfigTestCase):
         ok, out = self.engine.execute_tool("keysight_keychron", {"action": "set_layer_binding", "layer": 2, "key": "F13", "keycode": "0x0D38", "flash_eeprom": True})
         self.assertFalse(ok)
         self.assertEqual(out.get("error"), "hardware_flash_disabled")
+
+
+class FilePermissionTests(IsolatedConfigTestCase):
+    def test_json_writes_round_trip_and_leave_no_temp_file(self) -> None:
+        path = self.tmpdir / "nested" / "data.json"
+        self.store._write_json(path, {"b": 1, "a": "x"})
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"a": "x", "b": 1})
+        self.assertFalse(path.with_suffix(".json.tmp").exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permission bits")
+    def test_config_folder_and_files_are_owner_only(self) -> None:
+        os.chmod(self.tmpdir, 0o755)  # as an older version left it
+        loose = self.store.config_path
+        loose.write_text("{}\n", encoding="utf-8")
+        os.chmod(loose, 0o644)
+        self.store.save_config({"theme": "aurora"})
+        self.assertEqual(stat.S_IMODE(os.stat(self.tmpdir).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(loose).st_mode), 0o600)
+        self.store.load_or_create_local_token()
+        self.assertEqual(stat.S_IMODE(os.stat(self.store.local_token_path).st_mode), 0o600)
+        ok, out = self.engine.execute_tool("keysight_keychron", {"action": "export_profile"})
+        self.assertTrue(ok, out)
+        self.assertEqual(stat.S_IMODE(os.stat(self.store.keychron_backups_dir).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(out["export_path"]).st_mode), 0o600)
 
 
 if __name__ == "__main__":
