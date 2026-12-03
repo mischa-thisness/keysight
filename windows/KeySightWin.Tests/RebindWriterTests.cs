@@ -484,6 +484,60 @@ public sealed class RebindWriterTests : IDisposable
         Assert.Empty(RebindFiles.ListBackups(VsCodePath));
     }
 
+    [Theory]
+    [InlineData(ShortcutRebindEngine.ChordKeyStyle.VsCode, new[] { "Ctrl", "Up" }, "ctrl+up")]
+    [InlineData(ShortcutRebindEngine.ChordKeyStyle.VsCode, new[] { "Alt", "Backspace" }, "alt+backspace")]
+    [InlineData(ShortcutRebindEngine.ChordKeyStyle.VsCode, new[] { "Ctrl", "Esc" }, "ctrl+escape")]
+    [InlineData(ShortcutRebindEngine.ChordKeyStyle.VsCode, new[] { "Ctrl", "PgDn" }, "ctrl+pagedown")]
+    [InlineData(ShortcutRebindEngine.ChordKeyStyle.VsCode, new[] { "Ctrl", "KP1" }, "ctrl+numpad1")]
+    [InlineData(ShortcutRebindEngine.ChordKeyStyle.VsCode, new[] { "Ctrl", "+" }, "ctrl+shift+=")]
+    [InlineData(ShortcutRebindEngine.ChordKeyStyle.VsCode, new[] { "Ctrl", "Shift", "[" }, "ctrl+shift+[")]
+    [InlineData(ShortcutRebindEngine.ChordKeyStyle.WindowsTerminal, new[] { "Ctrl", "Left" }, "ctrl+left")]
+    [InlineData(ShortcutRebindEngine.ChordKeyStyle.WindowsTerminal, new[] { "Ctrl", "Esc" }, "ctrl+esc")]
+    [InlineData(ShortcutRebindEngine.ChordKeyStyle.WindowsTerminal, new[] { "Ctrl", "Shift", "PgUp" }, "ctrl+shift+pgup")]
+    [InlineData(ShortcutRebindEngine.ChordKeyStyle.WindowsTerminal, new[] { "Ctrl", "KP1" }, "ctrl+numpad_1")]
+    [InlineData(ShortcutRebindEngine.ChordKeyStyle.WindowsTerminal, new[] { "Ctrl", "F20" }, "ctrl+f20")]
+    public void FormatChordFor_UsesTheTargetsKeyNames(ShortcutRebindEngine.ChordKeyStyle style, string[] tokens, string expected)
+    {
+        var chord = KeyCodeMap.ParseChords(tokens.ToList()).Single();
+        Assert.Equal(expected, ShortcutRebindEngine.FormatChordFor(chord, style));
+    }
+
+    [Theory]
+    [InlineData(ShortcutRebindEngine.ChordKeyStyle.VsCode, "F20")]
+    [InlineData(ShortcutRebindEngine.ChordKeyStyle.WindowsTerminal, "Caps")]
+    [InlineData(ShortcutRebindEngine.ChordKeyStyle.VsCode, "Mute")]
+    public void FormatChordFor_RejectsKeysTheTargetCannotName(ShortcutRebindEngine.ChordKeyStyle style, string key)
+    {
+        var chord = KeyCodeMap.ParseChords(Tokens("Ctrl", key)).Single();
+        Assert.Null(ShortcutRebindEngine.FormatChordFor(chord, style));
+    }
+
+    [Fact]
+    public void VsCode_ArrowRebindWritesUpNotGlyph()
+    {
+        Write(VsCodePath, "[]");
+        Assert.True(_engine.ApplyRealRebind(Item("ide.live.x", "Code", "my.command"), Tokens("Ctrl", "Alt", "Up")).Ok);
+        Assert.Equal("ctrl+alt+up", Assert.Single(ParseJsonc(File.ReadAllText(VsCodePath)).AsArray())!["key"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void VsCode_UnnameableKeyIsRefusedBeforeAnyWrite()
+    {
+        Write(VsCodePath, "[]");
+        Assert.False(_engine.ApplyRealRebind(Item("ide.live.x", "Code", "my.command"), Tokens("Ctrl", "F20")).Ok);
+        Assert.Equal("[]", File.ReadAllText(VsCodePath));
+        Assert.Empty(RebindFiles.ListBackups(VsCodePath));
+    }
+
+    [Fact]
+    public void WindowsTerminal_PageUpIsWrittenAsPgup()
+    {
+        Write(WtPath, "{ \"keybindings\": [ { \"id\": \"User.x\", \"keys\": \"ctrl+k\" } ] }");
+        Assert.True(_engine.ApplyRealRebind(WtItem("User.x", "id:User.x"), Tokens("Ctrl", "Shift", "PgUp")).Ok);
+        Assert.Contains("\"ctrl+shift+pgup\"", File.ReadAllText(WtPath));
+    }
+
     [Fact]
     public void FormatPlusChord_IsLowercasePlusJoined()
     {

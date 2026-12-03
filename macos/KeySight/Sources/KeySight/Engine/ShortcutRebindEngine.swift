@@ -534,13 +534,9 @@ public final class ShortcutRebindEngine: Sendable {
             return .failure(RebindError.invalidChord("Provide a valid chord for Ghostty."))
         }
         let path = homeDirectory.appendingPathComponent(".config/ghostty/config")
-        var parts: [String] = []
-        if chord.modifiers.contains(.command) { parts.append("super") }
-        if chord.modifiers.contains(.control) { parts.append("ctrl") }
-        if chord.modifiers.contains(.option)  { parts.append("alt") }
-        if chord.modifiers.contains(.shift)   { parts.append("shift") }
-        parts.append(chord.key.lowercased())
-        let trigger = parts.joined(separator: "+")
+        guard let trigger = Self.configChord(chord, style: .ghostty) else {
+            return .failure(RebindError.invalidChord("Ghostty has no key name for \(chord.key); pick another key."))
+        }
 
         guard let existing = try? String(contentsOf: path, encoding: .utf8) else {
             return .failure(RebindError.fileMissing(path.path))
@@ -603,19 +599,101 @@ public final class ShortcutRebindEngine: Sendable {
         return (lines.joined(separator: "\n"), newLine)
     }
 
+    // MARK: - Key names per target syntax
+
+    /// Config-file syntax a chord is written in.
+    public enum ChordKeyStyle: Sendable {
+        /// VS Code / Antigravity and Antigravity CLI `keybindings.json`: `ctrl+alt+shift+cmd+up`.
+        case vsCode
+        /// Ghostty `keybind =` triggers: `super+ctrl+alt+shift+arrow_up`.
+        case ghostty
+    }
+
+    /// Shifted symbols written as Shift plus the unshifted key (US layout), as the target apps expect.
+    static let shiftedSymbolBase: [String: String] = [
+        "~": "`", "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7", "*": "8", "(": "9", ")": "0",
+        "_": "-", "+": "=", "{": "[", "}": "]", "|": "\\", ":": ";", "\"": "'", "<": ",", ">": ".", "?": "/"
+    ]
+
+    /// The name `style` uses for KeySight's normalized key label (`K`, `↑`, `⌫`, `F5`, `KP1`, `/`), or nil when
+    /// that syntax has no name for it; callers then refuse the rebind instead of writing a binding the app ignores.
+    static func configKeyName(_ label: String, style: ChordKeyStyle) -> String? {
+        let vs = style == .vsCode
+        switch label {
+        case "Enter": return "enter"
+        case "Tab": return "tab"
+        case "Space": return "space"
+        case "Esc": return "escape"
+        case "⌫": return "backspace"
+        case "⌦": return "delete"
+        case "←": return vs ? "left" : "arrow_left"
+        case "→": return vs ? "right" : "arrow_right"
+        case "↑": return vs ? "up" : "arrow_up"
+        case "↓": return vs ? "down" : "arrow_down"
+        case "PgUp": return vs ? "pageup" : "page_up"
+        case "PgDn": return vs ? "pagedown" : "page_down"
+        case "Home": return "home"
+        case "End": return "end"
+        case "KP*": return "numpad_multiply"
+        case "KP+": return "numpad_add"
+        case "KP-": return "numpad_subtract"
+        case "KP.": return "numpad_decimal"
+        case "KP/": return "numpad_divide"
+        case "KPEnt": return vs ? nil : "numpad_enter"
+        case "KP=": return vs ? nil : "numpad_equal"
+        // '=' and '+' would be read as Ghostty's own separators.
+        case "=": return vs ? "=" : "equal"
+        default: break
+        }
+        if label.count == 3, label.hasPrefix("KP"), let d = Int(label.dropFirst(2)) {
+            return vs ? "numpad\(d)" : "numpad_\(d)"
+        }
+        if label.count >= 2, label.hasPrefix("F"), let n = Int(label.dropFirst()), n >= 1 {
+            return n <= (vs ? 19 : 25) ? "f\(n)" : nil
+        }
+        if label.unicodeScalars.count == 1, let scalar = label.unicodeScalars.first, scalar.isASCII {
+            let c = Character(scalar)
+            if c.isLetter || c.isNumber { return label.lowercased() }
+            if "`-[]\\;',./".contains(c) { return label }
+        }
+        return nil
+    }
+
+    /// `chord` in `style`'s syntax, or nil when the key has no name there.
+    static func configChord(_ chord: KeyChord, style: ChordKeyStyle) -> String? {
+        var mods = chord.modifiers
+        var label = chord.key
+        if let base = shiftedSymbolBase[label] {
+            label = base
+            mods.insert(.shift)
+        }
+        guard let key = configKeyName(label, style: style) else { return nil }
+        var parts: [String] = []
+        switch style {
+        case .vsCode:
+            if mods.contains(.control) { parts.append("ctrl") }
+            if mods.contains(.option)  { parts.append("alt") }
+            if mods.contains(.shift)   { parts.append("shift") }
+            if mods.contains(.command) { parts.append("cmd") }
+        case .ghostty:
+            if mods.contains(.command) { parts.append("super") }
+            if mods.contains(.control) { parts.append("ctrl") }
+            if mods.contains(.option)  { parts.append("alt") }
+            if mods.contains(.shift)   { parts.append("shift") }
+        }
+        parts.append(key)
+        return parts.joined(separator: "+")
+    }
+
     // MARK: - Backend 6: Antigravity / VS Code keybindings.json (macOS parity!)
 
     private func writeVsCodeKeybinding(appFolder: String, command: String, tokens: [String]) -> Result<String, Error> {
         guard let chord = KeyCodeMap.parseChords(from: tokens).first else {
             return .failure(RebindError.invalidChord("Provide a valid single chord for \(appFolder)."))
         }
-        var parts: [String] = []
-        if chord.modifiers.contains(.control) { parts.append("ctrl") }
-        if chord.modifiers.contains(.option)  { parts.append("alt") }
-        if chord.modifiers.contains(.shift)   { parts.append("shift") }
-        if chord.modifiers.contains(.command) { parts.append("cmd") }
-        parts.append(chord.key.lowercased())
-        let formatted = parts.joined(separator: "+")
+        guard let formatted = Self.configChord(chord, style: .vsCode) else {
+            return .failure(RebindError.invalidChord("\(appFolder) has no key name for \(chord.key); pick another key."))
+        }
 
         let path = homeDirectory
             .appendingPathComponent("Library/Application Support/\(appFolder)/User/keybindings.json")
@@ -726,15 +804,11 @@ public final class ShortcutRebindEngine: Sendable {
         guard let chord = KeyCodeMap.parseChords(from: tokens).first else {
             return .failure(RebindError.invalidChord("Provide a valid chord for Antigravity CLI."))
         }
-        var parts: [String] = []
-        if chord.modifiers.contains(.control) { parts.append("ctrl") }
-        if chord.modifiers.contains(.option)  { parts.append("alt") }
-        if chord.modifiers.contains(.shift)   { parts.append("shift") }
-        if chord.modifiers.contains(.command) { parts.append("cmd") }
-        parts.append(chord.key.lowercased())
+        guard let formatted = Self.configChord(chord, style: .vsCode) else {
+            return .failure(RebindError.invalidChord("Antigravity CLI has no key name for \(chord.key); pick another key."))
+        }
 
         let path = homeDirectory.appendingPathComponent(".gemini/antigravity-cli/keybindings.json")
-        let formatted = parts.joined(separator: "+")
         let fm = FileManager.default
         var existing: String? = nil
         if fm.fileExists(atPath: path.path) {

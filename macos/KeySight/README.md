@@ -30,7 +30,7 @@ KeySight automatically reads and merges **308 curated shortcuts across 34 app & 
 - `~/Library/Preferences/com.apple.symbolichotkeys.plist`
 - **Cross-Layer Conflict & Occupancy Audit** (`Audit & Conflicts` HUD scope + `keysight audit`)
 
-Rebinding a VS Code / Antigravity / Antigravity CLI shortcut from the editor rewrites that app's `keybindings.json`. KeySight reads the file as JSONC (comments and trailing commas are fine), refuses to write when the existing file cannot be parsed, and first copies it to `keybindings.json.keysight.<timestamp>.bak` in the same folder (the newest five are kept). Comments are not carried into the rewritten file; they remain in the backup.
+Rebinding a VS Code / Antigravity / Antigravity CLI shortcut from the editor rewrites that app's `keybindings.json`. KeySight reads the file as JSONC (comments and trailing commas are fine), refuses to write when the existing file cannot be parsed, and first copies it to `keybindings.json.keysight.<timestamp>.bak` in the same folder (the newest five are kept). Comments are not carried into the rewritten file; they remain in the backup. Ghostty, VS Code / Antigravity and Antigravity CLI bindings are written with each app's own key names (`up` / `arrow_up`, `backspace`, `escape`, `pageup` / `page_up`); a key the target has no name for is refused instead of written.
 
 ## Embedded AI Agent / MCP Server (`:18430`)
 

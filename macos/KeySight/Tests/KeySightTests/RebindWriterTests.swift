@@ -166,6 +166,40 @@ final class RebindWriterTests: XCTestCase {
         XCTAssertEqual(E.ghosttyTriggerPrefixes("global:unconsumed:super+a"), "global:unconsumed:")
     }
 
+    // MARK: Key names per target
+
+    func testConfigChordUsesEachTargetsKeyNames() {
+        typealias E = ShortcutRebindEngine
+        func chord(_ mods: KeyModifiers, _ key: String) -> KeyChord { KeyChord(modifiers: mods, key: key) }
+        XCTAssertEqual(E.configChord(chord([.command], "↑"), style: .vsCode), "cmd+up")
+        XCTAssertEqual(E.configChord(chord([.command], "↑"), style: .ghostty), "super+arrow_up")
+        XCTAssertEqual(E.configChord(chord([.control, .option], "⌫"), style: .vsCode), "ctrl+alt+backspace")
+        XCTAssertEqual(E.configChord(chord([.control], "⌫"), style: .ghostty), "ctrl+backspace")
+        XCTAssertEqual(E.configChord(chord([.command], "Esc"), style: .vsCode), "cmd+escape")
+        XCTAssertEqual(E.configChord(chord([.command], "PgDn"), style: .ghostty), "super+page_down")
+        XCTAssertEqual(E.configChord(chord([.command], "+"), style: .vsCode), "shift+cmd+=")
+        XCTAssertEqual(E.configChord(chord([.command], "+"), style: .ghostty), "super+shift+equal")
+        XCTAssertEqual(E.configChord(chord([.control], "KP1"), style: .vsCode), "ctrl+numpad1")
+        XCTAssertEqual(E.configChord(chord([.control], "K"), style: .ghostty), "ctrl+k")
+        XCTAssertNil(E.configChord(chord([.control], "KPEnt"), style: .vsCode))
+        XCTAssertNil(E.configChord(chord([.control], "F20"), style: .vsCode))
+        XCTAssertEqual(E.configChord(chord([.control], "F20"), style: .ghostty), "ctrl+f20")
+        XCTAssertNil(E.configChord(chord([.control], "Help"), style: .ghostty))
+    }
+
+    func testVsCodeArrowRebindWritesUp() throws {
+        XCTAssertTrue(isSuccess(engine.applyRealRebind(item: vsCodeItem("my.command"), newTokens: ["⌘", "↑"])))
+        let arr = try XCTUnwrap(parseJSONC(home.read(vsCodeRel)) as? [[String: Any]])
+        XCTAssertEqual(arr.first?["key"] as? String, "cmd+up")
+    }
+
+    func testKeyWithoutTargetNameIsRefusedBeforeWriting() {
+        home.write(vsCodeRel, "[]")
+        XCTAssertFalse(isSuccess(engine.applyRealRebind(item: vsCodeItem("my.command"), newTokens: ["⌘", "F20"])))
+        XCTAssertEqual(home.read(vsCodeRel), "[]")
+        XCTAssertTrue(backups(vsCodeRel).isEmpty)
+    }
+
     // MARK: Backups and overlay-only items
 
     func testBackupRotationKeepsNewestFive() throws {

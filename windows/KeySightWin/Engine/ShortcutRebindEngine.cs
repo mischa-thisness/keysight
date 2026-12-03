@@ -308,7 +308,9 @@ public sealed class ShortcutRebindEngine
             string text = RebindFiles.ReadText(cfg, out bool bom);
             if (!JsoncText.TryParse(text, out var root) || root!.Kind != JsoncKind.Object)
                 return (false, "Windows Terminal settings.json could not be parsed, so it was left untouched.");
-            string wtChord = FormatPlusChord(chord);
+            string? wtChordOrNull = FormatChordFor(chord, ChordKeyStyle.WindowsTerminal);
+            if (wtChordOrNull == null) return (false, $"Windows Terminal has no key name for {chord.Key}; pick another key.");
+            string wtChord = wtChordOrNull;
 
             // Which entries belong to this item: by action id, by command (legacy entries without an id), or,
             // for items without a recorded target, by the title the parser derived from the id or command.
@@ -447,7 +449,8 @@ public sealed class ShortcutRebindEngine
         string path = Path.Combine(roots.UserProfile, ".gemini", "antigravity-cli", "keybindings.json");
         try
         {
-            string formatted = FormatPlusChord(chord);
+            string? formatted = FormatChordFor(chord, ChordKeyStyle.VsCode);
+            if (formatted == null) return (false, $"Antigravity CLI has no key name for {chord.Key}; pick another key.");
             string value = $"[{JsoncText.Quote(formatted)}]";
             if (!File.Exists(path))
             {
@@ -502,7 +505,8 @@ public sealed class ShortcutRebindEngine
         string path = Path.Combine(roots.RoamingAppData, folder, "User", "keybindings.json");
         try
         {
-            string formatted = FormatPlusChord(chord);
+            string? formatted = FormatChordFor(chord, ChordKeyStyle.VsCode);
+            if (formatted == null) return (false, $"{folder} has no key name for {chord.Key}; pick another key.");
             string entry = $"{{ \"key\": {JsoncText.Quote(formatted)}, \"command\": {JsoncText.Quote(command)} }}";
             if (!File.Exists(path))
             {
@@ -582,6 +586,85 @@ public sealed class ShortcutRebindEngine
         catch (Exception ex) { return (false, ex.Message); }
     }
 
+    /// <summary>Config-file syntax a chord is written in.</summary>
+    public enum ChordKeyStyle
+    {
+        /// <summary>VS Code / Antigravity and Antigravity CLI keybindings.json: <c>ctrl+alt+shift+win+up</c>.</summary>
+        VsCode,
+        /// <summary>Windows Terminal settings.json: <c>ctrl+alt+shift+win+pgup</c>.</summary>
+        WindowsTerminal
+    }
+
+    /// <summary>
+    /// <paramref name="chord"/> in <paramref name="style"/>'s syntax, or null when that app has no name for the key
+    /// (the caller then refuses the rebind instead of writing a binding the app ignores).
+    /// </summary>
+    public static string? FormatChordFor(KeyChord chord, ChordKeyStyle style)
+    {
+        if (chord.VirtualKey is not int vk) return null;
+        string? key = ConfigKeyName(vk, style);
+        if (key == null) return null;
+        // A shifted symbol ("+", "_", "|") carries its unshifted key's VK; the app wants Shift plus that key.
+        var mods = chord.Modifiers;
+        if (chord.Key is "?" or "+" or "_" or "~" or "!" or "@" or "#" or "|") mods |= KeyModifiers.Shift;
+        var p = new List<string>();
+        if (mods.HasFlag(KeyModifiers.Control)) p.Add("ctrl");
+        if (mods.HasFlag(KeyModifiers.Alt)) p.Add("alt");
+        if (mods.HasFlag(KeyModifiers.Shift)) p.Add("shift");
+        if (mods.HasFlag(KeyModifiers.Win)) p.Add("win");
+        p.Add(key);
+        return string.Join("+", p);
+    }
+
+    /// <summary>The key name VS Code or Windows Terminal uses for virtual key <paramref name="vk"/>, or null.</summary>
+    internal static string? ConfigKeyName(int vk, ChordKeyStyle style)
+    {
+        bool vs = style == ChordKeyStyle.VsCode;
+        return vk switch
+        {
+            >= 0x41 and <= 0x5A => ((char)('a' + vk - 0x41)).ToString(),
+            >= 0x30 and <= 0x39 => ((char)('0' + vk - 0x30)).ToString(),
+            // VS Code names F1-F19; Windows Terminal F1-F24.
+            >= 0x70 and <= 0x87 => vk - 0x6F <= (vs ? 19 : 24) ? $"f{vk - 0x6F}" : null,
+            >= 0x60 and <= 0x69 => vs ? $"numpad{vk - 0x60}" : $"numpad_{vk - 0x60}",
+            0x08 => "backspace",
+            0x09 => "tab",
+            0x0D => "enter",
+            0x13 => vs ? "pausebreak" : null,
+            0x14 => vs ? "capslock" : null,
+            0x1B => vs ? "escape" : "esc",
+            0x20 => "space",
+            0x21 => vs ? "pageup" : "pgup",
+            0x22 => vs ? "pagedown" : "pgdn",
+            0x23 => "end",
+            0x24 => "home",
+            0x25 => "left",
+            0x26 => "up",
+            0x27 => "right",
+            0x28 => "down",
+            0x2D => "insert",
+            0x2E => "delete",
+            0x6A => "numpad_multiply",
+            0x6B => vs ? "numpad_add" : "numpad_plus",
+            0x6D => vs ? "numpad_subtract" : "numpad_minus",
+            0x6E => vs ? "numpad_decimal" : "numpad_period",
+            0x6F => "numpad_divide",
+            0xBA => ";",
+            0xBB => "=",
+            0xBC => ",",
+            0xBD => "-",
+            0xBE => ".",
+            0xBF => "/",
+            0xC0 => "`",
+            0xDB => "[",
+            0xDC => "\\",
+            0xDD => "]",
+            0xDE => "'",
+            _ => null
+        };
+    }
+
+    /// <summary>Lower-case <c>ctrl+alt+shift+win+key</c> with KeySight's own key label (SpaceWin config.toml).</summary>
     public static string FormatPlusChord(KeyChord chord)
     {
         var p = new List<string>();
