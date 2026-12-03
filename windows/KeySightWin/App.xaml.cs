@@ -31,6 +31,7 @@ public partial class App : System.Windows.Application
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        InstallUnhandledExceptionLogging();
 
         if (e.Args.Length > 0 && string.Equals(e.Args[0], "--mcp", StringComparison.OrdinalIgnoreCase))
         {
@@ -86,15 +87,22 @@ public partial class App : System.Windows.Application
             return;
         }
 
-        _singleInstanceMutex = new Mutex(true, MutexName, out bool createdNew);
+        bool createdNew;
+        try
+        {
+            _singleInstanceMutex = new Mutex(true, MutexName, out createdNew);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or WaitHandleCannotBeOpenedException)
+        {
+            // The mutex exists but this process may not open it: an elevated instance (the \KeySightWin-Tray
+            // task) created it with a High label. That instance is running, so hand over instead of crashing.
+            PersistenceStore.Log($"[startup] single-instance mutex is held by an instance this process cannot open ({ex.GetType().Name})");
+            _singleInstanceMutex = null;
+            createdNew = false;
+        }
         if (!createdNew)
         {
-            try
-            {
-                using var existing = EventWaitHandle.OpenExisting(WakeEventName);
-                existing.Set();
-            }
-            catch { }
+            SignalRunningInstance();
             Shutdown(0);
             return;
         }
@@ -172,6 +180,37 @@ public partial class App : System.Windows.Application
             ? $"KeySight — {_ctrl.CuratedAndConfigShortcuts.Count} keys · Q12 HE Live{conflictPart}"
             : $"KeySight — {_ctrl.CuratedAndConfigShortcuts.Count} keys{conflictPart} (Ctrl+Alt+Win+/)";
         _tray.UpdateIconAndTooltip(TrayIconRenderer.CreateTrayHicon(), tip);
+    }
+
+    /// <summary>Asks the instance that already runs to show the HUD: the wake event first, then the named
+    /// pipe's "show" command, which also reaches an elevated instance whose event this process cannot open.</summary>
+    private static void SignalRunningInstance()
+    {
+        try
+        {
+            using var existing = EventWaitHandle.OpenExisting(WakeEventName);
+            existing.Set();
+            return;
+        }
+        catch { }
+        try
+        {
+            KeySightIpcServer.SendCommand(KeySightIpcServer.PipeName, "show", 1500);
+        }
+        catch (Exception ex)
+        {
+            PersistenceStore.Log($"[startup] could not signal the running instance: {ex.Message}");
+        }
+    }
+
+    /// <summary>Unhandled exceptions are written to the KeySight log before the default handling (which still
+    /// ends the process), so a crash leaves a trace instead of only a .NET dialog.</summary>
+    private void InstallUnhandledExceptionLogging()
+    {
+        DispatcherUnhandledException += (_, args) => PersistenceStore.Log($"[crash] UI thread: {args.Exception}");
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+            PersistenceStore.Log($"[crash] {(args.IsTerminating ? "terminating" : "non-terminating")}: {args.ExceptionObject}");
+        TaskScheduler.UnobservedTaskException += (_, args) => PersistenceStore.Log($"[crash] unobserved task: {args.Exception}");
     }
 
     protected override void OnExit(ExitEventArgs e)
