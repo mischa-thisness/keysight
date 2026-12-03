@@ -200,6 +200,76 @@ final class RebindWriterTests: XCTestCase {
         XCTAssertTrue(backups(vsCodeRel).isEmpty)
     }
 
+    // MARK: Hammerspoon init.lua
+
+    func testHammerspoonKeepsPrefixIndentationAndCallback() throws {
+        let text = """
+        local hyper = {"ctrl", "alt", "cmd"}
+        if true then
+          local hk = hs.hotkey.bind(hyper, "B", function() toggleChromeZeroBar() end) -- note
+        end
+        """
+        let out = try XCTUnwrap(ShortcutRebindEngine.rewrittenHammerspoonInit(
+            text, functionName: "toggleChromeZeroBar", matchKeys: ["B"], sharedFunction: false, modifiers: .hyper3, key: "N"))
+        XCTAssertEqual(out, text.replacingOccurrences(of: #"(hyper, "B","#, with: #"(hyper, "N","#))
+    }
+
+    func testHammerspoonWritesExplicitTableWithoutHyperGlobal() throws {
+        let text = #"hs.hotkey.bind(hyper, "B", function() toggleChromeZeroBar() end)"#
+        let out = try XCTUnwrap(ShortcutRebindEngine.rewrittenHammerspoonInit(
+            text, functionName: "toggleChromeZeroBar", matchKeys: ["B"], sharedFunction: false, modifiers: .hyper3, key: "B"))
+        XCTAssertEqual(out, #"hs.hotkey.bind({ "ctrl", "alt", "cmd" }, "B", function() toggleChromeZeroBar() end)"#)
+    }
+
+    func testHammerspoonSharedFunctionMatchesTheRightKeyAndSkipsComments() throws {
+        let text = """
+        -- hs.hotkey.bind({"cmd"}, "[", function() sonosBeamVolume(-5) end)
+        hs.hotkey.bind({"cmd"}, "]", function() sonosBeamVolume(5) end)
+        hs.hotkey.bind({"cmd"}, '[', function() sonosBeamVolume(-5) end)
+        """
+        let out = try XCTUnwrap(ShortcutRebindEngine.rewrittenHammerspoonInit(
+            text, functionName: "sonosBeamVolume", matchKeys: ["["], sharedFunction: true, modifiers: [.control, .shift], key: "-"))
+        let lines = out.components(separatedBy: "\n")
+        XCTAssertEqual(lines[0], #"-- hs.hotkey.bind({"cmd"}, "[", function() sonosBeamVolume(-5) end)"#)
+        XCTAssertEqual(lines[1], #"hs.hotkey.bind({"cmd"}, "]", function() sonosBeamVolume(5) end)"#)
+        XCTAssertEqual(lines[2], #"hs.hotkey.bind({ "ctrl", "shift" }, "-", function() sonosBeamVolume(-5) end)"#)
+        XCTAssertNil(ShortcutRebindEngine.rewrittenHammerspoonInit(
+            text, functionName: "missingFunction", matchKeys: ["X"], sharedFunction: false, modifiers: [.command], key: "x"))
+    }
+
+    func testHammerspoonUsesHyperOnlyWhenItsTableMatches() {
+        XCTAssertEqual(ShortcutRebindEngine.luaHyperModifiers("local hyper = {\"cmd\", \"alt\", \"ctrl\", \"shift\"}"), .hyper4)
+        XCTAssertNil(ShortcutRebindEngine.luaHyperModifiers("local meh = {\"ctrl\"}"))
+        let text = "hyper = {\"ctrl\", \"alt\", \"cmd\", \"shift\"}\n" + #"hs.hotkey.bind(hyper, "B", function() toggleChromeZeroBar() end)"#
+        let out = ShortcutRebindEngine.rewrittenHammerspoonInit(text, functionName: "toggleChromeZeroBar", matchKeys: ["B"],
+                                                               sharedFunction: false, modifiers: .hyper3, key: "B")
+        XCTAssertEqual(out?.components(separatedBy: "\n").last, #"hs.hotkey.bind({ "ctrl", "alt", "cmd" }, "B", function() toggleChromeZeroBar() end)"#)
+    }
+
+    func testHammerspoonQuotesAndKeyNames() {
+        typealias E = ShortcutRebindEngine
+        XCTAssertEqual(E.luaString("\""), #""\"""#)
+        XCTAssertEqual(E.luaString("\\"), #""\\""#)
+        XCTAssertEqual(E.hammerspoonKeyName("↑"), "up")
+        XCTAssertEqual(E.hammerspoonKeyName("⌫"), "delete")
+        XCTAssertEqual(E.hammerspoonKeyName("⌦"), "forwarddelete")
+        XCTAssertEqual(E.hammerspoonKeyName("Enter"), "return")
+        XCTAssertEqual(E.hammerspoonKeyName("KP1"), "pad1")
+        XCTAssertEqual(E.hammerspoonKeyName("\\"), "\\")
+        XCTAssertNil(E.hammerspoonKeyName("F21"))
+        XCTAssertNil(E.hammerspoonKeyName("⏏"))
+    }
+
+    func testHammerspoonRebindWritesFileAndBackup() throws {
+        let rel = ".hammerspoon/init.lua"
+        home.write(rel, "local hyper = {\"ctrl\", \"alt\", \"cmd\"}\n  hs.hotkey.bind(hyper, \"B\", function() toggleChromeZeroBar() end)\n")
+        let item = ShortcutItem(id: "hs.chrome_zerobar", appID: "layer.hammerspoon", appName: "Hammerspoon", category: "Hammerspoon",
+                                title: "Zero Bar", description: "", tokens: ["⌃", "⌥", "⌘", "B"])
+        XCTAssertTrue(isSuccess(engine.applyRealRebind(item: item, newTokens: ["⌃", "⌥", "⌘", "↑"])))
+        XCTAssertEqual(home.read(rel), "local hyper = {\"ctrl\", \"alt\", \"cmd\"}\n  hs.hotkey.bind(hyper, \"up\", function() toggleChromeZeroBar() end)\n")
+        XCTAssertEqual(backups(rel).count, 1)
+    }
+
     // MARK: Backups and overlay-only items
 
     func testBackupRotationKeepsNewestFive() throws {

@@ -426,65 +426,197 @@ public final class ShortcutRebindEngine: Sendable {
         guard let chord = KeyCodeMap.parseChords(from: tokens).first else {
             return .failure(RebindError.invalidChord("Provide a valid single-chord binding for Hammerspoon."))
         }
+        guard let hsKey = Self.hammerspoonKeyName(chord.key) else {
+            return .failure(RebindError.invalidChord("Hammerspoon has no key name for \(chord.key); pick another key."))
+        }
         let path = homeDirectory.appendingPathComponent(".hammerspoon/init.lua")
         guard let original = try? String(contentsOf: path, encoding: .utf8) else {
             return .failure(RebindError.fileMissing(path.path))
         }
 
-        var luaMods: [String] = []
-        if chord.modifiers.contains(.control) { luaMods.append("\"ctrl\"") }
-        if chord.modifiers.contains(.option)  { luaMods.append("\"alt\"") }
-        if chord.modifiers.contains(.shift)   { luaMods.append("\"shift\"") }
-        if chord.modifiers.contains(.command) { luaMods.append("\"cmd\"") }
-        let modExpr = (chord.modifiers == .hyper3) ? "hyper" : "{ \(luaMods.joined(separator: ", ")) }"
-        let escapedKey = chord.key == "\\" ? "\\\\" : chord.key
-
         // Disambiguate functions shared across multiple keys (e.g. sonosBeamVolume for "]" vs "[")
         let activeKey = KeyCodeMap.parseChords(from: currentTokens).first?.key ?? oldKey
-        let matchKeys = Set([oldKey, activeKey, oldKey == "\\" ? "\\\\" : oldKey, activeKey == "\\" ? "\\\\" : activeKey])
-
-        let lines = original.components(separatedBy: "\n")
-        var replaced = false
-        let newLines = lines.map { line -> String in
-            guard !replaced else { return line }
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if !trimmed.hasPrefix("--") && trimmed.contains("hs.hotkey.bind(") && trimmed.contains(functionName) {
-                let matchesKey = matchKeys.contains { k in
-                    trimmed.contains("\"\(k)\"") || trimmed.contains("'\(k)'")
-                }
-                // Match specific key when present; fall back if unique function
-                let isSharedFn = (functionName == "sonosBeamVolume")
-                if matchesKey || !isSharedFn {
-                    if let fnRange = line.range(of: "function()") {
-                        replaced = true
-                        let tail = String(line[fnRange.lowerBound...])
-                        return "hs.hotkey.bind(\(modExpr), \"\(escapedKey)\", \(tail)"
-                    }
-                }
-            }
-            return line
-        }
-
-        guard replaced else {
+        guard let updated = Self.rewrittenHammerspoonInit(original, functionName: functionName,
+                                                          matchKeys: [oldKey, activeKey],
+                                                          sharedFunction: functionName == "sonosBeamVolume",
+                                                          modifiers: chord.modifiers, key: hsKey) else {
             return .failure(RebindError.validationFailed("Could not locate active hs.hotkey.bind line for \(functionName)() [\(activeKey)] in ~/.hammerspoon/init.lua."))
         }
 
+        // Check the new file with Hammerspoon's own Lua before it replaces init.lua, so a bad edit can never
+        // take down every hotkey on the automatic reload.
+        let check = Self.checkLuaSyntax(updated)
+        if case .invalid(let message) = check {
+            return .failure(RebindError.validationFailed("The edited init.lua would not load (\(message)), so it was left untouched."))
+        }
         do {
-            let bak = path.appendingPathExtension("keysight.bak")
-            try? original.write(to: bak, atomically: true, encoding: .utf8)
-            try newLines.joined(separator: "\n").write(to: path, atomically: true, encoding: .utf8)
-
-            // Trigger Hammerspoon live reload cleanly
-            if FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/hs") {
-                let hs = Process()
-                hs.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/hs")
-                hs.arguments = ["-c", "hs.reload()"]
-                try? hs.run()
-            }
-            return .success("Updated ~/.hammerspoon/init.lua for \(functionName)() → \(tokens.joined(separator: " ")) and reloaded Hammerspoon.")
+            try Self.backupConfigFile(path)
+            try updated.write(to: path, atomically: true, encoding: .utf8)
         } catch {
             return .failure(error)
         }
+        guard case .valid = check else {
+            return .success("Updated ~/.hammerspoon/init.lua for \(functionName)() → \(tokens.joined(separator: " ")). The file could not be checked here, so Hammerspoon was not reloaded: reload it yourself (a backup was saved).")
+        }
+        if let hs = Self.hammerspoonCLI {
+            let reload = Process()
+            reload.executableURL = URL(fileURLWithPath: hs)
+            reload.arguments = ["-c", "hs.reload()"]
+            try? reload.run()
+        }
+        return .success("Updated ~/.hammerspoon/init.lua for \(functionName)() → \(tokens.joined(separator: " ")) and reloaded Hammerspoon.")
+    }
+
+    /// The Hammerspoon key name (`hs.keycodes.map`) for KeySight's normalized key label, or nil.
+    static func hammerspoonKeyName(_ label: String) -> String? {
+        switch label {
+        case "Enter": return "return"
+        case "Tab": return "tab"
+        case "Space": return "space"
+        case "Esc": return "escape"
+        case "⌫": return "delete"
+        case "⌦": return "forwarddelete"
+        case "←": return "left"
+        case "→": return "right"
+        case "↑": return "up"
+        case "↓": return "down"
+        case "PgUp": return "pageup"
+        case "PgDn": return "pagedown"
+        case "Home": return "home"
+        case "End": return "end"
+        case "Help": return "help"
+        case "Clear": return "padclear"
+        case "KPEnt": return "padenter"
+        default: break
+        }
+        if label.hasPrefix("KP"), label.count >= 3 {
+            let rest = String(label.dropFirst(2))
+            if ["*", "+", "-", ".", "/", "="].contains(rest) || (rest.count == 1 && rest.first!.isNumber) { return "pad" + rest }
+        }
+        if label.count >= 2, label.hasPrefix("F"), let n = Int(label.dropFirst()), (1...20).contains(n) { return "f\(n)" }
+        if label.unicodeScalars.count == 1, let scalar = label.unicodeScalars.first, scalar.isASCII {
+            let c = Character(scalar)
+            if c.isLetter || c.isNumber || "`-=[]\\;',./".contains(c) { return label }
+        }
+        return nil
+    }
+
+    /// A Lua double-quoted string literal.
+    static func luaString(_ s: String) -> String {
+        "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+    }
+
+    /// The modifiers of a `hyper = { ... }` table defined in `init.lua`, or nil when it defines none.
+    static func luaHyperModifiers(_ text: String) -> KeyModifiers? {
+        guard let regex = try? NSRegularExpression(pattern: #"^\s*(?:local\s+)?hyper\s*=\s*\{([^{}]*)\}"#, options: [.anchorsMatchLines]),
+              let m = regex.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) else { return nil }
+        let body = (text as NSString).substring(with: m.range(at: 1)).lowercased()
+        var mods: KeyModifiers = []
+        for raw in body.split(whereSeparator: { $0 == "," }) {
+            switch raw.trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\n\"'")) {
+            case "ctrl", "control", "⌃": mods.insert(.control)
+            case "alt", "option", "opt", "⌥": mods.insert(.option)
+            case "shift", "⇧": mods.insert(.shift)
+            case "cmd", "command", "⌘": mods.insert(.command)
+            case "": continue
+            default: return nil
+            }
+        }
+        return mods.isEmpty ? nil : mods
+    }
+
+    /// `init.lua` with the modifier and key arguments of the first matching `hs.hotkey.bind(` line replaced, and
+    /// nothing else changed (indentation, `local x =` prefixes and the callback stay as they were). Returns nil
+    /// when no line matches. The modifiers are written as an explicit table, or as `hyper` only when the file
+    /// defines a `hyper` table with exactly those modifiers.
+    static func rewrittenHammerspoonInit(_ text: String, functionName: String, matchKeys: [String], sharedFunction: Bool,
+                                         modifiers: KeyModifiers, key: String) -> String? {
+        guard let bindRegex = try? NSRegularExpression(
+            pattern: #"hs\.hotkey\.bind\(\s*(\{[^{}]*\}|[A-Za-z_][A-Za-z0-9_.]*)\s*,\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')"#)
+        else { return nil }
+        let hyperModifiers = luaHyperModifiers(text)
+        var luaMods: [String] = []
+        if modifiers.contains(.control) { luaMods.append("\"ctrl\"") }
+        if modifiers.contains(.option)  { luaMods.append("\"alt\"") }
+        if modifiers.contains(.shift)   { luaMods.append("\"shift\"") }
+        if modifiers.contains(.command) { luaMods.append("\"cmd\"") }
+        let modExpr = (hyperModifiers != nil && hyperModifiers == modifiers) ? "hyper"
+            : (luaMods.isEmpty ? "{}" : "{ \(luaMods.joined(separator: ", ")) }")
+        let wanted = Set(matchKeys.map { $0.lowercased() })
+
+        var lines = text.components(separatedBy: "\n")
+        for i in lines.indices {
+            let line = lines[i]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.hasPrefix("--"), line.contains(functionName) else { continue }
+            let ns = line as NSString
+            guard let m = bindRegex.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) else { continue }
+            let literal = ns.substring(with: m.range(at: 2))
+            let current = String(literal.dropFirst().dropLast())
+                .replacingOccurrences(of: "\\\\", with: "\u{0}")
+                .replacingOccurrences(of: "\\\"", with: "\"")
+                .replacingOccurrences(of: "\\'", with: "'")
+                .replacingOccurrences(of: "\u{0}", with: "\\")
+            // Match the specific key when the function is bound to several keys; otherwise the function is enough.
+            guard !sharedFunction || wanted.contains(current.lowercased()) else { continue }
+            let replaced = ns.replacingCharacters(in: m.range(at: 2), with: luaString(key)) as NSString
+            lines[i] = replaced.replacingCharacters(in: m.range(at: 1), with: modExpr)
+            return lines.joined(separator: "\n")
+        }
+        return nil
+    }
+
+    enum LuaSyntaxCheck: Equatable {
+        case valid
+        case invalid(String)
+        case unavailable
+    }
+
+    static let hammerspoonCLI: String? = ["/opt/homebrew/bin/hs", "/usr/local/bin/hs"]
+        .first { FileManager.default.isExecutableFile(atPath: $0) }
+
+    /// Compiles `source` without running it: with `luac -p` when installed, else inside Hammerspoon (`hs -c`,
+    /// which needs `require("hs.ipc")` in init.lua). `.unavailable` when neither can be used.
+    static func checkLuaSyntax(_ source: String) -> LuaSyntaxCheck {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("keysight-init-check-\(UUID().uuidString).lua")
+        guard (try? source.write(to: tmp, atomically: true, encoding: .utf8)) != nil else { return .unavailable }
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        if let luac = ["/opt/homebrew/bin/luac", "/usr/local/bin/luac", "/usr/bin/luac"].first(where: { FileManager.default.isExecutableFile(atPath: $0) }),
+           let r = runTool(luac, ["-p", tmp.path]) {
+            return r.status == 0 ? .valid : .invalid(r.output.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if let hs = hammerspoonCLI {
+            let code = "local f, e = loadfile([==[\(tmp.path)]==]); print(f and 'KEYSIGHT_LUA_OK' or ('KEYSIGHT_LUA_ERR ' .. tostring(e)))"
+            if let r = runTool(hs, ["-c", code]), r.status == 0 {
+                if r.output.contains("KEYSIGHT_LUA_OK") { return .valid }
+                if let range = r.output.range(of: "KEYSIGHT_LUA_ERR ") {
+                    return .invalid(String(r.output[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+            }
+        }
+        return .unavailable
+    }
+
+    /// Runs a tool and returns its exit status and combined output, or nil if it cannot start or takes longer
+    /// than `timeout` seconds (it is then terminated).
+    static func runTool(_ path: String, _ args: [String], timeout: TimeInterval = 5) -> (status: Int32, output: String)? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: path)
+        proc.arguments = args
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        let done = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in done.signal() }
+        do { try proc.run() } catch { return nil }
+        // The tools used here print a line or two, well inside the pipe buffer, so reading after exit is safe.
+        if done.wait(timeout: .now() + timeout) == .timedOut {
+            proc.terminate()
+            return nil
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        return (proc.terminationStatus, String(decoding: data, as: UTF8.self))
     }
 
     // MARK: - Backend 4: Hex settings.json
