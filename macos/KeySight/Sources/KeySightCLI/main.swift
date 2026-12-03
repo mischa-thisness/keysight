@@ -37,11 +37,20 @@ func printHelp() {
 
 let commandSocketPath = supportDir.appendingPathComponent("command.sock").path
 
+/// How long a running KeySight.app gets to accept a command, and how long a just-launched one gets: it opens its
+/// command socket only after the first full catalog build, which reads every config file and can take seconds.
+let runningAppTimeout: TimeInterval = 1.5
+let coldStartTimeout: TimeInterval = 20
+
 /// Sends one command line to KeySight.app over its 0600 command socket. The socket file must be a socket owned by
-/// this user, so a file planted by someone else is never used. Retries briefly while a just-launched app starts up.
-func sendOverCommandSocket(_ urlString: String, attempts: Int = 8) -> Bool {
-    for attempt in 0..<attempts {
-        if attempt > 0 { Thread.sleep(forTimeInterval: 0.15) }
+/// this user, so a file planted by someone else is never used. Retries until `timeout` while the app starts up
+/// (a stale socket file from an earlier run refuses connections until the new instance replaces it).
+func sendOverCommandSocket(_ urlString: String, timeout: TimeInterval) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    var firstAttempt = true
+    while firstAttempt || Date() < deadline {
+        if !firstAttempt { Thread.sleep(forTimeInterval: 0.15) }
+        firstAttempt = false
         var st = stat()
         guard lstat(commandSocketPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFSOCK, st.st_uid == getuid() else { continue }
         var addr = sockaddr_un()
@@ -69,7 +78,9 @@ func sendOverCommandSocket(_ urlString: String, attempts: Int = 8) -> Bool {
         var tv = timeval(tv_sec: 2, tv_usec: 0)
         _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         var ack = [UInt8](repeating: 0, count: 64)
-        _ = Darwin.read(fd, &ack, ack.count)
+        let n = Darwin.read(fd, &ack, ack.count)
+        // "rejected" means the app refused this command; anything else (including no reply) counts as delivered.
+        if n > 0, String(decoding: ack[0..<n], as: UTF8.self).hasPrefix("rejected") { return false }
         return true
     }
     return false
@@ -79,12 +90,17 @@ func sendOverCommandSocket(_ urlString: String, attempts: Int = 8) -> Bool {
 /// Anything else, and in particular search text, is never broadcast to other processes.
 let broadcastSafeCommands: Set<String> = ["keysight://toggle", "keysight://show", "keysight://hide", "keysight://status"]
 
-func postCommand(_ urlString: String) {
-    if sendOverCommandSocket(urlString) { return }
+/// Delivers a command and returns whether it was. `justLaunched` waits for a cold-started app instead of
+/// giving up after a moment, so the command is not lost while the app is still building its catalog.
+@discardableResult
+func postCommand(_ urlString: String, justLaunched: Bool = false) -> Bool {
+    if sendOverCommandSocket(urlString, timeout: justLaunched ? coldStartTimeout : runningAppTimeout) { return true }
     guard broadcastSafeCommands.contains(urlString) else {
         fputs("KeySight.app did not accept the command (no command socket; update or restart KeySight.app).\n", stderr)
-        return
+        return false
     }
+    // An older KeySight.app without the command socket. By now (after the wait above when it was just launched)
+    // it has registered its observer; a DistributedNotification is not queued for an observer that does not exist.
     DistributedNotificationCenter.default().postNotificationName(
         NSNotification.Name("us.thisness.keysight.command"),
         object: urlString,
@@ -92,11 +108,13 @@ func postCommand(_ urlString: String) {
         deliverImmediately: true
     )
     RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+    return true
 }
 
-func ensureRunning() -> Bool {
+/// nil when KeySight.app is neither running nor installed; otherwise whether this call had to launch it.
+func ensureRunning() -> Bool? {
     if !NSRunningApplication.runningApplications(withBundleIdentifier: "us.thisness.keysight").isEmpty {
-        return true
+        return false
     }
     let candidates = [
         "/Applications/KeySight.app",
@@ -106,10 +124,26 @@ func ensureRunning() -> Bool {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         proc.arguments = ["-gj", path, "--args", "--background"]
-        try? proc.run()
+        do { try proc.run() } catch { continue }
         proc.waitUntilExit()
-        Thread.sleep(forTimeInterval: 0.65)
-        return true
+        if proc.terminationStatus == 0 { return true }
+    }
+    return nil
+}
+
+func statusFileDate() -> Date? {
+    (try? FileManager.default.attributesOfItem(atPath: statusURL.path))?[.modificationDate] as? Date
+}
+
+/// Sends `command` (status or refresh, both of which end with the app rewriting its status file) and waits up to
+/// `timeout` for the file to be newer than before, so callers never print a snapshot from an earlier run.
+func requestFreshStatus(_ command: String, timeout: TimeInterval, justLaunched: Bool = false) -> Bool {
+    let before = statusFileDate()
+    guard postCommand(command, justLaunched: justLaunched) else { return false }
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if let now = statusFileDate(), before.map({ now > $0 }) ?? true { return true }
+        Thread.sleep(forTimeInterval: 0.05)
     }
     return false
 }
@@ -226,9 +260,8 @@ if cmd == "mcp-config" || cmd == "--mcp-config" {
 
 if cmd == "status" {
     let running = !NSRunningApplication.runningApplications(withBundleIdentifier: "us.thisness.keysight").isEmpty
-    if running {
-        postCommand("keysight://status")
-        Thread.sleep(forTimeInterval: 0.12)
+    if running && !requestFreshStatus("keysight://status", timeout: 2) {
+        fputs("NOTE: KeySight.app did not write a new status file in time; showing the last one.\n", stderr)
     }
     if running,
        let data = try? Data(contentsOf: statusURL),
@@ -255,10 +288,20 @@ if cmd == "status" {
 }
 
 if cmd == "audit" && !args.contains("--hud") {
-    let running = !NSRunningApplication.runningApplications(withBundleIdentifier: "us.thisness.keysight").isEmpty
-    if running {
-        postCommand("keysight://status")
-        Thread.sleep(forTimeInterval: 0.15)
+    guard let launched = ensureRunning() else {
+        fputs("KeySight.app is not running and was not found at /Applications/KeySight.app\n", stderr)
+        exit(1)
+    }
+    // A just-launched app has parsed every config during start-up; a running one rescans first. The app skips a
+    // rescan requested less than 10 s after the previous one, so fall back to a plain status write.
+    var fresh = launched
+        ? requestFreshStatus("keysight://status", timeout: 3, justLaunched: true)
+        : requestFreshStatus("keysight://refresh", timeout: 4)
+    if !fresh && !launched {
+        fresh = requestFreshStatus("keysight://status", timeout: 2)
+    }
+    if !fresh {
+        fputs("NOTE: KeySight.app did not write a new status file in time; showing the last audit it wrote.\n", stderr)
     }
     if let data = try? Data(contentsOf: statusURL),
        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -279,12 +322,7 @@ if cmd == "audit" && !args.contains("--hud") {
         }
         exit(0)
     }
-    if !ensureRunning() {
-        fputs("KeySight.app is not running and was not found at /Applications/KeySight.app\n", stderr)
-        exit(1)
-    }
-    postCommand("keysight://audit")
-    exit(0)
+    exit(postCommand("keysight://audit") ? 0 : 1)
 }
 
 var urlString = "keysight://\(cmd)"
@@ -297,9 +335,9 @@ if cmd == "search" && args.count > 1 {
     urlString = "keysight://search?q=\(enc)"
 }
 
-if !ensureRunning() {
+guard let launched = ensureRunning() else {
     fputs("KeySight.app not found at /Applications/KeySight.app\n", stderr)
     exit(1)
 }
 
-postCommand(urlString)
+exit(postCommand(urlString, justLaunched: launched) ? 0 : 1)
