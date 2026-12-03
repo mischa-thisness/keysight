@@ -36,8 +36,10 @@ class SpecFileTests(unittest.TestCase):
         example = json.loads((REPO_ROOT / "config" / "config.example.json").read_text(encoding="utf-8"))
         self.assertEqual(example, SPEC["config"]["defaults"])
 
-    def test_read_only_keys_are_exactly_the_agent_guardrails(self) -> None:
-        self.assertEqual(SPEC["config"]["readOnlyKeys"], [k for k in SPEC["config"]["keys"] if k.startswith("agent_")])
+    def test_read_only_keys_are_exactly_the_agent_guardrails_and_privacy_switches(self) -> None:
+        user_only = {"keystroke_echo_only_known_shortcuts"}
+        self.assertEqual(SPEC["config"]["readOnlyKeys"],
+                         [k for k in SPEC["config"]["keys"] if k.startswith("agent_") or k in user_only])
 
     def test_defaults_satisfy_their_own_schema(self) -> None:
         types = {"string": str, "boolean": bool, "integer": int, "number": (int, float)}

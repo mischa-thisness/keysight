@@ -392,10 +392,13 @@ public final class EventMonitorEngine {
                 return Unmanaged.passUnretained(event)
             }
 
-            var chars: String? = nil
-            if let nsEv = NSEvent(cgEvent: event) {
-                chars = nsEv.charactersIgnoringModifiers
+            let nsEv = NSEvent(cgEvent: event)
+            // Option + key that types a character (⌥L = @ on German layouts) is text, not a shortcut:
+            // never count or echo it.
+            if KeyboardLayoutMap.isOptionCharacterTyping(modifiers: mods, characters: nsEv?.characters) {
+                return Unmanaged.passUnretained(event)
             }
+            let chars: String? = nsEv?.charactersIgnoringModifiers
             onLiveKeyChordPressed?(mods, keyCode, chars)
             return Unmanaged.passUnretained(event)
 

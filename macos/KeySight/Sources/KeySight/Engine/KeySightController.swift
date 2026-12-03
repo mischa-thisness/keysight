@@ -266,15 +266,36 @@ public final class KeySightController: ObservableObject {
 
     private func rebuildLiveChordIndex() {
         var idx: [LiveChordKey: ShortcutItem] = [:]
+        // US-ANSI fallback, used only when the current keyboard layout cannot be read.
         let shiftedToBase: [String: UInt16] = ["?": 44, "+": 24, "_": 27, "~": 50, "!": 18, "@": 19, "#": 20, "|": 42]
+        let layoutTable = KeyboardLayoutMap.currentLayoutTable()
         let pool = shortcutsForActiveApp() + globalLayerShortcuts()
         for item in pool where !item.isDisabledOnSystem {
             for chord in item.playableChords {
+                // Letters and punctuation are mapped through the current layout, so the index holds the key the
+                // user really presses for that character rather than its US-ANSI position.
+                if let table = layoutTable, let hit = KeyboardLayoutMap.resolve(chord.key, in: table) {
+                    if hit.needsOption { continue } // Typed with Option on this layout: text, never a shortcut.
+                    var layoutMods = chord.modifiers
+                    if hit.needsShift {
+                        // '+' also matches without Shift (⌘= zooms in).
+                        if chord.key == "+", EventMonitorEngine.isShortcutCandidate(modifiers: layoutMods, keyCode: hit.keyCode) {
+                            let key = LiveChordKey(mods: layoutMods, keyCode: hit.keyCode)
+                            if idx[key] == nil { idx[key] = item }
+                        }
+                        layoutMods.insert(.shift)
+                    }
+                    if EventMonitorEngine.isShortcutCandidate(modifiers: layoutMods, keyCode: hit.keyCode) {
+                        let key = LiveChordKey(mods: layoutMods, keyCode: hit.keyCode)
+                        if idx[key] == nil { idx[key] = item }
+                    }
+                    continue
+                }
                 if let code = chord.keyCode, EventMonitorEngine.isShortcutCandidate(modifiers: chord.modifiers, keyCode: code) {
                     let key = LiveChordKey(mods: chord.modifiers, keyCode: code)
                     if idx[key] == nil { idx[key] = item }
                 }
-                if let baseCode = shiftedToBase[chord.key], !chord.modifiers.contains(.shift) {
+                if layoutTable == nil, let baseCode = shiftedToBase[chord.key], !chord.modifiers.contains(.shift) {
                     var shiftedMods = chord.modifiers
                     shiftedMods.insert(.shift)
                     if EventMonitorEngine.isShortcutCandidate(modifiers: shiftedMods, keyCode: baseCode) {

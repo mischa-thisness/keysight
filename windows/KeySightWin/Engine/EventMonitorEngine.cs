@@ -278,6 +278,13 @@ public sealed class EventMonitorEngine : IDisposable
                 if (!IsShortcutCandidate(mods, vk))
                     return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
 
+                // AltGr arrives as Left Ctrl + Right Alt. When it types a character on the active layout
+                // (@ { } [ ] \ € on many European layouts) it is text, not a shortcut: never count or echo it.
+                if (KeyboardLayoutMap.IsPossibleAltGrChord(mods, IsPhysDown(KeyCodeMap.VkRMenu))
+                    && KeyboardLayoutMap.ProducesAltGrCharacter(vk, info.scanCode, (mods & KeyModifiers.Shift) != 0,
+                        KeyboardLayoutMap.ForegroundLayout()))
+                    return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+
                 if (!isRepeat)
                 {
                     var capturedMods = mods;

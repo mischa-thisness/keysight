@@ -499,7 +499,7 @@ enum KeySightSpecJSON {
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:keysight:spec:config",
-  "$comment": "Source of truth for ~/.config/keysight/config.json in all three KeySight servers: every key, its type and its default. Keys marked readOnly are the agent_* guardrails: keysight_config(action=\"set\") never changes them, only the user can, by editing config.json. Every other key is writable through the agent API. Edit here, then run python3 spec/generate.py; config/config.example.json must list the same defaults.",
+  "$comment": "Source of truth for ~/.config/keysight/config.json in all three KeySight servers: every key, its type and its default. Keys marked readOnly are the agent_* guardrails plus keystroke_echo_only_known_shortcuts (a privacy switch): keysight_config(action=\"set\") never changes them, only the user can, by editing config.json. Every other key is writable through the agent API. Edit here, then run python3 spec/generate.py; config/config.example.json must list the same defaults.",
   "title": "KeySight config.json",
   "type": "object",
   "properties": {
@@ -589,7 +589,8 @@ enum KeySightSpecJSON {
     "keystroke_echo_only_known_shortcuts": {
       "type": "boolean",
       "default": true,
-      "description": "Echo only chords that are known shortcuts."
+      "readOnly": true,
+      "description": "Echo only chords that are known shortcuts. User-only: false echoes every unmapped chord on screen, so the agent API cannot change it."
     },
     "hide_mastered_in_hud": {
       "type": "boolean",

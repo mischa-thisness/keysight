@@ -48,13 +48,16 @@ public class SpecConformanceTests
         AssertJsonEqual(KeySightSharedConfig.DefaultConfig(), example, "config/config.example.json");
     }
 
+    /// <summary>Non-agent_ keys that are still user-only because an agent could use them to weaken privacy.</summary>
+    private static readonly HashSet<string> UserOnlyPrivacyKeys = new(StringComparer.Ordinal) { "keystroke_echo_only_known_shortcuts" };
+
     [Fact]
     public void WritableKeysAreExactlyTheNonReadOnlySpecKeys()
     {
         foreach (var kv in ConfigProperties)
         {
             bool readOnly = kv.Value!["readOnly"]?.GetValue<bool>() ?? false;
-            Assert.Equal(kv.Key.StartsWith("agent_", StringComparison.Ordinal), readOnly);
+            Assert.Equal(kv.Key.StartsWith("agent_", StringComparison.Ordinal) || UserOnlyPrivacyKeys.Contains(kv.Key), readOnly);
             Assert.Equal(!readOnly, KeySightSharedConfig.IsAgentWritableConfigKey(kv.Key));
         }
         Assert.False(KeySightSharedConfig.IsAgentWritableConfigKey("not_a_real_key"));

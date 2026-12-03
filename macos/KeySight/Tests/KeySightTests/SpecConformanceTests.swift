@@ -49,7 +49,7 @@ final class SpecConformanceTests: XCTestCase {
     func testWritableKeysAreExactlyTheNonReadOnlySpecKeys() throws {
         for (key, prop) in try configProperties {
             let readOnly = (prop["readOnly"] as? Bool) ?? false
-            XCTAssertEqual(key.hasPrefix("agent_"), readOnly, key)
+            XCTAssertEqual(key.hasPrefix("agent_") || key == "keystroke_echo_only_known_shortcuts", readOnly, key)
             XCTAssertEqual(!readOnly, KeySightSharedConfig.isAgentWritableConfigKey(key), key)
         }
         XCTAssertFalse(KeySightSharedConfig.isAgentWritableConfigKey("not_a_real_key"))

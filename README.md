@@ -97,7 +97,7 @@ Every HTTP route requires the per-install token from `~/.config/keysight/agent_t
 | `keysight_custom_shortcuts` | No | Yes | `list`, `upsert`, `delete`, `import`, `export` custom shortcuts in `~/.config/keysight/custom_shortcuts.json` |
 | `keysight_trainer` | No | Yes | Active-recall SM-2 spaced-repetition trainer (`stats`, `next_card`, `submit_answer`, `reset_deck`) |
 | `keysight_keychron` | No | Yes | Keychron Q12 HE / QMK/VIA layer studio (`status`, `list_layers`, `set_layer_binding`, `export_profile`) |
-| `keysight_config` | No | Yes | `get` (secrets redacted) and `set` preferences (`hotkey_toggle_hud`, `theme`, `overlay_opacity`, ...); `agent_*` keys are user-only |
+| `keysight_config` | No | Yes | `get` (secrets redacted) and `set` preferences (`hotkey_toggle_hud`, `theme`, `overlay_opacity`, ...); `agent_*` keys and `keystroke_echo_only_known_shortcuts` are user-only |
 | `keysight_reload` | No | No | Immediately reload live config parsers, custom shortcuts, Keychron EEPROM & active app UI menus |
 
 Destructive tools carry `destructiveHint: true` and `idempotentHint: false` (they can delete custom shortcuts or SM-2 progress, write keyboard EEPROM or change settings), so MCP clients that auto-approve by annotation still ask before calling them.
@@ -254,7 +254,7 @@ Both desktop apps and `mcp/keysight_mcp.py` share a clean, portable configuratio
   - `agent_allow_remote` (default `false`): The desktop apps ignore it and always listen on `127.0.0.1` only (use an SSH tunnel for remote agents). It only lets `mcp/keysight_mcp.py --http --host <address>` bind one non-loopback interface, which also needs `--tls-cert`/`--tls-key` and a token of at least 32 characters; see [SECURITY.md](SECURITY.md).
   - `agent_allow_hardware_flash` (default `false`): Opt-in guard required before `keysight_keychron` writes directly to live USB keyboard EEPROM. Even when `true`, every single flash must be approved in an on-screen prompt, and only allowlisted keycodes (basic keys, modifier chords, layer keys, macros `M0`-`M15`) are accepted.
   - `keychron_backup_macros` (default `true`): Keep keyboard macro text in the desktop apps' owner-only Keychron firmware backups; set `false` to leave it out. Macro text never appears in the catalog, search results or `export_profile`.
-  - All `agent_*` keys are user-only: `keysight_config(action="set")` rejects them, so an agent cannot switch on its own permissions. Change them by editing `config.json`.
+  - All `agent_*` keys are user-only: `keysight_config(action="set")` rejects them, so an agent cannot switch on its own permissions. `keystroke_echo_only_known_shortcuts` is user-only too, because `false` echoes every unmapped chord on screen. Change them by editing `config.json`.
   - If `config.json` cannot be parsed after a hand edit, the agent API, remote access and hardware flashing are treated as off (fail closed), the error is logged and reported as `config_unreadable`, and KeySight never overwrites the file; fix the JSON to restore your settings.
 - `agent_token` — Per-install random API token (owner-only file, created on first run). Every HTTP request must send it as `Authorization: Bearer <token>`; delete the file to rotate it, then re-run the config printer.
 - `custom_shortcuts.json` — Portable custom user shortcuts synced automatically with both desktop apps.

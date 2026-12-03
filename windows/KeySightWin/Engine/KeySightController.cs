@@ -390,21 +390,42 @@ public sealed class KeySightController : IDisposable
     private void RebuildLiveChordIndex()
     {
         var idx = new Dictionary<(KeyModifiers Mods, int Vk), ShortcutItem>();
+        // US-ANSI fallback, used only when the active keyboard layout cannot be read.
         var shiftedToBase = new Dictionary<string, int>(StringComparer.Ordinal)
         {
             ["?"] = 0xBF, ["+"] = 0xBB, ["_"] = 0xBD, ["~"] = 0xC0,
             ["!"] = 0x31, ["@"] = 0x32, ["#"] = 0x33, ["|"] = 0xDC
         };
+        IntPtr hkl = KeyboardLayoutMap.ForegroundLayout();
         var pool = MergeDistinct(ShortcutsForActiveApp(), GlobalLayerShortcuts());
         foreach (var item in pool)
         {
             if (item.IsDisabledOnSystem) continue;
             foreach (var chord in item.PlayableChords)
             {
+                // Punctuation keys (? / + [ ...) are mapped through the active layout, so the index holds the
+                // key the user really presses for that character rather than its US-ANSI position.
+                if (KeyboardLayoutMap.TryResolveCharacter(chord.Key, hkl, out int layoutVk, out int shiftState))
+                {
+                    if ((shiftState & (KeyboardLayoutMap.CtrlBit | KeyboardLayoutMap.AltBit)) != 0)
+                        continue; // This layout types the character with AltGr: pressing it is text, never a shortcut.
+                    var layoutMods = chord.Modifiers;
+                    if ((shiftState & KeyboardLayoutMap.ShiftBit) != 0)
+                    {
+                        // '+' also matches without Shift (Ctrl+= zooms in), as KeyChord.Matches allows.
+                        if (chord.Key == "+" && EventMonitorEngine.IsShortcutCandidate(layoutMods, layoutVk))
+                            idx.TryAdd((layoutMods, layoutVk), item);
+                        layoutMods |= KeyModifiers.Shift;
+                    }
+                    if (EventMonitorEngine.IsShortcutCandidate(layoutMods, layoutVk))
+                        idx.TryAdd((layoutMods, layoutVk), item);
+                    continue;
+                }
+
                 if (chord.VirtualKey.HasValue && EventMonitorEngine.IsShortcutCandidate(chord.Modifiers, chord.VirtualKey.Value))
                     idx.TryAdd((chord.Modifiers, chord.VirtualKey.Value), item);
 
-                if (shiftedToBase.TryGetValue(chord.Key, out int baseVk) && !chord.Modifiers.HasFlag(KeyModifiers.Shift))
+                if (hkl == IntPtr.Zero && shiftedToBase.TryGetValue(chord.Key, out int baseVk) && !chord.Modifiers.HasFlag(KeyModifiers.Shift))
                 {
                     var shiftedMods = chord.Modifiers | KeyModifiers.Shift;
                     if (EventMonitorEngine.IsShortcutCandidate(shiftedMods, baseVk))
