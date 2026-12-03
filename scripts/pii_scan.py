@@ -30,8 +30,9 @@ PATTERN = re.compile(
     re.I,
 )
 
-# Files that hold the pattern itself (repo-relative, forward slashes).
-EXCLUDED = frozenset({".github/workflows/ci.yml", "scripts/pii_scan.py"})
+# Files never scanned (repo-relative, forward slashes). Empty on purpose: the pattern above does not match its own
+# source, and any excluded file would be a place where a real path or token could be committed unnoticed.
+EXCLUDED: frozenset = frozenset()
 
 
 def default_root() -> str:

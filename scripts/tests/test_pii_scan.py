@@ -63,12 +63,20 @@ class RepoScanTests(unittest.TestCase):
         self.assertEqual(len(hits), 1)
         self.assertTrue(hits[0].startswith("windows/bin/keysight.ps1:1: "))
 
-    def test_skips_ignored_and_excluded_files(self):
+    def test_skips_ignored_files(self):
         self.write(".gitignore", "*.log\n")
         self.write("debug.log", HOME_MAC + "\n")
+        self.assertEqual(pii_scan.scan(self.root, pii_scan.list_files(self.root)), [])
+
+    def test_scans_the_workflow_and_the_scanner_itself(self):
+        # No file is exempt: a leak in ci.yml or in this scanner must be caught like any other.
         self.write("scripts/pii_scan.py", HOME_MAC + "\n")
         self.write(".github/workflows/ci.yml", HOME_MAC + "\n")
-        self.assertEqual(pii_scan.scan(self.root, pii_scan.list_files(self.root)), [])
+        self.assertEqual(len(pii_scan.scan(self.root, pii_scan.list_files(self.root))), 2)
+
+    def test_scanner_source_does_not_match_itself(self):
+        with open(pii_scan.__file__, "r", encoding="utf-8") as fh:
+            self.assertEqual(pii_scan.scan_text("scripts/pii_scan.py", fh.read()), [])
 
     def test_main_exit_codes(self):
         self.write("a.txt", "clean\n")
