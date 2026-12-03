@@ -33,6 +33,10 @@ public sealed class EventMonitorEngine : IDisposable
     private const int WM_LBUTTONUP = 0x0202;
     private const int WM_RBUTTONDOWN = 0x0204;
     private const uint WM_QUIT = 0x0012;
+    private const uint WM_TIMER = 0x0113;
+    private const uint HookWatchdogIntervalMs = 5000;
+    private const int HookSilenceGraceMs = 3000;
+    private const int HookReinstallMinIntervalMs = 30000;
     private const uint LLKHF_INJECTED = 0x00000010;
 
     private delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
@@ -42,9 +46,12 @@ public sealed class EventMonitorEngine : IDisposable
     private readonly HookProc _mouseProc;
     private Thread? _hookThread;
     private uint _hookThreadId;
-    private IntPtr _kbdHook = IntPtr.Zero;
-    private IntPtr _mouseHook = IntPtr.Zero;
+    private volatile IntPtr _kbdHook = IntPtr.Zero;
+    private volatile IntPtr _mouseHook = IntPtr.Zero;
     private volatile bool _running;
+    private int _lastHookEventTick;      // Environment.TickCount of the latest hook callback
+    private long _lastReinstallTicks = long.MinValue / 2;
+    private int _hookReinstallCount;
 
     // Settings mirrored for lock-free hook checks
     public volatile bool HoldLeftCtrlEnabled = true;
@@ -100,7 +107,12 @@ public sealed class EventMonitorEngine : IDisposable
     private long _lastNonModDownTicks;
     private bool _lastTrainerKeySwallowed;
 
-    public bool IsRunning => _running;
+    /// True only while the hook thread runs AND both low-level hooks are actually installed. A failed
+    /// SetWindowsHookExW, or a hook Windows removed and the watchdog could not reinstall, reads as not running.
+    public bool IsRunning => _running && _kbdHook != IntPtr.Zero && _mouseHook != IntPtr.Zero;
+
+    /// Number of times the watchdog reinstalled the hooks (diagnostics).
+    public int HookReinstallCount => Volatile.Read(ref _hookReinstallCount);
 
     public EventMonitorEngine()
     {
@@ -163,20 +175,78 @@ public sealed class EventMonitorEngine : IDisposable
         }
         catch { }
 
-        _kbdHook = SetWindowsHookExW(WH_KEYBOARD_LL, _kbdProc, hMod, 0);
-        _mouseHook = SetWindowsHookExW(WH_MOUSE_LL, _mouseProc, hMod, 0);
-        PersistenceStore.Log($"[hooks] installed kbd=0x{_kbdHook.ToInt64():X} mouse=0x{_mouseHook.ToInt64():X}");
+        _hMod = hMod;
+        InstallHooks("installed");
+
+        // Thread timer (no window): WM_TIMER arrives in this loop and drives the hook watchdog.
+        UIntPtr watchdog = SetTimer(IntPtr.Zero, UIntPtr.Zero, HookWatchdogIntervalMs, IntPtr.Zero);
 
         while (GetMessageW(out MSG msg, IntPtr.Zero, 0, 0) > 0)
         {
+            if (msg.message == WM_TIMER && msg.hwnd == IntPtr.Zero)
+            {
+                CheckHookLiveness();
+                continue;
+            }
             TranslateMessage(ref msg);
             DispatchMessageW(ref msg);
         }
 
-        if (_kbdHook != IntPtr.Zero) { UnhookWindowsHookEx(_kbdHook); _kbdHook = IntPtr.Zero; }
-        if (_mouseHook != IntPtr.Zero) { UnhookWindowsHookEx(_mouseHook); _mouseHook = IntPtr.Zero; }
+        if (watchdog != UIntPtr.Zero) KillTimer(IntPtr.Zero, watchdog);
+        RemoveHooks();
         lock (_lock) { _running = false; _hookThreadId = 0; }
     }
+
+    private IntPtr _hMod;
+
+    /// Installs whichever low-level hook is missing. Runs on the hook thread only.
+    private void InstallHooks(string reason)
+    {
+        if (_kbdHook == IntPtr.Zero) _kbdHook = SetWindowsHookExW(WH_KEYBOARD_LL, _kbdProc, _hMod, 0);
+        int kbdErr = _kbdHook == IntPtr.Zero ? Marshal.GetLastWin32Error() : 0;
+        if (_mouseHook == IntPtr.Zero) _mouseHook = SetWindowsHookExW(WH_MOUSE_LL, _mouseProc, _hMod, 0);
+        int mouseErr = _mouseHook == IntPtr.Zero ? Marshal.GetLastWin32Error() : 0;
+        Volatile.Write(ref _lastHookEventTick, Environment.TickCount);
+        string errors = kbdErr != 0 || mouseErr != 0 ? $" (errors kbd={kbdErr} mouse={mouseErr})" : "";
+        PersistenceStore.Log($"[hooks] {reason} kbd=0x{_kbdHook.ToInt64():X} mouse=0x{_mouseHook.ToInt64():X}{errors}");
+    }
+
+    private void RemoveHooks()
+    {
+        if (_kbdHook != IntPtr.Zero) { UnhookWindowsHookEx(_kbdHook); _kbdHook = IntPtr.Zero; }
+        if (_mouseHook != IntPtr.Zero) { UnhookWindowsHookEx(_mouseHook); _mouseHook = IntPtr.Zero; }
+    }
+
+    /// Watchdog, every few seconds on the hook thread. Windows removes a low-level hook without notice when
+    /// its callback exceeds LowLevelHooksTimeout, so compare the system's last-input time with the last time
+    /// a hook callback ran: input the hooks never saw means they are gone, and they are reinstalled.
+    private void CheckHookLiveness()
+    {
+        long now = Environment.TickCount64;
+        if (_kbdHook == IntPtr.Zero || _mouseHook == IntPtr.Zero)
+        {
+            // A previous SetWindowsHookExW failed: retry, at most once per interval.
+            if (now - _lastReinstallTicks < HookReinstallMinIntervalMs) return;
+            _lastReinstallTicks = now;
+            InstallHooks("retry");
+            return;
+        }
+
+        var lii = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
+        if (!GetLastInputInfo(ref lii)) return;
+        if (!HooksLookSilent(lii.dwTime, (uint)Volatile.Read(ref _lastHookEventTick), HookSilenceGraceMs)) return;
+        // Input to an elevated foreground window also skips a non-elevated hook, so rate-limit reinstalls.
+        if (now - _lastReinstallTicks < HookReinstallMinIntervalMs) return;
+        _lastReinstallTicks = now;
+        Interlocked.Increment(ref _hookReinstallCount);
+        RemoveHooks();
+        InstallHooks("reinstalled after missed input");
+    }
+
+    /// True when the system recorded input more than <paramref name="graceMs"/> after the last hook callback.
+    /// Both values are GetTickCount-style millisecond counters; the comparison is wraparound-safe.
+    public static bool HooksLookSilent(uint lastInputTick, uint lastHookTick, int graceMs)
+        => unchecked((int)(lastInputTick - lastHookTick)) > graceMs;
 
     /// <summary>
     /// Reads live physical hardware modifier state directly from Win32 (cannot drift or get stuck).
@@ -217,6 +287,7 @@ public sealed class EventMonitorEngine : IDisposable
     private unsafe IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
         if (nCode < 0) return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+        _lastHookEventTick = Environment.TickCount;
 
         KBDLLHOOKSTRUCT info = *(KBDLLHOOKSTRUCT*)lParam;
         if ((info.flags & LLKHF_INJECTED) != 0)
@@ -383,6 +454,7 @@ public sealed class EventMonitorEngine : IDisposable
     {
         if (nCode >= 0)
         {
+            _lastHookEventTick = Environment.TickCount;
             int msg = wParam.ToInt32();
             // Zero-allocation fast-path: skip WM_MOUSEMOVE immediately (critical for 8000 Hz mice!)
             if (msg is WM_LBUTTONDOWN or WM_RBUTTONDOWN)
@@ -631,6 +703,20 @@ public sealed class EventMonitorEngine : IDisposable
 
     [DllImport("kernel32.dll")]
     private static extern uint GetCurrentThreadId();
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+    [DllImport("user32.dll")]
+    private static extern UIntPtr SetTimer(IntPtr hWnd, UIntPtr nIDEvent, uint uElapse, IntPtr lpTimerFunc);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool KillTimer(IntPtr hWnd, UIntPtr uIDEvent);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr GetModuleHandleW(string? lpModuleName);

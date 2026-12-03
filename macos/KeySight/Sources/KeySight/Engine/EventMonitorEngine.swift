@@ -76,6 +76,7 @@ public final class EventMonitorEngine {
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var accessibilityPollTimer: Timer?
+    private var isStarted = false
     public private(set) var isEventTapActive: Bool = false
 
     // State machine for strict Left-⌘ / Left-⌥ hold detection
@@ -109,12 +110,14 @@ public final class EventMonitorEngine {
     }
 
     public func start() {
+        isStarted = true
         registerCarbonHotKeys()
         tryStartEventTap()
         startAccessibilityWatcher()
     }
 
     public func stop() {
+        isStarted = false
         unregisterCarbonHotKeys()
         stopEventTap()
         accessibilityPollTimer?.invalidate()
@@ -205,8 +208,13 @@ public final class EventMonitorEngine {
     // MARK: - 2. CGEventTap (Accessibility-Powered Superpowers)
 
     private func startAccessibilityWatcher() {
-        accessibilityPollTimer?.invalidate()
-        guard !isEventTapActive else { return }
+        guard !isEventTapActive else {
+            accessibilityPollTimer?.invalidate()
+            accessibilityPollTimer = nil
+            return
+        }
+        // Already polling: keep the running timer rather than restarting its interval.
+        guard accessibilityPollTimer == nil else { return }
         accessibilityPollTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
@@ -238,9 +246,36 @@ public final class EventMonitorEngine {
         .sorted()
     private var loggedInjectionRefusal = false
 
+    /// Called on a timer by the controller. Tears down a tap that can no longer deliver events (Accessibility
+    /// revoked, or the system disabled it and it would not re-enable) and re-arms the trust poll, so the tap
+    /// is recreated as soon as it can be instead of only after an app restart.
+    public func verifyEventTap() {
+        guard isStarted else { return }
+        guard let tap = eventTap else {
+            if !isEventTapActive { startAccessibilityWatcher() }
+            return
+        }
+        if !AXIsProcessTrusted() {
+            stopEventTap()
+            startAccessibilityWatcher()
+            return
+        }
+        if !CGEvent.tapIsEnabled(tap: tap) {
+            CGEvent.tapEnable(tap: tap, enable: true)
+            if !CGEvent.tapIsEnabled(tap: tap) {
+                stopEventTap()
+                tryStartEventTap()
+            }
+        }
+    }
+
     public func tryStartEventTap() {
         guard AXIsProcessTrusted() else {
+            // A tap created while trusted stops delivering events once trust is revoked: drop it so the next
+            // start creates a fresh one, and keep polling for trust to come back.
+            if eventTap != nil { stopEventTap() }
             isEventTapActive = false
+            if isStarted { startAccessibilityWatcher() }
             return
         }
         guard Self.injectedLibraryVariables.isEmpty else {
@@ -251,9 +286,12 @@ public final class EventMonitorEngine {
             isEventTapActive = false
             return
         }
-        if eventTap != nil {
-            isEventTapActive = true
-            return
+        if let existing = eventTap {
+            if CGEvent.tapIsEnabled(tap: existing) {
+                isEventTapActive = true
+                return
+            }
+            stopEventTap()
         }
 
         let wantActiveFilter = isTrainerCapturing || holdState.isActive
@@ -297,6 +335,7 @@ public final class EventMonitorEngine {
             userInfo: selfPtr
         ) else {
             isEventTapActive = false
+            if isStarted { startAccessibilityWatcher() }
             return
         }
 

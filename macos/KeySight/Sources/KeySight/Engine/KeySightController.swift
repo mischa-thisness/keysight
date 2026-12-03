@@ -1427,6 +1427,10 @@ public final class KeySightController: ObservableObject {
                     }
                     self.writeLiveStatusSnapshot()
                 }
+                // Drops a tap that lost Accessibility or was disabled, and re-arms the trust poll.
+                let wasActive = self.eventEngine.isEventTapActive
+                self.eventEngine.verifyEventTap()
+                if wasActive != self.eventEngine.isEventTapActive { self.writeLiveStatusSnapshot() }
             }
         }
         // No periodic catalog rebuild: ConfigFileWatcher re-arms after atomic saves, picks up files and folders

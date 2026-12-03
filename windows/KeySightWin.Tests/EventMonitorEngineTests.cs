@@ -24,6 +24,25 @@ public class EventMonitorEngineTests
     }
 
     [Fact]
+    public void HookWatchdog_FlagsOnlyInputTheHooksNeverSaw()
+    {
+        // Input before or shortly after the last callback: hooks are alive.
+        Assert.False(EventMonitorEngine.HooksLookSilent(lastInputTick: 1_000, lastHookTick: 2_000, graceMs: 3_000));
+        Assert.False(EventMonitorEngine.HooksLookSilent(lastInputTick: 4_000, lastHookTick: 2_000, graceMs: 3_000));
+        // Input well after the last callback: the hooks were removed.
+        Assert.True(EventMonitorEngine.HooksLookSilent(lastInputTick: 9_000, lastHookTick: 2_000, graceMs: 3_000));
+        // GetTickCount wraps after ~49.7 days; the comparison must survive the wrap.
+        Assert.True(EventMonitorEngine.HooksLookSilent(lastInputTick: 5_000, lastHookTick: uint.MaxValue - 1_000, graceMs: 3_000));
+        Assert.False(EventMonitorEngine.HooksLookSilent(lastInputTick: 500, lastHookTick: uint.MaxValue - 1_000, graceMs: 3_000));
+    }
+
+    [Fact]
+    public void IsRunning_IsFalseUntilHooksAreInstalled()
+    {
+        Assert.False(new EventMonitorEngine().IsRunning);
+    }
+
+    [Fact]
     public void AltGr_PreCheckNeedsRightAltWithCtrlAndAltAndNoWin()
     {
         var ctrlAlt = KeyModifiers.Control | KeyModifiers.Alt;
