@@ -1554,7 +1554,9 @@ public final class KeySightController: ObservableObject {
         return alert.runModal() == .alertSecondButtonReturn
     }
 
-    public func handleURL(_ url: URL, source: URLCommandSource = .cli) {
+    /// `source` has no default: every caller must say where the command came from, so a new entry point can
+    /// never get the CLI's full trust by accident.
+    public func handleURL(_ url: URL, source: URLCommandSource) {
         guard url.scheme == "keysight" else { return }
         let host = (url.host ?? "").lowercased()
         guard Self.isURLCommandAllowed(host: host, source: source) else {
