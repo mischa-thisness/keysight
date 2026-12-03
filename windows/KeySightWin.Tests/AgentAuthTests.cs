@@ -250,5 +250,47 @@ public class SharedConfigTests
         using var cfg = new TempConfigDir();
         File.WriteAllText(KeySightSharedConfig.CustomShortcutsPath, "{ not json");
         Assert.Empty(KeySightSharedConfig.LoadCustomShortcuts());
+        Assert.False(KeySightSharedConfig.CustomShortcutsFileIsReadable());
+        // Single-item UI writes leave a file they cannot parse alone instead of replacing it.
+        var item = new KeySightWin.Models.ShortcutItem { Id = "custom.x", Title = "X", Tokens = new List<string> { "Ctrl", "X" }, IsCustom = true };
+        Assert.False(KeySightSharedConfig.UpsertSharedCustomShortcut(item, new[] { item }));
+        Assert.False(KeySightSharedConfig.DeleteSharedCustomShortcut("custom.x", Array.Empty<KeySightWin.Models.ShortcutItem>()));
+        Assert.Equal("{ not json", File.ReadAllText(KeySightSharedConfig.CustomShortcutsPath));
+    }
+
+    private static KeySightWin.Models.ShortcutItem Custom(string id) => new()
+    {
+        Id = id, AppId = "layer.custom", AppName = "Custom", Title = id,
+        Tokens = new List<string> { "Ctrl", "Alt", "9" }, IsCustom = true
+    };
+
+    [Fact]
+    public void CustomShortcuts_UiEditsReachTheSharedFileAndDeletionsStick()
+    {
+        using var cfg = new TempConfigDir();
+        // No file yet: the first UI add writes the app's whole list.
+        Assert.True(KeySightSharedConfig.UpsertSharedCustomShortcut(Custom("custom.b"), new[] { Custom("custom.a"), Custom("custom.b") }));
+        Assert.Equal(new[] { "custom.a", "custom.b" }, KeySightSharedConfig.LoadCustomShortcuts().Select(c => c.Id));
+
+        // Another writer adds an entry; a UI edit of a different entry keeps it.
+        var other = Custom("custom.agent");
+        KeySightSharedConfig.SaveCustomShortcuts(KeySightSharedConfig.LoadCustomShortcuts().Append(other));
+        var edited = Custom("custom.a");
+        edited.Title = "Edited";
+        Assert.True(KeySightSharedConfig.UpsertSharedCustomShortcut(edited, new[] { edited }));
+        var loaded = KeySightSharedConfig.LoadCustomShortcuts();
+        Assert.Equal(new[] { "custom.a", "custom.b", "custom.agent" }, loaded.Select(c => c.Id));
+        Assert.Equal("Edited", loaded[0].Title);
+
+        // A UI delete removes the entry and records a tombstone that later full saves keep.
+        Assert.True(KeySightSharedConfig.DeleteSharedCustomShortcut("custom.B", loaded));
+        Assert.DoesNotContain(KeySightSharedConfig.LoadCustomShortcuts(), c => c.Id == "custom.b");
+        Assert.Contains("custom.b", KeySightSharedConfig.LoadCustomShortcutTombstones());
+        KeySightSharedConfig.SaveCustomShortcuts(KeySightSharedConfig.LoadCustomShortcuts());
+        Assert.Contains("custom.b", KeySightSharedConfig.LoadCustomShortcutTombstones());
+
+        // Re-creating the id clears its tombstone.
+        Assert.True(KeySightSharedConfig.UpsertSharedCustomShortcut(Custom("custom.b"), Array.Empty<KeySightWin.Models.ShortcutItem>()));
+        Assert.DoesNotContain("custom.b", KeySightSharedConfig.LoadCustomShortcutTombstones());
     }
 }

@@ -7,6 +7,7 @@ using System.Windows;
 using System.Windows.Threading;
 using KeySightWin.Catalog;
 using KeySightWin.Models;
+using KeySightWin.Services;
 
 namespace KeySightWin.Engine;
 
@@ -856,7 +857,11 @@ public sealed class KeySightController : IDisposable
             if (item.IsCustom)
             {
                 var found = State.CustomShortcuts.FirstOrDefault(c => c.Id == item.Id);
-                if (found != null) found.Tokens = new List<string>(tokens);
+                if (found != null)
+                {
+                    found.Tokens = new List<string>(tokens);
+                    KeySightSharedConfig.UpsertSharedCustomShortcut(found, State.CustomShortcuts);
+                }
             }
             else
             {
@@ -883,6 +888,7 @@ public sealed class KeySightController : IDisposable
         found.Description = string.IsNullOrWhiteSpace(description) ? "Custom user shortcut." : description;
         found.Tokens = new List<string>(tokens);
         found.IsGlobal = isGlobal;
+        KeySightSharedConfig.UpsertSharedCustomShortcut(found, State.CustomShortcuts);
         RebuildCatalog();
         SaveState();
         NotifyChanged();
@@ -900,7 +906,7 @@ public sealed class KeySightController : IDisposable
 
     public void AddCustomShortcut(string appId, string appName, string category, string title, string description, List<string> tokens, bool isGlobal)
     {
-        State.CustomShortcuts.Add(new ShortcutItem
+        var item = new ShortcutItem
         {
             Id = $"custom.{Guid.NewGuid().ToString("N")[..8]}",
             AppId = appId,
@@ -914,7 +920,9 @@ public sealed class KeySightController : IDisposable
             IsGlobal = isGlobal,
             IsCustom = true,
             Keywords = new() { title.ToLowerInvariant(), appName.ToLowerInvariant(), "custom" }
-        });
+        };
+        State.CustomShortcuts.Add(item);
+        KeySightSharedConfig.UpsertSharedCustomShortcut(item, State.CustomShortcuts);
         RebuildCatalog();
         SaveState();
         NotifyChanged();
@@ -923,6 +931,8 @@ public sealed class KeySightController : IDisposable
     public void DeleteCustomShortcut(string id)
     {
         State.CustomShortcuts.RemoveAll(c => c.Id == id);
+        // custom_shortcuts.json is what keysight_reload and the next launch read; keep it in step with the UI.
+        KeySightSharedConfig.DeleteSharedCustomShortcut(id, State.CustomShortcuts);
         State.PinnedIds.Remove(id);
         State.MasteredIds.Remove(id);
         State.Cards.Remove(id);

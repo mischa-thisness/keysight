@@ -809,6 +809,7 @@ public final class KeySightController: ObservableObject {
         if item.isCustom {
             if let idx = state.customShortcuts.firstIndex(where: { $0.id == item.id }) {
                 state.customShortcuts[idx].tokens = tokens
+                KeySightSharedConfig.upsertSharedCustomShortcut(state.customShortcuts[idx], allItems: state.customShortcuts)
             }
         } else {
             state.overrides[item.id] = tokens
@@ -830,6 +831,7 @@ public final class KeySightController: ObservableObject {
         state.customShortcuts[idx].description = description.isEmpty ? "Custom user shortcut." : description
         state.customShortcuts[idx].tokens = tokens
         state.customShortcuts[idx].isGlobal = isGlobal
+        KeySightSharedConfig.upsertSharedCustomShortcut(state.customShortcuts[idx], allItems: state.customShortcuts)
         rebuildCatalog()
         saveState()
     }
@@ -859,12 +861,15 @@ public final class KeySightController: ObservableObject {
             isCustom: true
         )
         state.customShortcuts.append(item)
+        KeySightSharedConfig.upsertSharedCustomShortcut(item, allItems: state.customShortcuts)
         rebuildCatalog()
         saveState()
     }
 
     public func deleteCustomShortcut(_ id: String) {
         state.customShortcuts.removeAll { $0.id == id }
+        // custom_shortcuts.json is what keysight_reload and the next launch read; keep it in step with the UI.
+        KeySightSharedConfig.deleteSharedCustomShortcut(id, allItems: state.customShortcuts)
         state.pinnedIDs.removeAll { $0 == id }
         state.masteredIDs.removeAll { $0 == id }
         state.cards.removeValue(forKey: id)

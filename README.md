@@ -258,7 +258,7 @@ Both desktop apps and `mcp/keysight_mcp.py` share a clean, portable configuratio
   - All `agent_*` keys are user-only: `keysight_config(action="set")` rejects them, so an agent cannot switch on its own permissions. `keystroke_echo_only_known_shortcuts` is user-only too, because `false` echoes every unmapped chord on screen. Change them by editing `config.json`.
   - If `config.json` cannot be parsed after a hand edit, the agent API, remote access and hardware flashing are treated as off (fail closed), the error is logged and reported as `config_unreadable`, and KeySight never overwrites the file; fix the JSON to restore your settings.
 - `agent_token` — Per-install random API token (owner-only file, created on first run). Every HTTP request must send it as `Authorization: Bearer <token>`; delete the file to rotate it, then re-run the config printer.
-- `custom_shortcuts.json` — Portable custom user shortcuts synced automatically with both desktop apps.
+- `custom_shortcuts.json` — Portable custom user shortcuts. Both desktop apps write every add, edit and delete made in their UI to this file, and `keysight_reload` and the next launch read it back. Deleted ids are kept in its `deleted_ids` list so a stale copy cannot bring them back.
 - `trainer_stats.json` — Portable SM-2 spaced-repetition mastery & review deck state.
 - `keychron_profiles.json` — Saved Keychron Q12 HE / QMK/VIA layer & rotary encoder studio profiles.
 

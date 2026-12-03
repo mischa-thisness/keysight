@@ -372,15 +372,53 @@ public static class KeySightSharedConfig
         return copy;
     }
 
+    /// <summary>Most deleted ids custom_shortcuts.json remembers in <c>deleted_ids</c> (the oldest are dropped first).</summary>
+    public const int MaxCustomShortcutTombstones = 500;
+
+    /// <summary>
+    /// The entries and <c>deleted_ids</c> of custom_shortcuts.json. Entries is null when the file is missing or
+    /// does not hold a shortcut list. Call with FileLock held.
+    /// </summary>
+    private static (JsonArray? Entries, List<string> Deleted) ReadCustomShortcutsFileLocked()
+    {
+        var deleted = new List<string>();
+        try
+        {
+            if (!File.Exists(CustomShortcutsPath)) return (null, deleted);
+            var parsed = JsonNode.Parse(File.ReadAllText(CustomShortcutsPath));
+            if (parsed is JsonArray a) return (a, deleted);
+            if (parsed is JsonObject o && o["shortcuts"] is JsonArray arr)
+            {
+                if (o["deleted_ids"] is JsonArray da)
+                    foreach (var n in da)
+                        if (n is JsonValue v && v.TryGetValue<string>(out var id) && !string.IsNullOrWhiteSpace(id)) deleted.Add(id);
+                return (arr, deleted);
+            }
+        }
+        catch { }
+        return (null, deleted);
+    }
+
+    /// <summary>True when custom_shortcuts.json exists and holds a shortcut list (possibly an empty one).</summary>
+    public static bool CustomShortcutsFileIsReadable()
+    {
+        lock (FileLock) return ReadCustomShortcutsFileLocked().Entries != null;
+    }
+
+    /// <summary>Lower-cased ids deleted from custom_shortcuts.json. A stale copy (state.json, another app) must not bring these back.</summary>
+    public static HashSet<string> LoadCustomShortcutTombstones()
+    {
+        lock (FileLock)
+            return new HashSet<string>(ReadCustomShortcutsFileLocked().Deleted.Select(d => d.ToLowerInvariant()), StringComparer.Ordinal);
+    }
+
     public static List<ShortcutItem> LoadCustomShortcuts()
     {
         lock (FileLock)
         {
             try
             {
-                if (!File.Exists(CustomShortcutsPath)) return new();
-                var parsed = JsonNode.Parse(File.ReadAllText(CustomShortcutsPath));
-                var arr = parsed as JsonArray ?? (parsed as JsonObject)?["shortcuts"] as JsonArray;
+                var arr = ReadCustomShortcutsFileLocked().Entries;
                 if (arr == null) return new();
                 var list = new List<ShortcutItem>();
                 foreach (var n in arr)
@@ -433,44 +471,116 @@ public static class KeySightSharedConfig
         }
     }
 
-    public static void SaveCustomShortcuts(IEnumerable<ShortcutItem> items)
+    private static JsonObject CustomShortcutEntry(ShortcutItem it, string iso)
     {
+        var toks = new JsonArray();
+        foreach (var t in it.Tokens) toks.Add(t);
+        var kws = new JsonArray();
+        foreach (var k in it.Keywords) kws.Add(k);
+        return new JsonObject
+        {
+            ["id"] = it.Id,
+            ["app_id"] = it.AppId,
+            ["app_name"] = it.AppName,
+            ["category"] = it.Category,
+            ["title"] = it.Title,
+            ["description"] = it.Description,
+            ["tokens"] = toks,
+            ["key_string"] = it.KeyString,
+            ["is_global"] = it.IsGlobal,
+            ["keywords"] = kws,
+            ["updated_utc"] = iso
+        };
+    }
+
+    private static string? EntryId(JsonNode? n) =>
+        n is JsonObject o && o["id"] is JsonValue v && v.TryGetValue<string>(out var id) ? id : null;
+
+    /// <summary>
+    /// Writes custom_shortcuts.json. <paramref name="deleted"/> becomes <c>deleted_ids</c>, minus any id that is
+    /// live again. Returns false when the write fails. Call with FileLock held.
+    /// </summary>
+    private static bool WriteCustomShortcutsLocked(IEnumerable<JsonNode> entries, IEnumerable<string> deleted, string iso)
+    {
+        try
+        {
+            var arr = new JsonArray();
+            var live = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var e in entries)
+            {
+                if (EntryId(e) is string id) live.Add(id.ToLowerInvariant());
+                arr.Add(e.Parent == null ? e : e.DeepClone());
+            }
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var tombstones = deleted.Select(d => d.ToLowerInvariant()).Where(d => !live.Contains(d) && seen.Add(d)).ToList();
+            if (tombstones.Count > MaxCustomShortcutTombstones) tombstones = tombstones.Skip(tombstones.Count - MaxCustomShortcutTombstones).ToList();
+            var tomb = new JsonArray();
+            foreach (var t in tombstones) tomb.Add(t);
+            var root = new JsonObject
+            {
+                ["schema_version"] = 1,
+                ["updated_utc"] = iso,
+                ["shortcuts"] = arr,
+                ["deleted_ids"] = tomb
+            };
+            SafeFile.WriteAllTextAtomic(CustomShortcutsPath, root.ToJsonString(PrettyOpts) + Environment.NewLine, new UTF8Encoding(false));
+            return true;
+        }
+        catch { return false; }
+    }
+
+    /// <summary>Replaces the whole list. Existing <c>deleted_ids</c> are kept and <paramref name="deletedIds"/> are added to them.</summary>
+    public static bool SaveCustomShortcuts(IEnumerable<ShortcutItem> items, IEnumerable<string>? deletedIds = null)
+    {
+        string iso = DateTime.UtcNow.ToString("O");
         lock (FileLock)
         {
-            try
+            var old = ReadCustomShortcutsFileLocked();
+            return WriteCustomShortcutsLocked(items.Select(it => (JsonNode)CustomShortcutEntry(it, iso)).ToList(),
+                old.Deleted.Concat(deletedIds ?? Enumerable.Empty<string>()), iso);
+        }
+    }
+
+    /// <summary>
+    /// Adds or replaces one entry (by id, case-insensitive) and leaves the other entries on disk as they are.
+    /// Without a file, <paramref name="allItems"/> (the app's whole list) is written; a file that cannot be parsed is left alone.
+    /// </summary>
+    public static bool UpsertSharedCustomShortcut(ShortcutItem item, IEnumerable<ShortcutItem> allItems)
+    {
+        string iso = DateTime.UtcNow.ToString("O");
+        lock (FileLock)
+        {
+            var old = ReadCustomShortcutsFileLocked();
+            if (old.Entries == null)
             {
-                Directory.CreateDirectory(ConfigDir);
-                var arr = new JsonArray();
-                foreach (var it in items)
-                {
-                    var toks = new JsonArray();
-                    foreach (var t in it.Tokens) toks.Add(t);
-                    var kws = new JsonArray();
-                    foreach (var k in it.Keywords) kws.Add(k);
-                    arr.Add(new JsonObject
-                    {
-                        ["id"] = it.Id,
-                        ["app_id"] = it.AppId,
-                        ["app_name"] = it.AppName,
-                        ["category"] = it.Category,
-                        ["title"] = it.Title,
-                        ["description"] = it.Description,
-                        ["tokens"] = toks,
-                        ["key_string"] = it.KeyString,
-                        ["is_global"] = it.IsGlobal,
-                        ["keywords"] = kws,
-                        ["updated_utc"] = DateTime.UtcNow.ToString("O")
-                    });
-                }
-                var root = new JsonObject
-                {
-                    ["schema_version"] = 1,
-                    ["updated_utc"] = DateTime.UtcNow.ToString("O"),
-                    ["shortcuts"] = arr
-                };
-                SafeFile.WriteAllTextAtomic(CustomShortcutsPath, root.ToJsonString(PrettyOpts) + Environment.NewLine, new UTF8Encoding(false));
+                if (File.Exists(CustomShortcutsPath)) return false;
+                return WriteCustomShortcutsLocked(allItems.Select(it => (JsonNode)CustomShortcutEntry(it, iso)).ToList(), Array.Empty<string>(), iso);
             }
-            catch { }
+            var entries = old.Entries.Where(n => n != null).Select(n => n!).ToList();
+            int idx = entries.FindIndex(n => string.Equals(EntryId(n), item.Id, StringComparison.OrdinalIgnoreCase));
+            var entry = CustomShortcutEntry(item, iso);
+            if (idx >= 0) entries[idx] = entry; else entries.Add(entry);
+            return WriteCustomShortcutsLocked(entries, old.Deleted, iso);
+        }
+    }
+
+    /// <summary>
+    /// Removes one entry and records its id in <c>deleted_ids</c>, so no stale copy re-adds it. Without a file,
+    /// <paramref name="allItems"/> (the app's whole list, already without the id) is written; a file that cannot be parsed is left alone.
+    /// </summary>
+    public static bool DeleteSharedCustomShortcut(string id, IEnumerable<ShortcutItem> allItems)
+    {
+        string iso = DateTime.UtcNow.ToString("O");
+        lock (FileLock)
+        {
+            var old = ReadCustomShortcutsFileLocked();
+            if (old.Entries == null)
+            {
+                if (File.Exists(CustomShortcutsPath)) return false;
+                return WriteCustomShortcutsLocked(allItems.Select(it => (JsonNode)CustomShortcutEntry(it, iso)).ToList(), new[] { id }, iso);
+            }
+            var entries = old.Entries.Where(n => n != null && !string.Equals(EntryId(n), id, StringComparison.OrdinalIgnoreCase)).Select(n => n!).ToList();
+            return WriteCustomShortcutsLocked(entries, old.Deleted.Append(id), iso);
         }
     }
 
@@ -655,27 +765,34 @@ public sealed class KeySightAgentServer : IDisposable
         if (_ctrl == null) return;
         try
         {
-            // Merge any custom shortcuts created via CLI/MCP into live state without duplicating
+            // Bring state.json and custom_shortcuts.json into agreement at launch: ids deleted elsewhere
+            // (deleted_ids) leave state.json, entries only in the file are added, and the merged list is written
+            // back so entries only state.json had (from builds that did not write the file on UI edits) are kept.
+            // While the app runs, every UI and agent change writes the file, and keysight_reload takes it as it is.
             var sharedCustom = KeySightSharedConfig.LoadCustomShortcuts();
-            bool added = false;
+            var tombstones = KeySightSharedConfig.LoadCustomShortcutTombstones();
+            // A file that exists but cannot be parsed is left for the user to fix, never overwritten here.
+            bool fileReadable = KeySightSharedConfig.CustomShortcutsFileIsReadable();
+            bool fileMissing = !File.Exists(KeySightSharedConfig.CustomShortcutsPath);
+            bool changed = _ctrl.State.CustomShortcuts.RemoveAll(c => tombstones.Contains(c.Id.ToLowerInvariant())) > 0;
             var existingIds = new HashSet<string>(_ctrl.State.CustomShortcuts.Select(c => c.Id), StringComparer.OrdinalIgnoreCase);
             foreach (var sc in sharedCustom)
             {
                 if (existingIds.Add(sc.Id))
                 {
                     _ctrl.State.CustomShortcuts.Add(sc);
-                    added = true;
+                    changed = true;
                 }
             }
-            if (added)
+            if (changed)
             {
                 _ctrl.RebuildCatalog();
                 _ctrl.SaveState();
             }
-            else if (_ctrl.State.CustomShortcuts.Count > 0 && !File.Exists(KeySightSharedConfig.CustomShortcutsPath))
-            {
+            var stateIds = new HashSet<string>(_ctrl.State.CustomShortcuts.Select(c => c.Id.ToLowerInvariant()), StringComparer.Ordinal);
+            var fileIds = new HashSet<string>(sharedCustom.Select(c => c.Id.ToLowerInvariant()), StringComparer.Ordinal);
+            if (!stateIds.SetEquals(fileIds) && (fileReadable || fileMissing))
                 KeySightSharedConfig.SaveCustomShortcuts(_ctrl.State.CustomShortcuts);
-            }
         }
         catch { }
     }
@@ -2163,9 +2280,10 @@ public sealed class KeySightAgentServer : IDisposable
             return KeySightSharedConfig.LoadCustomShortcuts();
         }
 
-        async Task PersistListAsync(List<ShortcutItem> updated)
+        async Task PersistListAsync(List<ShortcutItem> updated, IEnumerable<string>? deletedIds = null)
         {
-            KeySightSharedConfig.SaveCustomShortcuts(updated);
+            // Deleted ids go into deleted_ids, so the next launch does not re-add them from a stale state.json.
+            KeySightSharedConfig.SaveCustomShortcuts(updated, deletedIds);
             if (_ctrl != null)
             {
                 await RunOnUiAsync(() =>
@@ -2251,10 +2369,11 @@ public sealed class KeySightAgentServer : IDisposable
                 if (string.IsNullOrEmpty(id))
                     return (false, new { ok = false, error = "missing_id", hint = "Provide custom shortcut 'id' to delete." });
                 var list = GetList();
-                int removed = list.RemoveAll(x => x.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
-                if (removed == 0)
+                var removedIds = list.Where(x => x.Id.Equals(id, StringComparison.OrdinalIgnoreCase)).Select(x => x.Id).ToList();
+                if (removedIds.Count == 0)
                     return (false, new { ok = false, error = "not_found", id });
-                await PersistListAsync(list).ConfigureAwait(false);
+                list.RemoveAll(x => x.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
+                await PersistListAsync(list, removedIds).ConfigureAwait(false);
                 BroadcastSseEvent("custom_shortcuts", JsonSerializer.Serialize(new { action = "delete", id, count = list.Count }, CompactJson));
                 return (true, new { ok = true, deleted = id, remaining_custom = list.Count });
             }
@@ -2264,6 +2383,8 @@ public sealed class KeySightAgentServer : IDisposable
                 if (args["shortcuts"] is not JsonArray arr)
                     return (false, new { ok = false, error = "missing_shortcuts_array", hint = "Provide 'shortcuts' array to import." });
                 bool merge = GetBool(args, "merge", true);
+                // A replacing import (merge: false) deletes the old entries; record them so they stay deleted.
+                var replacedIds = merge ? new List<string>() : GetList().Select(x => x.Id).ToList();
                 var list = merge ? GetList() : new List<ShortcutItem>();
                 int imported = 0;
                 foreach (var n in arr)
@@ -2294,7 +2415,7 @@ public sealed class KeySightAgentServer : IDisposable
                     if (idx < 0) list.Add(item); else list[idx] = item;
                     imported++;
                 }
-                await PersistListAsync(list).ConfigureAwait(false);
+                await PersistListAsync(list, replacedIds).ConfigureAwait(false);
                 return (true, new { ok = true, imported, total_custom = list.Count, merge });
             }
 
@@ -3016,8 +3137,13 @@ public sealed class KeySightAgentServer : IDisposable
             await _ctrl.ReloadLiveConfigAsync(includeWin32Probes: ClaimProbeRefresh()).ConfigureAwait(false); // off the UI thread
             var res = await RunOnUiAsync(() =>
             {
-                var sharedCustom = KeySightSharedConfig.LoadCustomShortcuts();
-                if (sharedCustom.Count > 0) _ctrl.State.CustomShortcuts = sharedCustom;
+                // custom_shortcuts.json is kept current by every UI and agent change, so it is taken as it is
+                // (an empty list included). Without a readable file, the in-app list stays.
+                if (KeySightSharedConfig.CustomShortcutsFileIsReadable())
+                {
+                    _ctrl.State.CustomShortcuts = KeySightSharedConfig.LoadCustomShortcuts();
+                    _ctrl.SaveState();
+                }
                 _ctrl.RebuildCatalog();
                 _ctrl.RefreshRunningApps();
                 if (includeLiveMenus) _ctrl.RefreshLiveMenusForActiveApp(force: true);

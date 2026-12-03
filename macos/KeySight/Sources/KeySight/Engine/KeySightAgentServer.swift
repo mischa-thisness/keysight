@@ -306,15 +306,40 @@ public enum KeySightSharedConfig {
         return copy
     }
 
+    /// Most deleted ids custom_shortcuts.json remembers in `deleted_ids` (the oldest are dropped first).
+    public static let maxCustomShortcutTombstones = 500
+
+    /// The raw entries and `deleted_ids` of custom_shortcuts.json; `readable` is false when the file is missing
+    /// or does not hold a shortcut list. Call with fileLock held.
+    private static func readCustomShortcutsFileLocked() -> (entries: [[String: Any]], deleted: [String], readable: Bool) {
+        guard let data = try? Data(contentsOf: customShortcutsURL),
+              let obj = try? JSONSerialization.jsonObject(with: data) else { return ([], [], false) }
+        if let a = obj as? [[String: Any]] { return (a, [], true) }
+        if let d = obj as? [String: Any], let a = d["shortcuts"] as? [[String: Any]] {
+            return (a, (d["deleted_ids"] as? [String]) ?? [], true)
+        }
+        return ([], [], false)
+    }
+
+    /// True when custom_shortcuts.json exists and holds a shortcut list (possibly an empty one).
+    public static func customShortcutsFileIsReadable() -> Bool {
+        fileLock.lock()
+        defer { fileLock.unlock() }
+        return readCustomShortcutsFileLocked().readable
+    }
+
+    /// Lower-cased ids deleted from custom_shortcuts.json. A stale copy (state.json, another app) must not
+    /// bring these back.
+    public static func loadCustomShortcutTombstones() -> Set<String> {
+        fileLock.lock()
+        defer { fileLock.unlock() }
+        return Set(readCustomShortcutsFileLocked().deleted.map { $0.lowercased() })
+    }
+
     public static func loadCustomShortcuts() -> [ShortcutItem] {
         fileLock.lock()
-        let rawData = try? Data(contentsOf: customShortcutsURL)
+        let arr = readCustomShortcutsFileLocked().entries
         fileLock.unlock()
-        guard let data = rawData, let obj = try? JSONSerialization.jsonObject(with: data) else { return [] }
-        let arr: [[String: Any]]
-        if let a = obj as? [[String: Any]] { arr = a }
-        else if let d = obj as? [String: Any], let a = d["shortcuts"] as? [[String: Any]] { arr = a }
-        else { return [] }
 
         return arr.compactMap { dict in
             guard let title = dict["title"] as? String, !title.isEmpty else { return nil }
@@ -342,24 +367,81 @@ public enum KeySightSharedConfig {
         }
     }
 
-    public static func saveCustomShortcuts(_ items: [ShortcutItem]) {
-        let iso = ISO8601DateFormatter().string(from: Date())
-        let arr: [[String: Any]] = items.map { it in
-            [
-                "id": it.id,
-                "app_id": it.appID,
-                "app_name": it.appName,
-                "category": it.category,
-                "title": it.title,
-                "description": it.description,
-                "tokens": it.tokens,
-                "key_string": it.keyString,
-                "is_global": it.isGlobal,
-                "keywords": it.keywords,
-                "updated_utc": iso
-            ]
+    private static func customShortcutEntry(_ it: ShortcutItem, iso: String) -> [String: Any] {
+        [
+            "id": it.id,
+            "app_id": it.appID,
+            "app_name": it.appName,
+            "category": it.category,
+            "title": it.title,
+            "description": it.description,
+            "tokens": it.tokens,
+            "key_string": it.keyString,
+            "is_global": it.isGlobal,
+            "keywords": it.keywords,
+            "updated_utc": iso
+        ]
+    }
+
+    /// Writes custom_shortcuts.json. `deleted` becomes `deleted_ids`, minus any id that is live again. Call with fileLock held.
+    @discardableResult
+    private static func writeCustomShortcutsLocked(_ entries: [[String: Any]], deleted: [String], iso: String) -> Bool {
+        let live = Set(entries.compactMap { ($0["id"] as? String)?.lowercased() })
+        var seen = Set<String>()
+        var tombstones: [String] = []
+        for id in deleted.map({ $0.lowercased() }) where !live.contains(id) && seen.insert(id).inserted {
+            tombstones.append(id)
         }
-        saveJSONObject(["schema_version": 1, "updated_utc": iso, "shortcuts": arr], to: customShortcutsURL)
+        if tombstones.count > maxCustomShortcutTombstones { tombstones = Array(tombstones.suffix(maxCustomShortcutTombstones)) }
+        return writeJSONObjectLocked(["schema_version": 1, "updated_utc": iso, "shortcuts": entries, "deleted_ids": tombstones], to: customShortcutsURL)
+    }
+
+    /// Replaces the whole list. Existing `deleted_ids` are kept and `deletedIDs` are added to them.
+    @discardableResult
+    public static func saveCustomShortcuts(_ items: [ShortcutItem], deletedIDs: [String] = []) -> Bool {
+        let iso = ISO8601DateFormatter().string(from: Date())
+        fileLock.lock()
+        defer { fileLock.unlock() }
+        let old = readCustomShortcutsFileLocked()
+        return writeCustomShortcutsLocked(items.map { customShortcutEntry($0, iso: iso) }, deleted: old.deleted + deletedIDs, iso: iso)
+    }
+
+    /// Adds or replaces one entry (by id, case-insensitive) and leaves the other entries on disk as they are.
+    /// Without a file, `allItems` (the app's whole list) is written; a file that cannot be parsed is left alone.
+    @discardableResult
+    public static func upsertSharedCustomShortcut(_ item: ShortcutItem, allItems: [ShortcutItem]) -> Bool {
+        let iso = ISO8601DateFormatter().string(from: Date())
+        fileLock.lock()
+        defer { fileLock.unlock() }
+        let old = readCustomShortcutsFileLocked()
+        if !old.readable {
+            if FileManager.default.fileExists(atPath: customShortcutsURL.path) { return false }
+            return writeCustomShortcutsLocked(allItems.map { customShortcutEntry($0, iso: iso) }, deleted: [], iso: iso)
+        }
+        var entries = old.entries
+        let entry = customShortcutEntry(item, iso: iso)
+        if let i = entries.firstIndex(where: { ($0["id"] as? String)?.caseInsensitiveCompare(item.id) == .orderedSame }) {
+            entries[i] = entry
+        } else {
+            entries.append(entry)
+        }
+        return writeCustomShortcutsLocked(entries, deleted: old.deleted, iso: iso)
+    }
+
+    /// Removes one entry and records its id in `deleted_ids`, so no stale copy re-adds it. Without a file,
+    /// `allItems` (the app's whole list, already without `id`) is written; a file that cannot be parsed is left alone.
+    @discardableResult
+    public static func deleteSharedCustomShortcut(_ id: String, allItems: [ShortcutItem]) -> Bool {
+        let iso = ISO8601DateFormatter().string(from: Date())
+        fileLock.lock()
+        defer { fileLock.unlock() }
+        let old = readCustomShortcutsFileLocked()
+        if !old.readable {
+            if FileManager.default.fileExists(atPath: customShortcutsURL.path) { return false }
+            return writeCustomShortcutsLocked(allItems.map { customShortcutEntry($0, iso: iso) }, deleted: [id], iso: iso)
+        }
+        let entries = old.entries.filter { ($0["id"] as? String)?.caseInsensitiveCompare(id) != .orderedSame }
+        return writeCustomShortcutsLocked(entries, deleted: old.deleted + [id], iso: iso)
     }
 
     public static func saveTrainerStats(from state: PersistedState, sessionRight: Int, sessionTotal: Int, sessionStreak: Int) {
@@ -445,19 +527,32 @@ public final class KeySightAgentServer: @unchecked Sendable {
         syncSharedCustomShortcutsOnStartup()
     }
 
+    /// Brings state.json and custom_shortcuts.json into agreement at launch: ids deleted elsewhere (`deleted_ids`)
+    /// leave state.json, entries only in the file are added, and the merged list is written back so entries that
+    /// only state.json had (from builds that did not write the file on UI edits) are kept. While the app runs,
+    /// every UI and agent change writes the file, and keysight_reload takes the file as it is.
     private func syncSharedCustomShortcutsOnStartup() {
         let shared = KeySightSharedConfig.loadCustomShortcuts()
+        let tombstones = KeySightSharedConfig.loadCustomShortcutTombstones()
+        // A file that exists but cannot be parsed is left for the user to fix, never overwritten here.
+        let fileReadable = KeySightSharedConfig.customShortcutsFileIsReadable()
+        let fileMissing = !FileManager.default.fileExists(atPath: KeySightSharedConfig.customShortcutsURL.path)
         runOnMain { ctrl in
+            let before = ctrl.state.customShortcuts.count
+            ctrl.state.customShortcuts.removeAll { tombstones.contains($0.id.lowercased()) }
+            var changed = ctrl.state.customShortcuts.count != before
             let existing = Set(ctrl.state.customShortcuts.map { $0.id.lowercased() })
-            var added = false
             for sc in shared where !existing.contains(sc.id.lowercased()) {
                 ctrl.state.customShortcuts.append(sc)
-                added = true
+                changed = true
             }
-            if added {
+            if changed {
                 ctrl.rebuildCatalog()
                 ctrl.saveState()
-            } else if !ctrl.state.customShortcuts.isEmpty && !FileManager.default.fileExists(atPath: KeySightSharedConfig.customShortcutsURL.path) {
+            }
+            let stateIDs = Set(ctrl.state.customShortcuts.map { $0.id.lowercased() })
+            let fileIDs = Set(shared.map { $0.id.lowercased() })
+            if stateIDs != fileIDs && (fileReadable || fileMissing) {
                 KeySightSharedConfig.saveCustomShortcuts(ctrl.state.customShortcuts)
             }
         }
@@ -1631,8 +1726,9 @@ public final class KeySightAgentServer: @unchecked Sendable {
             guard !id.isEmpty else { return (false, ["ok": false, "error": "missing_id"]) }
             let result = runOnMain { ctrl -> (Bool, Int) in
                 let before = ctrl.state.customShortcuts.count
-                ctrl.deleteCustomShortcut(id)
-                KeySightSharedConfig.saveCustomShortcuts(ctrl.state.customShortcuts)
+                // Matches ids case-insensitively, like upsert; the controller also updates custom_shortcuts.json.
+                let matches = ctrl.state.customShortcuts.filter { $0.id.caseInsensitiveCompare(id) == .orderedSame }.map(\.id)
+                for match in matches { ctrl.deleteCustomShortcut(match) }
                 return (ctrl.state.customShortcuts.count < before, ctrl.state.customShortcuts.count)
             } ?? (false, 0)
             guard result.0 else { return (false, ["ok": false, "error": "not_found", "id": id]) }
@@ -1645,6 +1741,7 @@ public final class KeySightAgentServer: @unchecked Sendable {
             }
             let merge = (args["merge"] as? Bool) ?? true
             let res = runOnMain { ctrl -> (Int, Int) in
+                let previousIDs = ctrl.state.customShortcuts.map(\.id)
                 if !merge { ctrl.state.customShortcuts.removeAll() }
                 var count = 0
                 for dict in arr {
@@ -1670,7 +1767,8 @@ public final class KeySightAgentServer: @unchecked Sendable {
                 }
                 ctrl.rebuildCatalog()
                 ctrl.saveState()
-                KeySightSharedConfig.saveCustomShortcuts(ctrl.state.customShortcuts)
+                // A replacing import (merge: false) deletes the old entries; record them so they stay deleted.
+                KeySightSharedConfig.saveCustomShortcuts(ctrl.state.customShortcuts, deletedIDs: merge ? [] : previousIDs)
                 return (count, ctrl.state.customShortcuts.count)
             } ?? (0, 0)
             return (true, ["ok": true, "imported": res.0, "total_custom": res.1, "merge": merge])
@@ -2171,8 +2269,12 @@ public final class KeySightAgentServer: @unchecked Sendable {
         let includeLiveMenus = (args["include_live_menus"] as? Bool) ?? true
         let fresh = LiveConfigParser.shared.parseAll() // off the main thread
         guard let res = runOnMain({ ctrl -> [String: Any] in
-            let sharedCustom = KeySightSharedConfig.loadCustomShortcuts()
-            if !sharedCustom.isEmpty { ctrl.state.customShortcuts = sharedCustom }
+            // custom_shortcuts.json is kept current by every UI and agent change, so it is taken as it is
+            // (an empty list included). Without a readable file, the in-app list stays.
+            if KeySightSharedConfig.customShortcutsFileIsReadable() {
+                ctrl.state.customShortcuts = KeySightSharedConfig.loadCustomShortcuts()
+                ctrl.saveState()
+            }
             ctrl.applyLiveConfig(fresh)
             ctrl.refreshRunningApps()
             if includeKeychron { ctrl.refreshKeychronFirmware() }

@@ -166,6 +166,25 @@ class ToolTests(IsolatedConfigTestCase):
         self.assertTrue(ok)
         self.assertEqual(dl["remaining_custom"], 0)
 
+    def test_deleted_custom_shortcuts_are_recorded_as_tombstones(self) -> None:
+        for sid in ("custom.Keep", "custom.Gone"):
+            ok, _ = self.engine.execute_tool("keysight_custom_shortcuts", {"action": "upsert", "id": sid, "title": sid, "tokens": ["Ctrl", "K"]})
+            self.assertTrue(ok)
+        ok, _ = self.engine.execute_tool("keysight_custom_shortcuts", {"action": "delete", "id": "custom.Gone"})
+        self.assertTrue(ok)
+        raw = json.loads(self.store.custom_shortcuts_path.read_text(encoding="utf-8"))
+        self.assertEqual(raw["deleted_ids"], ["custom.gone"])
+        self.assertEqual([s["id"] for s in raw["shortcuts"]], ["custom.Keep"])
+        # Later writes keep the tombstone; re-creating the id removes it.
+        ok, _ = self.engine.execute_tool("keysight_custom_shortcuts", {"action": "upsert", "id": "custom.Other", "title": "Other", "tokens": ["Ctrl", "J"]})
+        self.assertEqual(self.store.load_custom_shortcut_tombstones(), ["custom.gone"])
+        ok, _ = self.engine.execute_tool("keysight_custom_shortcuts", {"action": "upsert", "id": "custom.GONE", "title": "Back", "tokens": ["Ctrl", "G"]})
+        self.assertEqual(self.store.load_custom_shortcut_tombstones(), [])
+        # A replacing import records every entry it drops.
+        ok, _ = self.engine.execute_tool("keysight_custom_shortcuts", {"action": "import", "merge": False, "shortcuts": [{"id": "custom.Keep", "title": "Keep", "tokens": ["Ctrl", "K"]}]})
+        self.assertTrue(ok)
+        self.assertEqual(sorted(self.store.load_custom_shortcut_tombstones()), ["custom.gone", "custom.other"])
+
     def test_trainer_sm2_loop(self) -> None:
         ok, nc = self.engine.execute_tool("keysight_trainer", {"action": "next_card"})
         self.assertTrue(ok)

@@ -46,7 +46,7 @@ import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 DEFAULT_PORT = 18430
 
@@ -399,6 +399,8 @@ AGENT_WRITABLE_CONFIG_KEYS = frozenset(k for k, v in CONFIG_SCHEMA["properties"]
 # their defaults, and load_config() reports the reason under CONFIG_ERROR_KEY (never written to disk).
 FAIL_CLOSED_CONFIG: Dict[str, Any] = {"agent_mcp_enabled": False, "agent_allow_hardware_flash": False, "agent_allow_remote": False}
 CONFIG_ERROR_KEY = "config_error"
+# Most ids custom_shortcuts.json remembers in "deleted_ids" (same limit in both native apps).
+MAX_CUSTOM_SHORTCUT_TOMBSTONES = 500
 
 
 def config_flag(cfg: Dict[str, Any], key: str) -> bool:
@@ -971,12 +973,28 @@ class KeySightStore:
             })
         return out
 
-    def save_custom_shortcuts(self, items: List[Dict[str, Any]]) -> None:
-        self._write_json(self.custom_shortcuts_path, {
-            "schema_version": 1,
-            "updated_utc": utc_now_iso(),
-            "shortcuts": items,
-        })
+    def load_custom_shortcut_tombstones(self) -> List[str]:
+        """Lower-cased ids in custom_shortcuts.json's deleted_ids. The native apps drop these from their
+        state.json copy at launch, so a deleted shortcut stays deleted."""
+        raw = self._read_json(self.custom_shortcuts_path)
+        ids = raw.get("deleted_ids") if isinstance(raw, dict) else None
+        return [str(x).lower() for x in ids if isinstance(x, str) and x.strip()] if isinstance(ids, list) else []
+
+    def save_custom_shortcuts(self, items: List[Dict[str, Any]], deleted_ids: Iterable[str] = ()) -> None:
+        """Replaces the list. Existing deleted_ids are kept, deleted_ids are added, and ids that are live
+        again are dropped from it (at most MAX_CUSTOM_SHORTCUT_TOMBSTONES, newest kept)."""
+        with self._lock:
+            live = {str(it.get("id", "")).lower() for it in items}
+            tombstones: List[str] = []
+            for sid in list(self.load_custom_shortcut_tombstones()) + [str(x).lower() for x in deleted_ids]:
+                if sid and sid not in live and sid not in tombstones:
+                    tombstones.append(sid)
+            self._write_json(self.custom_shortcuts_path, {
+                "schema_version": 1,
+                "updated_utc": utc_now_iso(),
+                "shortcuts": items,
+                "deleted_ids": tombstones[-MAX_CUSTOM_SHORTCUT_TOMBSTONES:],
+            })
 
     def load_trainer_stats(self) -> Dict[str, Any]:
         raw = self._read_json(self.trainer_stats_path)
@@ -1494,7 +1512,8 @@ class KeySightMcpEngine:
                 new_items = [x for x in items if x["id"].lower() != sid.lower()]
                 if len(new_items) == len(items):
                     return False, {"ok": False, "error": "not_found", "id": sid}
-                self.store.save_custom_shortcuts(new_items)
+                # Recorded in deleted_ids so a native app's state.json copy does not bring it back.
+                self.store.save_custom_shortcuts(new_items, deleted_ids=[sid])
                 self.store.emit_sse("custom_shortcuts", {"action": "delete", "id": sid, "count": len(new_items)})
                 return True, {"ok": True, "deleted": sid, "remaining_custom": len(new_items)}
             if action == "import":
@@ -1502,6 +1521,7 @@ class KeySightMcpEngine:
                 if not isinstance(arr, list):
                     return False, {"ok": False, "error": "missing_shortcuts_array"}
                 merge = bool(args.get("merge", True))
+                replaced_ids = [] if merge else [x["id"] for x in items]
                 base = items if merge else []
                 imported = 0
                 for raw in arr:
@@ -1526,7 +1546,7 @@ class KeySightMcpEngine:
                     if not replaced:
                         base.append(it)
                     imported += 1
-                self.store.save_custom_shortcuts(base)
+                self.store.save_custom_shortcuts(base, deleted_ids=replaced_ids)
                 return True, {"ok": True, "imported": imported, "total_custom": len(base), "merge": merge}
             return False, {"ok": False, "error": "invalid_action", "action": action}
 
