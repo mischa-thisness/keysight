@@ -1245,8 +1245,22 @@ public sealed class KeySightAgentServer : IDisposable
                     return;
                 }
 
-                var (status, contentType, bodyBytes, extra) =
-                    await HandleHttpAsync(method, routeKey, queryString, reqBody, reqHeaders).ConfigureAwait(false);
+                int status;
+                string contentType;
+                byte[] bodyBytes;
+                Dictionary<string, string>? extra;
+                try
+                {
+                    (status, contentType, bodyBytes, extra) =
+                        await HandleHttpAsync(method, routeKey, queryString, reqBody, reqHeaders).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    // Any route that throws still gets an answer instead of a silently closed connection.
+                    PersistenceStore.Log($"[mcp] {method} /{routeKey} failed: {ex.GetType().Name}: {ex.Message}");
+                    (status, contentType, bodyBytes, extra) = (500, "application/json",
+                        JsonSerializer.SerializeToUtf8Bytes(new { ok = false, error = "internal_error", detail = ex.Message }, CompactJson), null);
+                }
                 await WriteHttpResponseAsync(stream, status, contentType, bodyBytes, extra, method == "HEAD", ct).ConfigureAwait(false);
             }
             catch { }
@@ -1500,12 +1514,29 @@ public sealed class KeySightAgentServer : IDisposable
             {
                 return JsonResp(400, new { ok = false, error = "invalid_json", detail = ex.Message });
             }
-            var (ok, res) = await ExecuteToolAsync(toolName, args).ConfigureAwait(false);
-            return JsonResp(ok ? 200 : 400, res);
+            // Same answers as mcp/keysight_mcp.py: a bad argument is 400 invalid_arguments, anything else
+            // (a disk error in export_profile, say) is 500 internal_error, never a dropped connection.
+            try
+            {
+                var (ok, res) = await ExecuteToolAsync(toolName, args).ConfigureAwait(false);
+                return JsonResp(ok ? 200 : 400, res);
+            }
+            catch (Exception ex) when (IsArgumentError(ex))
+            {
+                return JsonResp(400, new { ok = false, error = "invalid_arguments", tool = toolName, detail = ex.Message });
+            }
+            catch (Exception ex)
+            {
+                return JsonResp(500, new { ok = false, error = "internal_error", detail = ex.Message });
+            }
         }
 
         return JsonResp(404, new { ok = false, error = "not_found", path = "/" + route });
     }
+
+    /// <summary>Exceptions that mean the caller sent an argument of the wrong type or shape.</summary>
+    internal static bool IsArgumentError(Exception ex) =>
+        ex is InvalidOperationException or FormatException or ArgumentException or OverflowException or JsonException;
 
     private async Task<(int, string, byte[], Dictionary<string, string>?)> HandleMcpRpcHttpAsync(byte[] body, Dictionary<string, string> extra)
     {

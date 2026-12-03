@@ -436,4 +436,17 @@ public class AgentRoutingTests
         Assert.Equal("ctrl+shift+p", q["keys"]);
         Assert.Equal("a b", q["x"]);
     }
+
+    [Fact]
+    public void RestToolErrors_AreClassifiedLikePython()
+    {
+        // Wrong-typed JSON (GetValue<string> on a number) and bad numbers are the caller's fault: 400.
+        var notAString = Assert.ThrowsAny<Exception>(() => JsonNode.Parse("{\"title\":5}")!["title"]!.GetValue<string>());
+        Assert.True(KeySightAgentServer.IsArgumentError(notAString));
+        Assert.True(KeySightAgentServer.IsArgumentError(new FormatException()));
+        Assert.True(KeySightAgentServer.IsArgumentError(new OverflowException()));
+        // Disk and permission errors are the server's: 500.
+        Assert.False(KeySightAgentServer.IsArgumentError(new System.IO.IOException("disk full")));
+        Assert.False(KeySightAgentServer.IsArgumentError(new UnauthorizedAccessException()));
+    }
 }
