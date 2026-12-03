@@ -254,20 +254,29 @@ public final class ShortcutRebindEngine: Sendable {
     }
 
     private func removeNSUserKeyEquivalent(bundleID: String, menuTitle: String) -> Result<String, Error> {
-        guard let plistPath = preferencesPlistURL(for: bundleID) else {
+        guard Self.isWritableBundleID(bundleID) else {
             return .failure(RebindError.validationFailed("Refusing to edit preferences for an unsafe bundle ID."))
         }
-        guard let data = try? Data(contentsOf: plistPath),
-              var dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-              var equivs = dict["NSUserKeyEquivalents"] as? [String: String] else {
+        // Read and write through cfprefsd (the CFPreferences API, as `defaults` does), never the plist file:
+        // cfprefsd caches preferences, so a direct file edit can be overwritten or never seen by the app.
+        let key = "NSUserKeyEquivalents" as CFString
+        let app = bundleID as CFString
+        guard let current = CFPreferencesCopyAppValue(key, app) as? [String: Any], current[menuTitle] != nil else {
             return .success("No custom NSUserKeyEquivalents to remove.")
         }
-        equivs.removeValue(forKey: menuTitle)
-        dict["NSUserKeyEquivalents"] = equivs
-        if let out = try? PropertyListSerialization.data(fromPropertyList: dict, format: .binary, options: 0) {
-            try? out.write(to: plistPath, options: .atomic)
+        let remaining = Self.remainingKeyEquivalents(current, removing: menuTitle)
+        CFPreferencesSetAppValue(key, remaining.map { $0 as CFDictionary as CFPropertyList }, app)
+        guard CFPreferencesAppSynchronize(app) else {
+            return .failure(RebindError.commandFailed("macOS did not save the preference change for \(bundleID)."))
         }
-        return .success("Removed custom macOS menu binding for “\(menuTitle)”.")
+        return .success("Removed custom macOS menu binding for “\(menuTitle)” (reopen the app if its menu doesn't refresh).")
+    }
+
+    /// `current` without `menuTitle`, or nil when nothing is left (the whole key is then removed).
+    static func remainingKeyEquivalents(_ current: [String: Any], removing menuTitle: String) -> [String: Any]? {
+        var remaining = current
+        remaining.removeValue(forKey: menuTitle)
+        return remaining.isEmpty ? nil : remaining
     }
 
     public func encodeNSUserKeyEquivalent(_ tokens: [String]) -> String? {

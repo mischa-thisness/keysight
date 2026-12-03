@@ -311,6 +311,13 @@ final class RebindWriterTests: XCTestCase {
         }
     }
 
+    func testRemainingKeyEquivalentsDropsOnlyThatTitle() throws {
+        typealias E = ShortcutRebindEngine
+        let left = try XCTUnwrap(E.remainingKeyEquivalents(["Task Manager": "@~t", "Show Tabs Vertically": "@~v"], removing: "Task Manager"))
+        XCTAssertEqual(left as? [String: String], ["Show Tabs Vertically": "@~v"])
+        XCTAssertNil(E.remainingKeyEquivalents(["Task Manager": "@~t"], removing: "Task Manager"))
+    }
+
     func testPlistPathStaysUnderPreferences() {
         let prefs = home.url.appendingPathComponent("Library/Preferences").standardizedFileURL.path
         XCTAssertEqual(engine.preferencesPlistURL(for: "com.example.app")?.deletingLastPathComponent().path, prefs)
