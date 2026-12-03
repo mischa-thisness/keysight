@@ -98,6 +98,7 @@ public sealed class EventMonitorEngine : IDisposable
     private volatile bool _suppressNextLeftAltMenu;
     private int _lastNonModDownVk;
     private long _lastNonModDownTicks;
+    private bool _lastTrainerKeySwallowed;
 
     public bool IsRunning => _running;
 
@@ -298,9 +299,13 @@ public sealed class EventMonitorEngine : IDisposable
             // Trainer Arena capturing path
             if (TrainerKeyCaptured != null)
             {
-                if (isRepeat) return (IntPtr)1;
+                // Autorepeat follows the first press: swallowed only if that press was (empty deck, success
+                // banner or lost focus let both through to the trainer window).
+                if (isRepeat)
+                    return _lastTrainerKeySwallowed ? (IntPtr)1 : CallNextHookEx(_kbdHook, nCode, wParam, lParam);
                 var mods = ReadHardwareModifiers();
                 bool swallowed = TrainerKeyCaptured.Invoke(mods, vk);
+                _lastTrainerKeySwallowed = swallowed;
                 if (swallowed) return (IntPtr)1;
             }
 
