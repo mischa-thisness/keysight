@@ -124,6 +124,13 @@ public sealed class KeySightIpcServer : IDisposable
                 catch (Exception ex)
                 {
                     PersistenceStore.Log($"[ipc] error: {ex.Message}");
+                    if (pipe == null && listening != null)
+                    {
+                        // WaitForConnectionAsync failed (for example a client connected and closed at once): that
+                        // instance is unusable, so drop it and create a fresh one instead of retrying it forever.
+                        try { await listening.DisposeAsync(); } catch { }
+                        listening = null;
+                    }
                     try { await Task.Delay(120, _cts.Token); } catch (OperationCanceledException) { break; }
                 }
                 finally
