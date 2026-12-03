@@ -518,7 +518,7 @@ public final class KeySightAgentServer: @unchecked Sendable {
     /// How long the on-screen flash confirmation waits before it denies on its own.
     public static let flashConfirmTimeout: TimeInterval = 30
     private let flashConfirmLock = NSLock()
-    private var sseClients: [Int32] = []
+    private var sseClients: [SSEClient] = []
     /// SSE streams that passed the cap but are still sending their first frame (guarded by sseLock).
     private var sseReserved = 0
     private let connectionSlots = DispatchSemaphore(value: KeySightAgentServer.maxConnections)
@@ -608,11 +608,12 @@ public final class KeySightAgentServer: @unchecked Sendable {
         stateLock.unlock()
         if fd >= 0 { Darwin.close(fd) }
 
+        // Only each stream's serveSSE thread closes its fd; stop() shuts the sockets down and wakes them.
         sseLock.lock()
         let clients = sseClients
         sseClients.removeAll()
         sseLock.unlock()
-        for cfd in clients { Darwin.close(cfd) }
+        for client in clients { client.shutDown() }
     }
 
     // MARK: - Main-Thread Helper
@@ -1027,25 +1028,34 @@ public final class KeySightAgentServer: @unchecked Sendable {
         let initEvt = "event: status\ndata: \(initStr.replacingOccurrences(of: "\n", with: " "))\n\n"
         let opened = sendAll(fd: fd, data: Data(hdr.utf8)) && sendAll(fd: fd, data: Data(initEvt.utf8))
 
+        guard opened else {
+            sseLock.lock()
+            sseReserved -= 1
+            sseLock.unlock()
+            Darwin.close(fd)
+            return
+        }
+        let client = SSEClient(fd: fd)
         sseLock.lock()
         sseReserved -= 1
-        if opened { sseClients.append(fd) }
+        sseClients.append(client)
         sseLock.unlock()
-        guard opened else { Darwin.close(fd); return }
 
+        // This thread owns the fd: broadcasts and stop() only shut the socket down and wake it, so the
+        // descriptor is closed exactly once and never written after its number could be reused.
         while true {
-            Thread.sleep(forTimeInterval: 20.0)
+            _ = client.wake.wait(timeout: .now() + 20.0)
             stateLock.lock()
             let active = running
             stateLock.unlock()
             if !active { break }
-            if !sendAll(fd: fd, data: Data(": ping\n\n".utf8)) { break }
+            if !client.write(Data(": ping\n\n".utf8), using: sendAll) { break }
         }
 
         sseLock.lock()
-        sseClients.removeAll { $0 == fd }
+        sseClients.removeAll { $0 === client }
         sseLock.unlock()
-        Darwin.close(fd)
+        client.closeOwnedFD()
     }
 
     public func broadcastSSE(event: String, payload: [String: Any]) {
@@ -1055,15 +1065,14 @@ public final class KeySightAgentServer: @unchecked Sendable {
         guard !clients.isEmpty else { return }
         let jsonStr = Self.encodeJSONString(payload, pretty: false).replacingOccurrences(of: "\n", with: " ")
         let frame = Data("event: \(event)\ndata: \(jsonStr)\n\n".utf8)
-        var dead: [Int32] = []
-        for cfd in clients {
-            if !sendAll(fd: cfd, data: frame) { dead.append(cfd) }
+        var dead: [SSEClient] = []
+        for client in clients {
+            if !client.write(frame, using: sendAll) { dead.append(client) }
         }
         if !dead.isEmpty {
             sseLock.lock()
-            sseClients.removeAll { dead.contains($0) }
+            sseClients.removeAll { c in dead.contains { $0 === c } }
             sseLock.unlock()
-            for d in dead { Darwin.close(d) }
         }
     }
 
@@ -2517,5 +2526,52 @@ public final class KeySightAgentServer: @unchecked Sendable {
 
     private static func encodeJSONString(_ obj: Any, pretty: Bool) -> String {
         String(data: encodeJSON(obj, pretty: pretty), encoding: .utf8) ?? "{}"
+    }
+}
+
+/// One SSE stream. Its serveSSE thread owns the fd and is the only code that closes it. Writers (pings and
+/// broadcasts) go through `write`, which serialises frames; a failed write or `shutDown` marks the stream
+/// dead, shuts the socket down (the fd number stays reserved until the owner closes it) and wakes the owner.
+final class SSEClient: @unchecked Sendable {
+    let fd: Int32
+    let wake = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var dead = false
+    private var closed = false
+
+    init(fd: Int32) { self.fd = fd }
+
+    /// Sends one frame. Returns false once the stream is dead; never touches a closed fd.
+    func write(_ data: Data, using send: (Int32, Data) -> Bool) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if dead || closed { return false }
+        if send(fd, data) { return true }
+        markDeadLocked()
+        return false
+    }
+
+    /// Ends the stream from another thread (server stop). The owner closes the fd.
+    func shutDown() {
+        lock.lock()
+        if !dead && !closed { markDeadLocked() }
+        lock.unlock()
+        wake.signal()
+    }
+
+    /// Called only by the owning serveSSE thread.
+    func closeOwnedFD() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { return }
+        closed = true
+        dead = true
+        Darwin.close(fd)
+    }
+
+    private func markDeadLocked() {
+        dead = true
+        Darwin.shutdown(fd, SHUT_RDWR)
+        wake.signal()
     }
 }

@@ -728,6 +728,7 @@ public sealed class KeySightAgentServer : IDisposable
     private readonly ConcurrentDictionary<long, (NetworkStream Stream, SemaphoreSlim WriteLock)> _sseClients = new();
     private long _sseSeq;
     private long _lastSseBroadcastTick;
+    private int _sseTrailingPending;
     private string? _lastSseStatusJson;
 
     /// <summary>How long the on-screen flash confirmation waits before it denies on its own.</summary>
@@ -802,7 +803,27 @@ public sealed class KeySightAgentServer : IDisposable
     private void OnControllerStateChanged()
     {
         long now = Environment.TickCount64;
-        if (now - Interlocked.Read(ref _lastSseBroadcastTick) < 250) return;
+        long since = now - Interlocked.Read(ref _lastSseBroadcastTick);
+        if (since < 250)
+        {
+            // Inside the throttle window: schedule one trailing push so the last change of a burst still
+            // reaches listeners instead of being dropped.
+            if (Interlocked.Exchange(ref _sseTrailingPending, 1) == 0)
+            {
+                _ = Task.Delay(TimeSpan.FromMilliseconds(Math.Max(1, 250 - since))).ContinueWith(_ =>
+                {
+                    Interlocked.Exchange(ref _sseTrailingPending, 0);
+                    if (_cts == null || _cts.IsCancellationRequested) return;
+                    try
+                    {
+                        if (_dispatcher != null) _dispatcher.BeginInvoke(new Action(OnControllerStateChanged));
+                        else OnControllerStateChanged();
+                    }
+                    catch { }
+                }, TaskScheduler.Default);
+            }
+            return;
+        }
         Interlocked.Exchange(ref _lastSseBroadcastTick, now);
         if (_sseClients.IsEmpty) return;
         // Push only when the activity-free status actually changed, so app switches and shortcut
@@ -858,10 +879,11 @@ public sealed class KeySightAgentServer : IDisposable
         try { _cts?.Cancel(); } catch { }
         try { _listener?.Stop(); } catch { }
         _listener = null;
+        // The write locks are not disposed: broadcast tasks may still be waiting on them, and an undisposed
+        // SemaphoreSlim holds no unmanaged resources unless its wait handle is used.
         foreach (var kv in _sseClients)
         {
             try { kv.Value.Stream.Close(); } catch { }
-            try { kv.Value.WriteLock.Dispose(); } catch { }
         }
         _sseClients.Clear();
         try { _cts?.Dispose(); } catch { }
@@ -1355,8 +1377,9 @@ public sealed class KeySightAgentServer : IDisposable
         catch { }
         finally
         {
+            // wlock is deliberately not disposed: a broadcast task that took a snapshot of this client may
+            // still WaitAsync/Release it, which would throw ObjectDisposedException after Dispose.
             _sseClients.TryRemove(id, out _);
-            wlock.Dispose();
         }
     }
 
