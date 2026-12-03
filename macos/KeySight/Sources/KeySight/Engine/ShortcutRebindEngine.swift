@@ -826,14 +826,48 @@ public final class ShortcutRebindEngine: Sendable {
         return parts.joined(separator: "+")
     }
 
+    /// True when `tokens` is a multi-step sequence (`["⌘", "K", "then", "⌘", "S"]`).
+    static func isKeySequence(_ tokens: [String]) -> Bool {
+        tokens.contains { $0.trimmingCharacters(in: .whitespaces).lowercased() == "then" }
+    }
+
+    /// A "then" sequence in `style`'s syntax, steps separated by a space (`cmd+k cmd+s`), or nil when a step is
+    /// not exactly one chord or uses a key that syntax has no name for.
+    static func configSequence(_ tokens: [String], style: ChordKeyStyle) -> String? {
+        var steps: [[String]] = [[]]
+        for t in tokens {
+            if t.trimmingCharacters(in: .whitespaces).lowercased() == "then" {
+                steps.append([])
+            } else {
+                steps[steps.count - 1].append(t)
+            }
+        }
+        var out: [String] = []
+        for step in steps {
+            let chords = KeyCodeMap.parseChords(from: step)
+            guard chords.count == 1, let formatted = configChord(chords[0], style: style) else { return nil }
+            out.append(formatted)
+        }
+        return out.joined(separator: " ")
+    }
+
     // MARK: - Backend 6: Antigravity / VS Code keybindings.json (macOS parity!)
 
     private func writeVsCodeKeybinding(appFolder: String, command: String, tokens: [String]) -> Result<String, Error> {
-        guard let chord = KeyCodeMap.parseChords(from: tokens).first else {
-            return .failure(RebindError.invalidChord("Provide a valid single chord for \(appFolder)."))
-        }
-        guard let formatted = Self.configChord(chord, style: .vsCode) else {
-            return .failure(RebindError.invalidChord("\(appFolder) has no key name for \(chord.key); pick another key."))
+        let formatted: String
+        if Self.isKeySequence(tokens) {
+            guard let seq = Self.configSequence(tokens, style: .vsCode) else {
+                return .failure(RebindError.invalidChord("Each step of a key sequence must be one chord with a key \(appFolder) can name (e.g. ⌘ K then ⌘ S)."))
+            }
+            formatted = seq
+        } else {
+            guard let chord = KeyCodeMap.parseChords(from: tokens).first else {
+                return .failure(RebindError.invalidChord("Provide a valid single chord for \(appFolder)."))
+            }
+            guard let single = Self.configChord(chord, style: .vsCode) else {
+                return .failure(RebindError.invalidChord("\(appFolder) has no key name for \(chord.key); pick another key."))
+            }
+            formatted = single
         }
 
         let path = homeDirectory

@@ -147,4 +147,23 @@ public class KeyCodeMapTests
     {
         Assert.Equal(expected, KeyCodeMap.ParseStringChordToTokens(expr));
     }
+
+    [Theory]
+    [InlineData("ctrl+k ctrl+s", new[] { "Ctrl", "K", "then", "Ctrl", "S" })]
+    [InlineData("ctrl+k v", new[] { "Ctrl", "K", "then", "V" })]
+    [InlineData("ctrl++ ctrl+k", new[] { "Ctrl", "+", "then", "Ctrl", "K" })]
+    [InlineData("Ctrl + Shift + P", new[] { "Ctrl", "Shift", "P" })]
+    [InlineData("ctrl+shift+p", new[] { "Ctrl", "Shift", "P" })]
+    [InlineData("Ctrl K", new[] { "Ctrl", "K" })]
+    public void ParsesKeySequences(string expr, string[] expected)
+    {
+        Assert.Equal(expected, KeyCodeMap.ParseKeySequenceToTokens(expr));
+    }
+
+    [Fact]
+    public void KeySequencesNeverBecomeSingleChords()
+    {
+        // "ctrl+k ctrl+s" must not count as Ctrl+S (Save) in conflicts, usage or the trainer.
+        Assert.Empty(KeyCodeMap.ParseChords(KeyCodeMap.ParseKeySequenceToTokens("ctrl+k ctrl+s")));
+    }
 }

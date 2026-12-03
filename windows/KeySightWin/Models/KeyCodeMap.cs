@@ -389,6 +389,35 @@ public static class KeyCodeMap
         return vk.HasValue ? LabelForVk(vk.Value) : tok;
     }
 
+    /// <summary>
+    /// A VS Code-style key sequence ("ctrl+k ctrl+s", "ctrl+k v") becomes each chord's tokens joined by "then",
+    /// which chord matching, conflict detection and usage counting treat as a multi-step sequence rather than as
+    /// separate single chords. Anything else is one chord (<see cref="ParseStringChordToTokens"/>); spaces around
+    /// '+' ("Ctrl + K") still mean one chord.
+    /// </summary>
+    public static List<string> ParseKeySequenceToTokens(string expr)
+    {
+        if (string.IsNullOrWhiteSpace(expr)) return new List<string>();
+        var steps = expr.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (steps.Length > 1)
+        {
+            var parsed = steps.Select(ParseStringChordToTokens).ToList();
+            bool everyStepHasKey = parsed.All(toks => toks.Any(t => !IsModifierToken(t)));
+            bool noDanglingPlus = steps.All(st => !st.StartsWith('+') && (!st.EndsWith('+') || st.EndsWith("++", StringComparison.Ordinal)));
+            if (everyStepHasKey && noDanglingPlus)
+            {
+                var outTokens = new List<string>();
+                for (int i = 0; i < parsed.Count; i++)
+                {
+                    if (i > 0) outTokens.Add("then");
+                    outTokens.AddRange(parsed[i]);
+                }
+                return outTokens;
+            }
+        }
+        return ParseStringChordToTokens(expr);
+    }
+
     public static List<string> ParseStringChordToTokens(string expr)
     {
         if (string.IsNullOrWhiteSpace(expr)) return new List<string>();

@@ -739,7 +739,7 @@ public sealed class LiveConfigParser
                 {
                     string key = bindings[i].Key;
                     string cmd = bindings[i].Command;
-                    var toks = KeyCodeMap.ParseStringChordToTokens(key);
+                    var toks = KeyCodeMap.ParseKeySequenceToTokens(key);
                     if (toks.Count == 0) continue;
                     res.LegacyLiveIds[$"ide.live.{t.AppId.ToLowerInvariant()}.{legacyIdx++}"] = ids[i];
                     res.ExtraShortcuts.Add(new ShortcutItem
@@ -784,7 +784,7 @@ public sealed class LiveConfigParser
                     if (prop.Value.ValueKind == JsonValueKind.Array && prop.Value.GetArrayLength() > 0)
                     {
                         string chord = prop.Value[0].GetString() ?? "";
-                        var toks = KeyCodeMap.ParseStringChordToTokens(chord);
+                        var toks = KeyCodeMap.ParseKeySequenceToTokens(chord);
                         if (toks.Count > 0 && cliCommandMap.TryGetValue(prop.Name, out var targetId))
                             res.TokenOverrides[targetId] = toks;
                     }

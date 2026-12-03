@@ -136,6 +136,13 @@ public sealed class ShortcutRebindEngine
         var chord = KeyCodeMap.ParseChords(newTokens).FirstOrDefault();
         var backend = GetBackend(item);
         if (!backend.IsRealSystemWrite) return (true, "Saved in KeySightWin overlay.");
+        if (backend.Kind == RebindBackendKind.VsCodeKeybindingsJson && IsKeySequence(newTokens))
+        {
+            // "Ctrl K then Ctrl S" is written whole ("ctrl+k ctrl+s"), never as just its first chord.
+            string? seq = FormatSequenceFor(newTokens, ChordKeyStyle.VsCode);
+            if (seq == null) return (false, "Each step of a key sequence must be one chord with a key the app can name (e.g. Ctrl + K then Ctrl + S).");
+            return WriteVsCodeKey(_roots, backend.TargetKey, seq);
+        }
         if (chord == null || !chord.VirtualKey.HasValue)
             return (false, "Chord must contain a valid single key (e.g. Ctrl + Alt + K).");
 
@@ -499,14 +506,22 @@ public sealed class ShortcutRebindEngine
 
     private static (bool, string) WriteVsCode(RebindRoots roots, string target, KeyChord chord)
     {
+        string? formatted = FormatChordFor(chord, ChordKeyStyle.VsCode);
+        if (formatted == null) return (false, $"{VsCodeFolder(target)} has no key name for {chord.Key}; pick another key.");
+        return WriteVsCodeKey(roots, target, formatted);
+    }
+
+    private static string VsCodeFolder(string target) => target.Split('|')[0] == "Code" ? "Code" : "Antigravity";
+
+    /// <summary>Binds the target's command to <paramref name="formatted"/> (VS Code key syntax) in keybindings.json.</summary>
+    private static (bool, string) WriteVsCodeKey(RebindRoots roots, string target, string formatted)
+    {
         var parts = target.Split('|');
-        string folder = parts[0] == "Code" ? "Code" : "Antigravity";
+        string folder = VsCodeFolder(target);
         string command = parts[1];
         string path = Path.Combine(roots.RoamingAppData, folder, "User", "keybindings.json");
         try
         {
-            string? formatted = FormatChordFor(chord, ChordKeyStyle.VsCode);
-            if (formatted == null) return (false, $"{folder} has no key name for {chord.Key}; pick another key.");
             string entry = $"{{ \"key\": {JsoncText.Quote(formatted)}, \"command\": {JsoncText.Quote(command)} }}";
             if (!File.Exists(path))
             {
@@ -593,6 +608,33 @@ public sealed class ShortcutRebindEngine
         VsCode,
         /// <summary>Windows Terminal settings.json: <c>ctrl+alt+shift+win+pgup</c>.</summary>
         WindowsTerminal
+    }
+
+    public static bool IsKeySequence(IReadOnlyList<string> tokens) =>
+        tokens.Any(t => t.Trim().Equals("then", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// A "then" sequence (["Ctrl", "K", "then", "Ctrl", "S"]) in <paramref name="style"/>'s syntax, steps separated
+    /// by a space ("ctrl+k ctrl+s"), or null when a step is not exactly one chord or has a key without a name there.
+    /// </summary>
+    public static string? FormatSequenceFor(IReadOnlyList<string> tokens, ChordKeyStyle style)
+    {
+        var steps = new List<List<string>> { new() };
+        foreach (var t in tokens)
+        {
+            if (t.Trim().Equals("then", StringComparison.OrdinalIgnoreCase)) steps.Add(new());
+            else steps[^1].Add(t);
+        }
+        var output = new List<string>();
+        foreach (var step in steps)
+        {
+            var chords = KeyCodeMap.ParseChords(step);
+            if (chords.Count != 1) return null;
+            string? formatted = FormatChordFor(chords[0], style);
+            if (formatted == null) return null;
+            output.Add(formatted);
+        }
+        return string.Join(" ", output);
     }
 
     /// <summary>

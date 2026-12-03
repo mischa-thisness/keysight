@@ -826,7 +826,34 @@ public final class LiveConfigParser: @unchecked Sendable {
 
     // MARK: - Parsing Helpers
 
+    /// A VS Code-style key sequence ("cmd+k cmd+s", "ctrl+k v") becomes each chord's tokens joined by "then",
+    /// which chord matching, conflict detection and usage counting treat as a multi-step sequence rather than as
+    /// separate single chords. Anything else is one chord; spaces around '+' ("ctrl + k") still mean one chord.
     private func parsePlusChordToMacTokens(_ expr: String) -> [String] {
+        Self.parseKeySequenceToMacTokens(expr)
+    }
+
+    static func parseKeySequenceToMacTokens(_ expr: String) -> [String] {
+        let steps = expr.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        if steps.count > 1 {
+            let parsed = steps.map(parseSingleChordToMacTokens)
+            let everyStepHasKey = parsed.allSatisfy { toks in toks.contains { !KeyCodeMap.isModifierToken($0) } }
+            let noDanglingPlus = steps.allSatisfy { st in
+                !st.hasPrefix("+") && (!st.hasSuffix("+") || st.hasSuffix("++"))
+            }
+            if everyStepHasKey && noDanglingPlus {
+                var out: [String] = []
+                for (i, toks) in parsed.enumerated() {
+                    if i > 0 { out.append("then") }
+                    out.append(contentsOf: toks)
+                }
+                return out
+            }
+        }
+        return parseSingleChordToMacTokens(expr)
+    }
+
+    static func parseSingleChordToMacTokens(_ expr: String) -> [String] {
         let trimmed = expr.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
         let endsWithPlus = trimmed.hasSuffix("++") || trimmed == "+"

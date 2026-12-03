@@ -641,6 +641,31 @@ def parse_tokens(val: Any) -> List[str]:
     return []
 
 
+_MODIFIER_TOKENS = {"ctrl", "control", "⌃", "alt", "opt", "option", "⌥", "shift", "⇧",
+                    "win", "super", "meta", "cmd", "command", "⌘", "hyper", "✦"}
+
+
+def parse_key_sequence(raw: Any) -> List[str]:
+    """A VS Code-style key sequence ("ctrl+k ctrl+s", "ctrl+k v") becomes each chord's tokens joined by "then", so
+    conflict detection never treats it as the single chords Ctrl+K and Ctrl+S. Anything else is one chord
+    (parse_tokens); spaces around '+' ("Ctrl + K") still mean one chord."""
+    if not isinstance(raw, str):
+        return parse_tokens(raw)
+    steps = raw.split()
+    if len(steps) > 1:
+        parsed = [parse_tokens(st) for st in steps]
+        every_step_has_key = all(any(t.lower() not in _MODIFIER_TOKENS for t in toks) for toks in parsed)
+        no_dangling_plus = all(not st.startswith("+") and (not st.endswith("+") or st.endswith("++")) for st in steps)
+        if every_step_has_key and no_dangling_plus:
+            out: List[str] = []
+            for i, toks in enumerate(parsed):
+                if i:
+                    out.append("then")
+                out.extend(toks)
+            return out
+    return parse_tokens(raw)
+
+
 # Ids of live VS Code / Antigravity keybindings.json entries. The rule is shared with the Swift and C# apps and
 # pinned by spec/live_keybinding_ids.json: the id names the entry's content (command and when clause, plus the
 # key only when that pair occurs more than once), so editing other lines of the file never moves overrides,
@@ -728,7 +753,7 @@ def live_ide_shortcuts(arr: Any, app_id: str, app_name: str) -> Tuple[List[Dict[
     legacy: Dict[str, str] = {}
     for (idx, key, cmd, _), sid in zip(entries, ids):
         legacy[f"ide.live.{app_id.lower()}.{idx}"] = sid
-        toks = parse_tokens(key)
+        toks = parse_key_sequence(key)
         if toks:
             items.append(_s(sid, app_id, app_name, "Live User Keybindings", cmd,
                             f"Live custom binding from {app_name} keybindings.json.", toks, "LiveConfig", False, False,
@@ -1759,7 +1784,7 @@ class KeySightMcpEngine:
                 if isinstance(exp_correct, bool):
                     is_correct = exp_correct
                 elif args.get("answer") is not None:
-                    ans_toks = parse_tokens(args.get("answer"))
+                    ans_toks = parse_key_sequence(args.get("answer"))
                     tgt_toks = parse_tokens(target["tokens"])
                     is_correct = [t.lower() for t in ans_toks] == [t.lower() for t in tgt_toks] or " ".join(ans_toks).lower() == target["key_string"].lower()
                 elif exp_quality is not None:

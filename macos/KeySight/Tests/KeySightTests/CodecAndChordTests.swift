@@ -132,6 +132,16 @@ final class KeyCodeMapTests: XCTestCase {
         XCTAssertEqual(chords.first?.key, "K")
     }
 
+    func testKeybindingSequencesParseAsThenSequences() {
+        XCTAssertEqual(LiveConfigParser.parseKeySequenceToMacTokens("cmd+k cmd+s"), ["⌘", "K", "then", "⌘", "S"])
+        XCTAssertEqual(LiveConfigParser.parseKeySequenceToMacTokens("ctrl+k v"), ["⌃", "K", "then", "V"])
+        XCTAssertEqual(LiveConfigParser.parseKeySequenceToMacTokens("cmd+shift+p"), ["⌘", "⇧", "P"])
+        XCTAssertEqual(LiveConfigParser.parseKeySequenceToMacTokens("ctrl + k"), ["⌃", "K"])
+        XCTAssertEqual(LiveConfigParser.parseKeySequenceToMacTokens("cmd++"), ["⌘", "+"])
+        // A sequence never yields its steps as single chords (no false conflict with ⌘S / Save).
+        XCTAssertTrue(KeyCodeMap.parseChords(from: LiveConfigParser.parseKeySequenceToMacTokens("cmd+k cmd+s")).isEmpty)
+    }
+
     func testSequencesAndGesturesAreNotChords() {
         XCTAssertTrue(KeyCodeMap.parseChords(from: ["⌘", "K", "then", "⌘", "S"]).isEmpty)
         XCTAssertTrue(KeyCodeMap.parseChords(from: ["⌘", "Click"]).isEmpty)

@@ -62,6 +62,30 @@ class LiveKeybindingIdStabilityTests(unittest.TestCase):
         self.assertNotIn("ide.live.code.1", legacy)
 
 
+class KeySequenceTests(IsolatedConfigTestCase):
+    def test_sequences_are_joined_with_then(self) -> None:
+        self.assertEqual(ks.parse_key_sequence("ctrl+k ctrl+s")[2], "then")
+        self.assertEqual([t.lower() for t in ks.parse_key_sequence("ctrl+k v")], ["ctrl", "k", "then", "v"])
+        self.assertEqual(ks.parse_key_sequence("Ctrl + Shift + P"), ["Ctrl", "Shift", "P"])
+        self.assertEqual(ks.parse_key_sequence("Ctrl K"), ["Ctrl", "K"])
+        self.assertEqual(ks.parse_key_sequence(["Ctrl", "K"]), ["Ctrl", "K"])
+
+    def test_sequence_item_does_not_conflict_with_its_last_chord(self) -> None:
+        items, _ = ks.live_ide_shortcuts([
+            {"key": "ctrl+k ctrl+s", "command": "workbench.action.openGlobalKeybindings"},
+            {"key": "ctrl+s", "command": "workbench.action.files.save"},
+        ], "Code", "VS Code")
+        self.assertIn("then", items[0]["tokens"])
+        self.assertEqual(self.store.detect_conflicts(items), [])
+
+    def test_trainer_answer_accepts_the_whole_sequence_only(self) -> None:
+        items, _ = ks.live_ide_shortcuts([{"key": "ctrl+k ctrl+s", "command": "my.sequence"}], "Code", "VS Code")
+        target = items[0]
+        tgt = [t.lower() for t in target["tokens"]]
+        self.assertEqual([t.lower() for t in ks.parse_key_sequence("ctrl+k ctrl+s")], tgt)
+        self.assertNotEqual([t.lower() for t in ks.parse_key_sequence("ctrl+s")], tgt)
+
+
 class LegacyLiveIdMigrationTests(IsolatedConfigTestCase):
     def test_trainer_stats_move_to_stable_ids_once(self) -> None:
         legacy = {"ide.live.code.0": "ide.live.vscode.aaaaaaaaaaaaaaaa", "ide.live.code.1": "ide.live.vscode.bbbbbbbbbbbbbbbb"}

@@ -187,6 +187,16 @@ final class RebindWriterTests: XCTestCase {
         XCTAssertNil(E.configChord(chord([.control], "Help"), style: .ghostty))
     }
 
+    func testVsCodeSequenceRebindIsWrittenWhole() throws {
+        XCTAssertTrue(isSuccess(engine.applyRealRebind(item: vsCodeItem("my.command"), newTokens: ["⌘", "K", "then", "⌘", "S"])))
+        var arr = try XCTUnwrap(parseJSONC(home.read(vsCodeRel)) as? [[String: Any]])
+        XCTAssertEqual(arr.first?["key"] as? String, "cmd+k cmd+s")
+        XCTAssertTrue(isSuccess(engine.applyRealRebind(item: vsCodeItem("my.command"), newTokens: ["⌘", "K", "then", "V"])))
+        arr = try XCTUnwrap(parseJSONC(home.read(vsCodeRel)) as? [[String: Any]])
+        XCTAssertEqual(arr.first?["key"] as? String, "cmd+k v")
+        XCTAssertFalse(isSuccess(engine.applyRealRebind(item: vsCodeItem("my.command"), newTokens: ["⌘", "K", "then", "⌘"])))
+    }
+
     func testVsCodeArrowRebindWritesUp() throws {
         XCTAssertTrue(isSuccess(engine.applyRealRebind(item: vsCodeItem("my.command"), newTokens: ["⌘", "↑"])))
         let arr = try XCTUnwrap(parseJSONC(home.read(vsCodeRel)) as? [[String: Any]])

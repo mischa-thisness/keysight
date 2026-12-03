@@ -78,6 +78,29 @@ public sealed class RebindWriterTests : IDisposable
     }
 
     [Fact]
+    public void VsCode_WritesAKeySequenceWhole()
+    {
+        Write(VsCodePath, "[]");
+        var (ok, msg) = _engine.ApplyRealRebind(Item("ide.live.x", "Code", "my.command"), Tokens("Ctrl", "K", "then", "Ctrl", "S"));
+        Assert.True(ok, msg);
+        var entry = Assert.Single(ParseJsonc(File.ReadAllText(VsCodePath)).AsArray());
+        Assert.Equal("ctrl+k ctrl+s", entry!["key"]!.GetValue<string>());
+
+        Assert.True(_engine.ApplyRealRebind(Item("ide.live.x", "Code", "my.command"), Tokens("Ctrl", "K", "then", "V")).Ok);
+        entry = Assert.Single(ParseJsonc(File.ReadAllText(VsCodePath)).AsArray());
+        Assert.Equal("ctrl+k v", entry!["key"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void VsCode_RefusesASequenceWithAnEmptyStep()
+    {
+        Write(VsCodePath, "[]");
+        var (ok, _) = _engine.ApplyRealRebind(Item("ide.live.x", "Code", "my.command"), Tokens("Ctrl", "K", "then", "Ctrl"));
+        Assert.False(ok);
+        Assert.Equal("[]", File.ReadAllText(VsCodePath));
+    }
+
+    [Fact]
     public void VsCode_AddsBindingForNewCommand()
     {
         Write(VsCodePath, "[]");
