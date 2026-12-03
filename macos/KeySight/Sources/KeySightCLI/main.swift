@@ -35,7 +35,54 @@ func printHelp() {
     """)
 }
 
+let commandSocketPath = supportDir.appendingPathComponent("command.sock").path
+
+/// Sends one command line to KeySight.app over its 0600 command socket. The socket file must be a socket owned by
+/// this user, so a file planted by someone else is never used. Retries briefly while a just-launched app starts up.
+func sendOverCommandSocket(_ urlString: String, attempts: Int = 8) -> Bool {
+    for attempt in 0..<attempts {
+        if attempt > 0 { Thread.sleep(forTimeInterval: 0.15) }
+        var st = stat()
+        guard lstat(commandSocketPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFSOCK, st.st_uid == getuid() else { continue }
+        var addr = sockaddr_un()
+        let pathBytes = Array(commandSocketPath.utf8)
+        guard pathBytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { return false }
+        addr.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            raw.copyBytes(from: pathBytes)
+            raw[pathBytes.count] = 0
+        }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+        let connected = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard connected == 0 else { continue }
+        let line = Array((urlString + "\n").utf8)
+        let written = line.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+        guard written == line.count else { continue }
+        var tv = timeval(tv_sec: 2, tv_usec: 0)
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        var ack = [UInt8](repeating: 0, count: 64)
+        _ = Darwin.read(fd, &ack, ack.count)
+        return true
+    }
+    return false
+}
+
+/// Commands an older KeySight.app (without the command socket) still accepts as a DistributedNotification.
+/// Anything else, and in particular search text, is never broadcast to other processes.
+let broadcastSafeCommands: Set<String> = ["keysight://toggle", "keysight://show", "keysight://hide", "keysight://status"]
+
 func postCommand(_ urlString: String) {
+    if sendOverCommandSocket(urlString) { return }
+    guard broadcastSafeCommands.contains(urlString) else {
+        fputs("KeySight.app did not accept the command (no command socket; update or restart KeySight.app).\n", stderr)
+        return
+    }
     DistributedNotificationCenter.default().postNotificationName(
         NSNotification.Name("us.thisness.keysight.command"),
         object: urlString,

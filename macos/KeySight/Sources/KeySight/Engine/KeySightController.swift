@@ -1488,9 +1488,72 @@ public final class KeySightController: ObservableObject {
 
     // MARK: - URL Scheme Routing (`keysight://...`)
 
-    public func handleURL(_ url: URL) {
+    /// Where a `keysight://` command came from.
+    public enum URLCommandSource {
+        /// KeySightCLI over the 0600 command socket (peer verified as the same user).
+        case cli
+        /// A link or another app opened the URL (Launch Services); a web page can do this after a browser prompt.
+        case urlScheme
+        /// A DistributedNotification, which any process in the session can post (older CLIs, second launch).
+        case broadcast
+    }
+
+    /// Every host the CLI help documents, plus their aliases. Anything else is ignored.
+    static let urlCommandHosts: Set<String> = [
+        "toggle", "hud", "show", "open", "hide", "search", "audit", "conflicts", "status",
+        "train", "drill", "quiz", "tours", "xray", "strip", "keychron", "q12", "firmware", "settings", "refresh"
+    ]
+    /// The only commands a DistributedNotification may run: showing or hiding the HUD and refreshing the status file.
+    static let broadcastCommandHosts: Set<String> = ["toggle", "hud", "show", "open", "hide", "status"]
+    /// Commands that open a window and take focus: a link must be confirmed by the user first.
+    static let linkConfirmHosts: Set<String> = [
+        "train", "drill", "quiz", "tours", "keychron", "q12", "firmware", "settings", "refresh", "audit", "conflicts"
+    ]
+    /// Minimum seconds between full rescans started by `keysight://refresh` or `keysight://audit`.
+    static let urlRescanInterval: TimeInterval = 10
+
+    private var lastURLRescanAt: Date = .distantPast
+    private var isConfirmingLinkCommand = false
+
+    /// Pure routing policy (unit-tested): may a command for `host` from `source` run at all?
+    static func isURLCommandAllowed(host: String, source: URLCommandSource) -> Bool {
+        guard urlCommandHosts.contains(host) else { return false }
+        if source == .broadcast { return broadcastCommandHosts.contains(host) }
+        return true
+    }
+
+    private func allowURLRescan() -> Bool {
+        let now = Date()
+        guard now.timeIntervalSince(lastURLRescanAt) >= Self.urlRescanInterval else { return false }
+        lastURLRescanAt = now
+        return true
+    }
+
+    private func confirmLinkCommand(_ host: String) -> Bool {
+        guard !isConfirmingLinkCommand else { return false }
+        isConfirmingLinkCommand = true
+        defer { isConfirmingLinkCommand = false }
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Open KeySight from a link?"
+        alert.informativeText = "A link or another app asked KeySight to run \"\(host)\". Allow it only if you just clicked a KeySight link yourself."
+        alert.addButton(withTitle: "Cancel")   // first button: default (Return)
+        alert.addButton(withTitle: "Open")
+        alert.window.level = .floating
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    public func handleURL(_ url: URL, source: URLCommandSource = .cli) {
         guard url.scheme == "keysight" else { return }
         let host = (url.host ?? "").lowercased()
+        guard Self.isURLCommandAllowed(host: host, source: source) else {
+            NSLog("[KeySight] ignored keysight:// command \"%@\" (unknown, or not allowed from this source)", host)
+            return
+        }
+        if source == .urlScheme && Self.linkConfirmHosts.contains(host) && !confirmLinkCommand(host) {
+            return
+        }
         let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let query = comps?.queryItems?.first(where: { $0.name == "q" })?.value
 
@@ -1504,7 +1567,7 @@ public final class KeySightController: ObservableObject {
         case "search":
             toggleHUD(forceOpen: true, scope: .allApps, initialQuery: query ?? "")
         case "audit", "conflicts":
-            reloadLiveConfig()
+            if allowURLRescan() { reloadLiveConfig() }
             toggleHUD(forceOpen: true, scope: .auditConflicts)
         case "status":
             writeLiveStatusSnapshot()
@@ -1523,12 +1586,16 @@ public final class KeySightController: ObservableObject {
         case "settings":
             openSettings()
         case "refresh":
+            guard allowURLRescan() else {
+                NSLog("[KeySight] keysight://refresh ignored: a rescan ran less than %.0f s ago", Self.urlRescanInterval)
+                return
+            }
             reloadLiveConfig(reason: "manual refresh")
             refreshRunningApps()
             refreshKeychronFirmware()
             refreshLiveMenusForActiveApp(force: true)
         default:
-            toggleHUD(forceOpen: true)
+            break // Unreachable: unknown hosts were rejected above.
         }
     }
 }

@@ -8,6 +8,7 @@ final class KeySightAppDelegate: NSObject, NSApplicationDelegate {
     private var menuBar: MenuBarManager!
     private var agentServer: KeySightAgentServer!
     private var distObserver: NSObjectProtocol?
+    private var commandSocket: KeySightCommandSocket?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Single-instance check: if another KeySight is running, tell it to open the HUD and exit cleanly
@@ -37,7 +38,17 @@ final class KeySightAppDelegate: NSObject, NSApplicationDelegate {
         agentServer = KeySightAgentServer(controller: controller)
         agentServer.start()
 
-        // Listen for CLI commands via DistributedNotificationCenter
+        // CLI commands arrive over a 0600 Unix socket that only this user's processes can use (see
+        // KeySightCommandSocket), so they are never broadcast to other processes in the session.
+        let socket = KeySightCommandSocket { [weak self] url in
+            Task { @MainActor in
+                self?.controller.handleURL(url, source: .cli)
+            }
+        }
+        if socket.start() { commandSocket = socket }
+
+        // Legacy DistributedNotification channel (older CLIs, second-launch handoff). Any process can post one,
+        // so handleURL only lets it show or hide the HUD and refresh the status file.
         distObserver = DistributedNotificationCenter.default().addObserver(
             forName: NSNotification.Name("us.thisness.keysight.command"),
             object: nil,
@@ -45,7 +56,7 @@ final class KeySightAppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] note in
             guard let urlStr = note.object as? String, let url = URL(string: urlStr) else { return }
             Task { @MainActor in
-                self?.controller.handleURL(url)
+                self?.controller.handleURL(url, source: .broadcast)
             }
         }
 
@@ -69,7 +80,7 @@ final class KeySightAppDelegate: NSObject, NSApplicationDelegate {
 
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls {
-            controller?.handleURL(url)
+            controller?.handleURL(url, source: .urlScheme)
         }
     }
 
@@ -79,6 +90,7 @@ final class KeySightAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        commandSocket?.stop()
         agentServer?.stop()
         controller?.eventEngine.stop()
         controller?.saveState()

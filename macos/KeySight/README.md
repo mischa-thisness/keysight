@@ -53,6 +53,8 @@ keysight status            # Inspect live accessibility, Q12 HE, conflicts & mas
 keysight mcp-config        # Print MCP JSON client config (incl. local Bearer token) for http://127.0.0.1:18430/mcp
 ```
 
+The CLI sends commands to `KeySight.app` over a Unix socket, `~/Library/Application Support/KeySight/command.sock` (mode `0600`, folder `0700`); the app accepts a connection only from a process running as the same user, so search text is never broadcast. `keysight://` links from a browser or another app still work, but unknown commands are ignored, commands that open a window (`train`, `quiz`, `tours`, `keychron`, `settings`, `refresh`, `audit`) ask for confirmation first, and full rescans run at most once every 10 seconds. The old `us.thisness.keysight.command` distributed notification is still accepted, but only to show or hide the HUD or refresh the status file.
+
 ## Saved State
 
 Pins, mastery, trainer cards, overrides, UI-created custom shortcuts and settings live in `~/Library/Application Support/KeySight/state.json`, which carries a `schemaVersion` field. Fields missing from an older file take their defaults, and unknown fields are ignored. If the file cannot be read, KeySight never overwrites it: it is renamed to `state.corrupt-<timestamp>.json` in the same folder, the app starts with defaults, and a notice is shown and logged. A file written by a newer version is copied to `state.from-v<N>-<timestamp>.json` before this version saves over it.
