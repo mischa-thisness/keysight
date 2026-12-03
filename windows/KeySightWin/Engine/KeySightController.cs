@@ -1220,7 +1220,7 @@ public sealed class KeySightController : IDisposable
         card.RecordRealWorldUse();
         State.TotalShortcutsUsedLive++;
         bool wasAlreadyMastered = IsMastered(match.Id);
-        bool graduated = CheckAutoMaster(match, card);
+        bool graduated = CheckAutoMaster(match, card, fromLiveUse: true);
         ScheduleSaveState();
 
         if (graduated)
@@ -1284,16 +1284,22 @@ public sealed class KeySightController : IDisposable
         });
     }
 
-    private bool CheckAutoMaster(ShortcutItem item, SM2CardState card)
+    /// Live use masters after the user's auto_master_after_uses setting; drills master after a 3x clean recall
+    /// streak. Kept apart (as on macOS) because live use also bumps Streak, which would otherwise master every
+    /// shortcut after 3 presses whatever the setting says.
+    private bool CheckAutoMaster(ShortcutItem item, SM2CardState card, bool fromLiveUse = false)
     {
         if (State.MasteredIds.Contains(item.Id)) return false;
-        if (card.RealWorldUses >= State.Settings.AutoMasterAfterUses || card.Streak >= 3)
+        if (ShouldAutoMaster(card, State.Settings.AutoMasterAfterUses, fromLiveUse))
         {
             State.MasteredIds.Add(item.Id);
             return true;
         }
         return false;
     }
+
+    internal static bool ShouldAutoMaster(SM2CardState card, int autoMasterAfterUses, bool fromLiveUse)
+        => fromLiveUse ? card.RealWorldUses >= autoMasterAfterUses : card.Streak >= 3;
 
     public void ShowToast(CoachToast toast, double durationSec = 3.0)
     {
