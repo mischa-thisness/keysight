@@ -467,12 +467,17 @@ public final class ShortcutRebindEngine: Sendable {
         guard case .valid = check else {
             return .success("Updated ~/.hammerspoon/init.lua for \(functionName)() → \(tokens.joined(separator: " ")). The file could not be checked here, so Hammerspoon was not reloaded: reload it yourself (a backup was saved).")
         }
-        if let hs = Self.hammerspoonCLI {
-            let reload = Process()
-            reload.executableURL = URL(fileURLWithPath: hs)
-            reload.arguments = ["-c", "hs.reload()"]
-            try? reload.run()
+        // The running Hammerspoon reads the real ~/.hammerspoon, so reload it only when that is the file edited here
+        // (tests point homeDirectory at a temporary folder and must not reload the user's Hammerspoon).
+        let editsRealHome = homeDirectory.standardizedFileURL.path
+            == FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+        guard editsRealHome, let hs = Self.hammerspoonCLI else {
+            return .success("Updated ~/.hammerspoon/init.lua for \(functionName)() → \(tokens.joined(separator: " ")). Reload Hammerspoon to use it (a backup was saved).")
         }
+        let reload = Process()
+        reload.executableURL = URL(fileURLWithPath: hs)
+        reload.arguments = ["-c", "hs.reload()"]
+        try? reload.run()
         return .success("Updated ~/.hammerspoon/init.lua for \(functionName)() → \(tokens.joined(separator: " ")) and reloaded Hammerspoon.")
     }
 
