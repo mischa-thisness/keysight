@@ -235,5 +235,47 @@ class NoDesktopTests(IsolatedConfigTestCase):
         self.assertIsNone(ks.live_error_response("[1]", RuntimeError("x"))["id"])
 
 
+
+class PortDiscoveryTests(IsolatedConfigTestCase):
+    """The proxy and the config printer use one rule: KEYSIGHT_MCP_PORT, else agent_mcp_port, else 18430."""
+
+    def _set_config_port(self, port: Any) -> None:
+        self.store.config_path.write_text(json.dumps({"agent_mcp_port": port}), encoding="utf-8")
+
+    def _printed_url(self) -> str:
+        import contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+            ks.print_client_config("http")
+        return json.loads(buf.getvalue())["mcpServers"]["keysight"]["url"]
+
+    def test_config_port_is_used_when_env_is_unset(self) -> None:
+        os.environ.pop("KEYSIGHT_MCP_PORT", None)
+        self._set_config_port(19555)
+        self.assertEqual(ks.live_base_url(self.store), "http://127.0.0.1:19555")
+        self.assertEqual(self._printed_url(), "http://127.0.0.1:19555/mcp")
+
+    def test_env_port_wins_and_invalid_env_is_ignored(self) -> None:
+        self._set_config_port(19555)
+        os.environ["KEYSIGHT_MCP_PORT"] = "19666"
+        self.assertEqual(ks.live_base_url(self.store), "http://127.0.0.1:19666")
+        os.environ["KEYSIGHT_MCP_PORT"] = "not-a-port"
+        self.assertEqual(ks.live_base_url(self.store), "http://127.0.0.1:19555")
+        self.assertEqual(self._printed_url(), "http://127.0.0.1:19555/mcp")
+
+    def test_default_port_without_env_or_config(self) -> None:
+        os.environ.pop("KEYSIGHT_MCP_PORT", None)
+        self.assertEqual(ks.live_base_url(self.store), f"http://127.0.0.1:{ks.DEFAULT_PORT}")
+
+    def test_stdio_config_uses_an_absolute_script_path(self) -> None:
+        import contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            ks.print_client_config("stdio")
+        script = json.loads(buf.getvalue())["mcpServers"]["keysight"]["args"][0]
+        self.assertTrue(Path(script).is_absolute())
+        self.assertTrue(Path(script).is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

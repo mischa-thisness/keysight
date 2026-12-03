@@ -119,6 +119,35 @@ if cmd == "-h" || cmd == "--help" || cmd == "help" {
     exit(0)
 }
 
+/// The shared config folder: `KEYSIGHT_CONFIG_DIR`, else ~/.config/keysight (as KeySight.app and Python use).
+func sharedConfigDir() -> URL {
+    let env = ProcessInfo.processInfo.environment
+    if let d = env["KEYSIGHT_CONFIG_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines), !d.isEmpty {
+        return URL(fileURLWithPath: (d as NSString).expandingTildeInPath, isDirectory: true)
+    }
+    return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/keysight", isDirectory: true)
+}
+
+func loadSharedConfig() -> [String: Any] {
+    guard let data = try? Data(contentsOf: sharedConfigDir().appendingPathComponent("config.json")),
+          let cfg = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return [:] }
+    return cfg
+}
+
+/// The agent API port, by the same rule as KeySight.app, KeySightWin and mcp/keysight_mcp.py:
+/// `KEYSIGHT_MCP_PORT` (1024-65535), else `agent_mcp_port` from config.json, else 18430.
+func resolveAgentPort() -> Int {
+    if let raw = ProcessInfo.processInfo.environment["KEYSIGHT_MCP_PORT"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+       let p = Int(raw), (1024...65535).contains(p) {
+        return p
+    }
+    if let n = loadSharedConfig()["agent_mcp_port"] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
+        let d = n.doubleValue
+        if d >= 1024 && d <= 65535 && d.rounded() == d { return Int(d) }
+    }
+    return 18430
+}
+
 /// Token an HTTP MCP client must send on every request: `KEYSIGHT_MCP_TOKEN`, else `agent_remote_token`
 /// from config.json, else the per-install token in `<config dir>/agent_token` (created 0600 if missing;
 /// the same file KeySight.app and mcp/keysight_mcp.py use).
@@ -127,15 +156,8 @@ func resolveAgentClientToken() -> String {
     if let t = env["KEYSIGHT_MCP_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
         return t
     }
-    let configDir: URL
-    if let d = env["KEYSIGHT_CONFIG_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines), !d.isEmpty {
-        configDir = URL(fileURLWithPath: (d as NSString).expandingTildeInPath, isDirectory: true)
-    } else {
-        configDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/keysight", isDirectory: true)
-    }
-    if let data = try? Data(contentsOf: configDir.appendingPathComponent("config.json")),
-       let cfg = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-       let t = (cfg["agent_remote_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+    let configDir = sharedConfigDir()
+    if let t = (loadSharedConfig()["agent_remote_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
         return t
     }
     let tokenPath = configDir.appendingPathComponent("agent_token").path
@@ -179,7 +201,7 @@ func resolvePythonServerScript() -> String {
 
 if cmd == "mcp-config" || cmd == "--mcp-config" {
     let client = (args.count > 1 ? args[1] : "http").lowercased()
-    let port = ProcessInfo.processInfo.environment["KEYSIGHT_MCP_PORT"] ?? "18430"
+    let port = resolveAgentPort()
     let url = "http://127.0.0.1:\(port)/mcp"
     let obj: [String: Any]
     if client == "stdio" || client == "claude" {

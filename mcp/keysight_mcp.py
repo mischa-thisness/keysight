@@ -2440,8 +2440,8 @@ LIVE_HANDSHAKE_TIMEOUT = 2.0
 
 
 def live_base_url(store: "KeySightStore") -> str:
-    env_port = os.environ.get("KEYSIGHT_MCP_PORT", "").strip()
-    port = env_port or str(store.resolve_port())
+    # One port rule everywhere: KEYSIGHT_MCP_PORT (1024-65535), else agent_mcp_port, else 18430.
+    port = store.resolve_port()
     return os.environ.get("KEYSIGHT_MCP_URL", f"http://127.0.0.1:{port}").rstrip("/")
 
 
@@ -2587,8 +2587,7 @@ def live_error_response(raw_line: str, err: Exception) -> Optional[Dict[str, Any
 def print_client_config(client: str) -> None:
     script_path = str(Path(__file__).resolve())
     store = KeySightStore()
-    env_port = os.environ.get("KEYSIGHT_MCP_PORT", "").strip()
-    port = env_port or str(store.resolve_port())
+    port = store.resolve_port()
     url = f"http://127.0.0.1:{port}/mcp"
     c = client.lower()
     if c in ("claude", "stdio"):
