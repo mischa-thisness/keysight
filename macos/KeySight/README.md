@@ -18,7 +18,7 @@
 
 KeySight automatically reads and merges **308 curated shortcuts across 34 app & system profiles** plus live data from:
 - **Live macOS `AXMenuBar` scraping** for **any** focused app on macOS with **1-click `AXPress` execution**
-- `~/.config/keysight/{config.json, custom_shortcuts.json, trainer_stats.json, keychron_profiles.json}`
+- `~/.config/keysight/{config.json, custom_shortcuts.json, keychron_profiles.json}` (KeySight also writes `trainer_stats.json` there when an agent records trainer results through `keysight_trainer`, but keeps its own trainer deck in `state.json` and does not read that file back)
 - `~/Library/Application Support/Spaceman/config.toml` (live workspace routing rules, custom modifier/shortcuts, Labs scratchpad)
 - `~/.hammerspoon/init.lua` (any `hs.hotkey.bind` user hotkeys)
 - `~/Library/Application Support/hex/settings.json`

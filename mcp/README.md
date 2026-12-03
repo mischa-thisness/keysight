@@ -3,7 +3,7 @@
 `keysight` ships as a **first-class, AI-agent-native shortcut, conflict-auditing, SM-2 training, and Keychron QMK/VIA platform** with zero cloud dependencies. Whenever `KeySight.app` (macOS), `KeySightWin.exe` (Windows 11), or `python3 mcp/keysight_mcp.py --http` is running, it exposes:
 
 - **Embedded Streamable HTTP MCP:** `POST http://127.0.0.1:18430/mcp` (zero runtime dependencies; protocols `2024-11-05`–`2026-01-26`)
-- **Universal Stdio & Standalone HTTP MCP:** `python3 mcp/keysight_mcp.py` (macOS / Windows / Linux, pure Python 3.9+ stdlib, zero pip packages, with full standalone catalog/config/trainer/Keychron fallback when the GUI app is closed) or native `KeySightWin.exe --mcp` (Windows, zero Python required)
+- **Universal Stdio & Standalone HTTP MCP:** `python3 mcp/keysight_mcp.py` (macOS / Windows / Linux, pure Python 3.9+ stdlib, zero pip packages, with a standalone fallback when the GUI app is closed: a 29-shortcut core catalog plus your VS Code / Antigravity keybindings, custom shortcuts, config, trainer stats and Keychron profiles; the desktop apps' full curated catalog is only available while they run) or native `KeySightWin.exe --mcp` (Windows, zero Python required)
 - **Local REST API v1 + OpenAPI 3.1:** `GET http://127.0.0.1:18430/openapi.json`, `GET /api/v1/{status|shortcuts|apps|conflicts|config}`, and `POST /api/v1/tool/<name>`
 - **Live Server-Sent Events (SSE):** `GET http://127.0.0.1:18430/api/v1/events`
 - **Agent Discovery Manifest:** `GET http://127.0.0.1:18430/.well-known/agent.json`

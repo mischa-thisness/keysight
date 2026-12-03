@@ -35,7 +35,7 @@ Licensed under the [MIT License](LICENSE).
 
 - **AI-Native / Full Read & Write MCP Controllability (Zero Dependencies):**
   - **Embedded Streamable HTTP MCP (`http://127.0.0.1:18430/mcp`):** Built directly into both macOS `KeySight.app` (Swift) and Windows `KeySightWin.exe` (C#) — connect Antigravity, Cursor, Claude Code, Codex, VS Code, Windsurf, or OpenAI Agents with zero Python/Node runtime required.
-  - **Universal Stdio & Headless HTTP MCP:** Pure Python 3.9+ stdlib server (`mcp/keysight_mcp.py`, macOS/Windows/Linux, zero pip dependencies, supporting live proxy + full offline/standalone fallback + `--http` mode + isolated `--self-test`) PLUS native zero-Python `KeySightWin.exe --mcp` on Windows.
+  - **Universal Stdio & Headless HTTP MCP:** Pure Python 3.9+ stdlib server (`mcp/keysight_mcp.py`, macOS/Windows/Linux, zero pip dependencies, supporting live proxy + a standalone fallback when the desktop app is closed (a 29-shortcut core catalog plus your VS Code / Antigravity keybindings, custom shortcuts, config and trainer stats) + `--http` mode + isolated `--self-test`) PLUS native zero-Python `KeySightWin.exe --mcp` on Windows.
   - **10 Intent-Shaped Read & Write Tools + 4 Live Resources + 3 Prompts:** Full agent control over live HUD overlays, cross-app shortcut search, conflict & occupancy auditing, custom shortcut CRUD/import/export, interactive SM-2 spaced-repetition drills, Keychron Q12 HE QMK/VIA layer profiles, config updates, and instant live config reloads.
   - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time SSE stream, plus repo-root [llms.txt](llms.txt), [AGENTS.md](AGENTS.md), and portable [skills/keysight/SKILL.md](skills/keysight/SKILL.md).
   - **Built-In Safety Guardrails:** Loopback-only (`127.0.0.1:18430`) default, browser `Origin:` CSRF rejection and `Host:` DNS-rebinding guard (`403`), `Cache-Control: no-store`, a per-install Bearer token required on every route (constant-time compare), master kill switch (`agent_mcp_enabled`), automatic secret redaction, and an opt-in, user-confirmed hardware EEPROM flash guard (`agent_allow_hardware_flash` plus an on-screen prompt per flash and a keycode allowlist).
@@ -75,7 +75,7 @@ Works with Antigravity, Cursor, Claude Code, Codex, Windsurf, and OpenAI Agents:
 Every HTTP route requires the per-install token from `~/.config/keysight/agent_token` (created on first run). Print a ready-to-paste snippet that already contains it with `python3 mcp/keysight_mcp.py --print-config http`, `KeySightWin.exe --mcp-config http`, or `keysight mcp-config http` (use `vscode` instead of `http` for `.vscode/mcp.json`). The stdio servers in Option B need no token setup.
 
 **Option B — Stdio MCP (Claude Desktop / Offline Fallback / Zero-Python Windows):**
-- **Cross-platform Python 3.9+ stdlib** (proxies live `:18430/mcp`, with full real offline/config/catalog fallback):
+- **Cross-platform Python 3.9+ stdlib** (proxies live `:18430/mcp`; when the app is closed it answers from its own standalone engine with a 29-shortcut core catalog, your editor keybindings, custom shortcuts, config and trainer stats, not the desktop apps' full catalog):
   ```json
   { "mcpServers": { "keysight": { "command": "python3", "args": ["/path/to/keysight/mcp/keysight_mcp.py"] } } }
   ```
@@ -259,7 +259,7 @@ Both desktop apps and `mcp/keysight_mcp.py` share a clean, portable configuratio
   - If `config.json` cannot be parsed after a hand edit, the agent API, remote access and hardware flashing are treated as off (fail closed), the error is logged and reported as `config_unreadable`, and KeySight never overwrites the file; fix the JSON to restore your settings.
 - `agent_token` — Per-install random API token (owner-only file, created on first run). Every HTTP request must send it as `Authorization: Bearer <token>`; delete the file to rotate it, then re-run the config printer.
 - `custom_shortcuts.json` — Portable custom user shortcuts. Both desktop apps write every add, edit and delete made in their UI to this file, and `keysight_reload` and the next launch read it back. Deleted ids are kept in its `deleted_ids` list so a stale copy cannot bring them back.
-- `trainer_stats.json` — Portable SM-2 spaced-repetition mastery & review deck state.
+- `trainer_stats.json` — SM-2 mastery and review-deck summary, written when an agent records or resets trainer results through `keysight_trainer` and read by the standalone MCP engines when the desktop app is closed. The desktop apps keep their own deck in `state.json` and do not load this file at start-up, so copying it to another machine does not move trainer progress there.
 - `keychron_profiles.json` — Saved Keychron Q12 HE / QMK/VIA layer & rotary encoder studio profiles.
 - `keychron-backups/` — Keychron Studio firmware backups (`q12he_<yyyy-MM-dd_HH-mm-ss>_<label>.json`, labels `manual`, `pre_write`, `pre_restore`) and agent `export_profile` files, listed newest first. Backups that older versions saved in `~/Library/Application Support/KeySight/keychron-backups` (macOS) or `%LOCALAPPDATA%\KeySightWin\keychron-backups` (Windows) are still listed and restorable but are not moved.
 

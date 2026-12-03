@@ -18,7 +18,7 @@
 
 KeySightWin merges **271 curated shortcuts across 29 app & system profiles** plus live data from:
 - **Windows UI Automation (`UIAutomationClient`)**: Live menu/ribbon/toolbar scraping + 1-click `InvokePattern` execution + Mouse-to-Shortcut Coach (`AutomationElement.FromPoint`)
-- **Shared Cross-OS Config (`~/.config/keysight/`)**: `config.json`, `custom_shortcuts.json`, `trainer_stats.json`, `keychron_profiles.json`
+- **Shared Cross-OS Config (`~/.config/keysight/`)**: `config.json`, `custom_shortcuts.json`, `keychron_profiles.json`. The tray app also writes `trainer_stats.json` there when an agent records trainer results through `keysight_trainer` (and `KeySightWin.exe --mcp` reads it when the tray app is closed), but keeps its own trainer deck in `state.json` and does not load that file at start-up
 - **PowerToys**: All modules (`FancyZones`, `Peek`, `LightSwitch`, `Keyboard Manager`, etc.) with live enabled/disabled tracking
 - **Hex (`%APPDATA%\hex\settings.json`)**: Right Alt dictation, Paste Last, Annotate, F19
 - **Raycast**: Logs (`Double-Tap Win`), PowerShell Script Commands, and extensions
