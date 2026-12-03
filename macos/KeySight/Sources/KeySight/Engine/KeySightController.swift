@@ -14,8 +14,9 @@ public struct RunningAppInfo: Identifiable, Hashable {
 @MainActor
 public final class KeySightController: ObservableObject {
     // MARK: - Active Frontmost App State (tracks last non-KeySight app)
-    @Published public var activeAppBundleID: String = "com.google.antigravity"
-    @Published public var activeAppName: String = "Antigravity"
+    // Neutral until the first real app is captured (KeySight itself may be frontmost at launch).
+    @Published public var activeAppBundleID: String = ""
+    @Published public var activeAppName: String = "No active app"
     @Published public var activeAppPID: pid_t = 0
     @Published public var activeAppIcon: NSImage? = nil
     @Published public var runningApps: [RunningAppInfo] = []
@@ -1255,10 +1256,15 @@ public final class KeySightController: ObservableObject {
         let matched = (matchID.flatMap { id in pool.first(where: { $0.id == id }) })
             ?? pool.first(where: { $0.tokens == tokens || $0.title.caseInsensitiveCompare(title) == .orderedSame })
 
-        let targetID = matched?.id ?? PersistenceStore.missedCardID(appID: canonicalActiveAppID, title: title)
-        var card = state.cards[targetID] ?? SM2CardState()
-        card.recordMouseMiss()
-        state.cards[targetID] = card
+        // Only a miss on a known shortcut gets a card: a card for an unmatched control would never be shown,
+        // drilled or referenced, and would only grow state and tracked_cards.
+        var missCount = 1
+        if let matched {
+            var card = state.cards[matched.id] ?? SM2CardState()
+            card.recordMouseMiss()
+            state.cards[matched.id] = card
+            missCount = card.mouseMisses
+        }
         state.totalMouseMissesCaught += 1
         scheduleSaveState()
 
@@ -1268,7 +1274,7 @@ public final class KeySightController: ObservableObject {
             subtitle: matched?.description ?? "Use this key combo instead of clicking in \(activeAppName).",
             tokens: tokens,
             appName: activeAppName,
-            badge: "Clicked \(card.mouseMisses)×"
+            badge: "Clicked \(missCount)×"
         ), duration: 3.6)
     }
 

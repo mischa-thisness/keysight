@@ -407,6 +407,7 @@ public final class LiveConfigParser: @unchecked Sendable {
         guard let text = try? String(contentsOf: path, encoding: .utf8) else { return }
         result.syncedSources.append("~/.config/ghostty/config")
 
+        var seenActionIDs: Set<String> = []
         for line in text.split(separator: "\n") {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             guard trimmed.hasPrefix("keybind"), !trimmed.hasPrefix("#") else { continue }
@@ -420,8 +421,9 @@ public final class LiveConfigParser: @unchecked Sendable {
             }
             let tokens = parsePlusChordToMacTokens(chordRaw)
             if !tokens.isEmpty {
+                let actionID = actionRaw.replacingOccurrences(of: ":", with: "_")
                 result.extraShortcuts.append(ShortcutItem(
-                    id: "gh.live.\(actionRaw.replacingOccurrences(of: ":", with: "_"))",
+                    id: Self.ghosttyLiveID(actionID: actionID, chord: chordRaw, seen: &seenActionIDs),
                     appID: "com.mitchellh.ghostty",
                     appName: "Ghostty",
                     category: "Live Ghostty Config",
@@ -433,6 +435,22 @@ public final class LiveConfigParser: @unchecked Sendable {
                 ))
             }
         }
+    }
+
+    /// `gh.live.<action>` for the first keybind of an action (ShortcutRebindEngine turns that ID back into the
+    /// action it rewrites). A further keybind for the same action gets `gh.livedup.<chord>.<action>`, so it is
+    /// listed too instead of being dropped as a duplicate ID, and is never mistaken for a rebind target.
+    static func ghosttyLiveID(actionID: String, chord: String, seen: inout Set<String>) -> String {
+        if seen.insert(actionID).inserted { return "gh.live.\(actionID)" }
+        let chordID = chord.lowercased().map { $0.isLetter || $0.isNumber ? String($0) : "_" }.joined()
+        return "gh.livedup.\(chordID).\(actionID)"
+    }
+
+    /// `tmux.live.<key>` for the prefix table (the IDs older releases used), `tmux.live.<table>.<key>` for root
+    /// (`bind -n`) and named (`-T`) tables, so the same key bound in two tables yields two shortcuts.
+    static func tmuxLiveID(table: String, safeKey: String) -> String {
+        let safeTable = table.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+        return safeTable == "prefix" ? "tmux.live.\(safeKey)" : "tmux.live.\(safeTable).\(safeKey)"
     }
 
     // MARK: - 6. tmux.conf (Live prefix & custom keybindings)
@@ -460,9 +478,13 @@ public final class LiveConfigParser: @unchecked Sendable {
                 let parts = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
                 var idx = 1
                 var noPrefix = false
+                var table = "prefix"
                 while idx < parts.count && parts[idx].hasPrefix("-") {
-                    if parts[idx] == "-n" { noPrefix = true }
-                    if parts[idx] == "-T" { idx += 1 }
+                    if parts[idx] == "-n" { noPrefix = true; table = "root" }
+                    if parts[idx] == "-T" {
+                        if idx + 1 < parts.count { table = parts[idx + 1] }
+                        idx += 1
+                    }
                     idx += 1
                 }
                 guard idx + 1 < parts.count else { continue }
@@ -473,8 +495,11 @@ public final class LiveConfigParser: @unchecked Sendable {
                 let fullTokens = noPrefix ? keyToks : (prefixTokens + ["then"] + keyToks)
                 let safeID = keyToken.lowercased().filter { $0.isLetter || $0.isNumber }
                 if !safeID.isEmpty {
+                    let tmuxID = Self.tmuxLiveID(table: table, safeKey: safeID)
+                    // tmux applies binds in order, so a later bind of the same key in the same table wins.
+                    result.extraShortcuts.removeAll { $0.id == tmuxID }
                     result.extraShortcuts.append(ShortcutItem(
-                        id: "tmux.live.\(safeID)",
+                        id: tmuxID,
                         appID: "com.mitchellh.ghostty",
                         appName: "Ghostty / tmux",
                         category: "Live ~/.tmux.conf",
@@ -572,6 +597,23 @@ public final class LiveConfigParser: @unchecked Sendable {
 
     // MARK: - 9. Chrome Extensions (macOS Preferences + _locales parity with Windows!)
 
+    /// Chrome version folders ("1.10.0_0") compared part by part as numbers, so 1.10 is newer than 1.9.
+    /// Non-numeric parts compare as text.
+    static func extensionVersionIsNewer(_ a: String, than b: String) -> Bool {
+        let pa = a.split(whereSeparator: { $0 == "." || $0 == "_" }).map(String.init)
+        let pb = b.split(whereSeparator: { $0 == "." || $0 == "_" }).map(String.init)
+        for i in 0..<max(pa.count, pb.count) {
+            let x = i < pa.count ? pa[i] : "0"
+            let y = i < pb.count ? pb[i] : "0"
+            if let nx = Int(x), let ny = Int(y) {
+                if nx != ny { return nx > ny }
+            } else if x != y {
+                return x > y
+            }
+        }
+        return false
+    }
+
     /// Extension id -> display name from the newest version folder of each installed extension. Cached until an
     /// extension folder is added, removed or gains a new version folder (their mtimes are the signature).
     private func chromeExtensionNames(extDir: URL) -> (signature: String, names: [String: String]) {
@@ -588,7 +630,7 @@ public final class LiveConfigParser: @unchecked Sendable {
             for d in dirs {
                 let eid = d.lastPathComponent
                 guard let versions = try? FileManager.default.contentsOfDirectory(at: d, includingPropertiesForKeys: nil) else { continue }
-                let sortedVers = versions.sorted { $0.lastPathComponent > $1.lastPathComponent }
+                let sortedVers = versions.sorted { Self.extensionVersionIsNewer($0.lastPathComponent, than: $1.lastPathComponent) }
                 guard let firstVer = sortedVers.first else { continue }
                 let manURL = firstVer.appendingPathComponent("manifest.json")
                 guard let mData = try? Data(contentsOf: manURL),

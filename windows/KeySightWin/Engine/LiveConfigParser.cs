@@ -819,7 +819,7 @@ public sealed class LiveConfigParser
             try
             {
                 man = Directory.GetDirectories(dir)
-                    .OrderByDescending(v => Path.GetFileName(v), StringComparer.Ordinal)
+                    .OrderByDescending(v => Path.GetFileName(v), Comparer<string>.Create(CompareExtensionVersions))
                     .Select(v => Path.Combine(v, "manifest.json"))
                     .FirstOrDefault(File.Exists);
             }
@@ -854,6 +854,24 @@ public sealed class LiveConfigParser
         }
         _extensionNames = (sig, extNames);
         return (sig, extNames);
+    }
+
+    /// <summary>Chrome version folders ("1.10.0_0") compared part by part as numbers, so 1.10 is newer than
+    /// 1.9. Non-numeric parts compare as text.</summary>
+    internal static int CompareExtensionVersions(string? a, string? b)
+    {
+        var pa = (a ?? "").Split('.', '_');
+        var pb = (b ?? "").Split('.', '_');
+        for (int i = 0; i < Math.Max(pa.Length, pb.Length); i++)
+        {
+            string x = i < pa.Length ? pa[i] : "0";
+            string y = i < pb.Length ? pb[i] : "0";
+            int c = long.TryParse(x, out long nx) && long.TryParse(y, out long ny)
+                ? nx.CompareTo(ny)
+                : string.CompareOrdinal(x, y);
+            if (c != 0) return c;
+        }
+        return 0;
     }
 
     private static void ParseChromeExtensions(LiveParseResult res, Dictionary<string, string> extNames)

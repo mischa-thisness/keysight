@@ -290,7 +290,10 @@ if cmd == "audit" && !args.contains("--hud") {
 var urlString = "keysight://\(cmd)"
 if cmd == "search" && args.count > 1 {
     let q = args.dropFirst().joined(separator: " ")
-    let enc = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? q
+    // .urlQueryAllowed keeps '&', '=', '+' and '#', which would end or change the q value.
+    var allowed = CharacterSet.urlQueryAllowed
+    allowed.remove(charactersIn: "&=+#")
+    let enc = q.addingPercentEncoding(withAllowedCharacters: allowed) ?? q
     urlString = "keysight://search?q=\(enc)"
 }
 

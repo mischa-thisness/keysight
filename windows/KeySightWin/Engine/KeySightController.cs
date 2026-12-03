@@ -44,8 +44,9 @@ public sealed class KeySightController : IDisposable
     private LiveParseResult _lastLive = new();
 
     // Active Foreground App State (last non-KeySight window)
-    public string ActiveAppProcess { get; private set; } = "Antigravity";
-    public string ActiveAppName { get; private set; } = "Antigravity";
+    // Neutral until the first real app is captured (KeySight itself may be foreground at launch).
+    public string ActiveAppProcess { get; private set; } = "";
+    public string ActiveAppName { get; private set; } = "No active app";
     public IntPtr ActiveWindowHwnd { get; private set; } = IntPtr.Zero;
     public int ActiveAppPid { get; private set; }
     public List<RunningAppInfo> RunningApps { get; private set; } = new();

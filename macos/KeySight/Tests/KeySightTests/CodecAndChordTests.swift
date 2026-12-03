@@ -177,6 +177,24 @@ final class KeyCodeMapTests: XCTestCase {
         XCTAssertTrue(KeyCodeMap.parseChords(from: LiveConfigParser.parseKeySequenceToMacTokens("cmd+k cmd+s")).isEmpty)
     }
 
+    func testLiveIDsDoNotCollide() {
+        var seen: Set<String> = []
+        XCTAssertEqual(LiveConfigParser.ghosttyLiveID(actionID: "new_tab", chord: "cmd+t", seen: &seen), "gh.live.new_tab")
+        XCTAssertEqual(LiveConfigParser.ghosttyLiveID(actionID: "new_tab", chord: "ctrl+shift+t", seen: &seen),
+                       "gh.livedup.ctrl_shift_t.new_tab")
+        XCTAssertFalse(LiveConfigParser.ghosttyLiveID(actionID: "new_tab", chord: "cmd+n", seen: &seen).hasPrefix("gh.live."))
+        XCTAssertEqual(LiveConfigParser.tmuxLiveID(table: "prefix", safeKey: "c"), "tmux.live.c")
+        XCTAssertEqual(LiveConfigParser.tmuxLiveID(table: "root", safeKey: "c"), "tmux.live.root.c")
+        XCTAssertEqual(LiveConfigParser.tmuxLiveID(table: "copy-mode-vi", safeKey: "v"), "tmux.live.copy-mode-vi.v")
+    }
+
+    func testExtensionVersionsCompareNumerically() {
+        XCTAssertTrue(LiveConfigParser.extensionVersionIsNewer("1.10.0_0", than: "1.9.0_0"))
+        XCTAssertFalse(LiveConfigParser.extensionVersionIsNewer("1.9.0_0", than: "1.10.0_0"))
+        XCTAssertTrue(LiveConfigParser.extensionVersionIsNewer("2.0_1", than: "2.0_0"))
+        XCTAssertFalse(LiveConfigParser.extensionVersionIsNewer("3.1", than: "3.1"))
+    }
+
     func testSequencesAndGesturesAreNotChords() {
         XCTAssertTrue(KeyCodeMap.parseChords(from: ["⌘", "K", "then", "⌘", "S"]).isEmpty)
         XCTAssertTrue(KeyCodeMap.parseChords(from: ["⌘", "Click"]).isEmpty)
