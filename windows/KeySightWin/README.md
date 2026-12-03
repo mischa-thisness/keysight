@@ -60,7 +60,7 @@ KeySightWin.exe --mcp-config http
 
 ## Saved State
 
-Pins, mastery, trainer cards, overrides, UI-created custom shortcuts and settings live in `%LOCALAPPDATA%\KeySightWin\state.json`, which carries a `SchemaVersion` field. Fields missing from an older file take their defaults, and unknown fields are ignored. If the file cannot be read, KeySight never overwrites it: it is renamed to `state.corrupt-<timestamp>.json` in the same folder, the app starts with defaults, and a notice is shown and logged. A file written by a newer version is copied to `state.from-v<N>-<timestamp>.json` before this version saves over it.
+Pins, mastery, trainer cards, overrides, UI-created custom shortcuts and settings live in `%LOCALAPPDATA%\KeySightWin\state.json`, which carries a `SchemaVersion` field. Fields missing from an older file take their defaults, and unknown fields are ignored. If the file cannot be read, KeySight never overwrites it: it is renamed to `state.corrupt-<timestamp>.json` in the same folder, the app starts with defaults, and a notice is shown and logged. A file written by a newer version is copied to `state.from-v<N>-<timestamp>.json` before this version saves over it. Items read from VS Code / Antigravity `keybindings.json` have ids derived from the entry's command and `when` clause (the key is added only when that pair occurs twice), the same on macOS, Windows and the MCP server (`spec/live_keybinding_ids.json`), so editing other lines of the file keeps overrides, pins and trainer history on the right command. Schema version 2 introduced these ids; on the first launch after upgrading, entries stored under the old position-based ids are moved to the new ids by matching them against the current `keybindings.json`.
 
 ## Build & Self-Test
 

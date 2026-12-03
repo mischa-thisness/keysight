@@ -1,0 +1,162 @@
+{
+  "description": "Stable ids for live VS Code / Antigravity keybindings.json entries. mcp/keysight_mcp.py, the Swift app and the C# app must all produce exactly these ids (each platform's tests read this file).",
+  "rule": [
+    "Entries count when they are objects whose 'key' and 'command' are strings that are non-empty after trimming and whose command does not start with '-' (a removal). Other entries get no id and do not affect other ids.",
+    "base = trimmed command + '\n' + when clause with runs of whitespace collapsed to one space and the ends trimmed ('' when 'when' is missing or not a string).",
+    "If two or more counted entries in the same file share base, material = base + '\n' + key lower-cased with whitespace collapsed; otherwise material = base.",
+    "The n-th entry (n >= 2, file order) with the same material uses material + '\n' + n.",
+    "id = 'ide.live.' + app slug + '.' + 64-bit FNV-1a of the UTF-8 bytes of material, as 16 lower-case hex digits."
+  ],
+  "app_slugs": {
+    "VS Code": "vscode",
+    "Antigravity": "antigravity"
+  },
+  "hash_cases": [
+    {
+      "text": "",
+      "fnv1a64": "cbf29ce484222325"
+    },
+    {
+      "text": "a",
+      "fnv1a64": "af63dc4c8601ec8c"
+    },
+    {
+      "text": "workbench.action.showCommands\n",
+      "fnv1a64": "1d14c3bcefaadebb"
+    },
+    {
+      "text": "ümlaut ⌘",
+      "fnv1a64": "80f0c71eafc4b101"
+    }
+  ],
+  "files": [
+    {
+      "name": "distinct commands",
+      "app_slug": "vscode",
+      "entries": [
+        {
+          "key": "cmd+shift+p",
+          "command": "workbench.action.showCommands"
+        },
+        {
+          "key": "ctrl+`",
+          "command": "workbench.action.terminal.toggleTerminal",
+          "when": "terminal.active"
+        },
+        {
+          "key": "cmd+k cmd+s",
+          "command": "workbench.action.openGlobalKeybindings"
+        }
+      ],
+      "expected": [
+        {
+          "index": 0,
+          "id": "ide.live.vscode.1d14c3bcefaadebb"
+        },
+        {
+          "index": 1,
+          "id": "ide.live.vscode.bd2a00f7048d9670"
+        },
+        {
+          "index": 2,
+          "id": "ide.live.vscode.b393ec666a5674e2"
+        }
+      ]
+    },
+    {
+      "name": "same command and when, told apart by key; exact duplicates by occurrence",
+      "app_slug": "vscode",
+      "entries": [
+        {
+          "key": "cmd+d",
+          "command": "editor.action.addSelectionToNextFindMatch",
+          "when": "editorFocus"
+        },
+        {
+          "key": "ctrl+d",
+          "command": "editor.action.addSelectionToNextFindMatch",
+          "when": "editorFocus"
+        },
+        {
+          "key": "CTRL+D",
+          "command": "editor.action.addSelectionToNextFindMatch",
+          "when": "editorFocus"
+        },
+        {
+          "key": "cmd+d",
+          "command": "editor.action.addSelectionToNextFindMatch",
+          "when": "editorTextFocus"
+        }
+      ],
+      "expected": [
+        {
+          "index": 0,
+          "id": "ide.live.vscode.29e5ca02fd88a0ab"
+        },
+        {
+          "index": 1,
+          "id": "ide.live.vscode.9e8a11fd6213dc92"
+        },
+        {
+          "index": 2,
+          "id": "ide.live.vscode.75b815b40af9714e"
+        },
+        {
+          "index": 3,
+          "id": "ide.live.vscode.010cfe30de5bfdb7"
+        }
+      ]
+    },
+    {
+      "name": "skipped entries and normalisation",
+      "app_slug": "antigravity",
+      "entries": [
+        "not an object",
+        {
+          "key": "cmd+j",
+          "command": "-workbench.action.togglePanel"
+        },
+        {
+          "key": 5,
+          "command": "numeric.key"
+        },
+        {
+          "key": "   ",
+          "command": "blank.key"
+        },
+        {
+          "key": "cmd+b",
+          "command": ""
+        },
+        {
+          "key": " alt+enter ",
+          "command": " agent.accept ",
+          "when": "  inChat   &&  !inputFocus "
+        },
+        {
+          "key": "alt+enter",
+          "command": "agent.accept",
+          "when": 7
+        },
+        {
+          "key": "alt+x",
+          "command": "agent.accept"
+        }
+      ],
+      "expected": [
+        {
+          "index": 5,
+          "id": "ide.live.antigravity.ef93d0e1a6056cb2"
+        },
+        {
+          "index": 6,
+          "id": "ide.live.antigravity.4fece2381cab6eca"
+        },
+        {
+          "index": 7,
+          "id": "ide.live.antigravity.52ebf37ef376775c"
+        }
+      ]
+    }
+  ]
+}

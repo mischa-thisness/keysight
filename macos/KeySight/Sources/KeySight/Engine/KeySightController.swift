@@ -186,6 +186,14 @@ public final class KeySightController: ObservableObject {
     public func applyLiveConfig(_ live: LiveConfigParser.LiveSyncResult) {
         lastLiveResult = live
         configWatcher?.setUserKeyEquivalentFiles(live.userKeyEquivalentFiles)
+        if state.pendingLiveIDMigration {
+            // Once after upgrading a version 1 state.json: move entries off the old positional live ids.
+            var copy = state
+            LiveKeybindingIDs.remapLegacyIDs(&copy, legacyToNew: live.legacyLiveIDs)
+            copy.pendingLiveIDMigration = false
+            state = copy
+            saveState()
+        }
         rebuildCatalog()
     }
 

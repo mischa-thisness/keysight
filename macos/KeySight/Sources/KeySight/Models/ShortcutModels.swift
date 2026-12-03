@@ -479,7 +479,8 @@ public struct KeySightSettings: Codable, Equatable, Sendable {
 public struct PersistedState: Codable, Sendable {
     /// Version of the state.json layout this build writes. Raise it together with a step in
     /// `PersistenceStore.migrate` whenever a field changes meaning.
-    public static let currentSchemaVersion = 1
+    /// Version 2: live keybindings.json items have content-derived ids (see `LiveKeybindingIDs`).
+    public static let currentSchemaVersion = 2
 
     /// Files written before this field existed have the version 1 layout.
     public var schemaVersion: Int = PersistedState.currentSchemaVersion
@@ -501,12 +502,16 @@ public struct PersistedState: Codable, Sendable {
     public var totalMouseMissesCaught: Int = 0
     public var dailyStreakDays: Int = 1
     public var lastActiveDay: String = ""
+    /// Set when a version 1 file is upgraded: overrides, cards and pins of live keybindings.json items still use
+    /// positional ids and are moved to the stable ids after the next live config parse.
+    public var pendingLiveIDMigration: Bool = false
 
     public init() {}
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion, pinnedIDs, masteredIDs, overrides, customShortcuts, cards, settings
         case totalShortcutsUsedLive, totalMouseMissesCaught, dailyStreakDays, lastActiveDay
+        case pendingLiveIDMigration
     }
 
     /// Missing fields keep their defaults, so a release that adds a field still reads older files.
@@ -526,6 +531,7 @@ public struct PersistedState: Codable, Sendable {
         totalMouseMissesCaught = try c.value(.totalMouseMissesCaught, or: d.totalMouseMissesCaught)
         dailyStreakDays = try c.value(.dailyStreakDays, or: d.dailyStreakDays)
         lastActiveDay = try c.value(.lastActiveDay, or: d.lastActiveDay)
+        pendingLiveIDMigration = try c.value(.pendingLiveIDMigration, or: d.pendingLiveIDMigration)
     }
 }
 

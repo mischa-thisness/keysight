@@ -494,7 +494,8 @@ public sealed class PersistedState : IJsonOnDeserializing
 {
     /// <summary>Version of the state.json layout this build writes. Raise it together with a step in
     /// <c>PersistenceStore.Migrate</c> whenever a field changes meaning.</summary>
-    public const int CurrentSchemaVersion = 1;
+    /// Version 2: live keybindings.json items have content-derived ids (see <c>LiveKeybindingIds</c>).
+    public const int CurrentSchemaVersion = 2;
 
     /// <summary>Files written before this field existed have the version 1 layout.</summary>
     public int SchemaVersion { get; set; } = CurrentSchemaVersion;
@@ -524,4 +525,8 @@ public sealed class PersistedState : IJsonOnDeserializing
     public int TotalMouseMissesCaught { get; set; }
     public int DailyStreakDays { get; set; } = 1;
     public string LastActiveDay { get; set; } = "";
+
+    /// <summary>Set when a version 1 file is upgraded: overrides, cards and pins of live keybindings.json items
+    /// still use positional ids and are moved to the stable ids after the next live config parse.</summary>
+    public bool PendingLiveIdMigration { get; set; }
 }

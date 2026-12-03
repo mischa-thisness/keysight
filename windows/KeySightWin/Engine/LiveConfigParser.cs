@@ -16,6 +16,8 @@ public sealed class LiveParseResult
     public List<ShortcutItem> ExtraShortcuts { get; } = new();
     public List<HotkeyAuditEntry> AuditEntries { get; } = new();
     public string PowerToysSummary { get; set; } = "";
+    /// <summary>Positional ids of live keybindings.json items from before state schema 2, mapped to their stable ids.</summary>
+    public Dictionary<string, string> LegacyLiveIds { get; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Appends another source's result, with the same precedence as parsing it after this one.</summary>
     internal void MergeFrom(LiveParseResult other)
@@ -27,6 +29,7 @@ public sealed class LiveParseResult
         ExtraShortcuts.AddRange(other.ExtraShortcuts);
         AuditEntries.AddRange(other.AuditEntries);
         if (!string.IsNullOrEmpty(other.PowerToysSummary)) PowerToysSummary = other.PowerToysSummary;
+        foreach (var kv in other.LegacyLiveIds) LegacyLiveIds[kv.Key] = kv.Value;
     }
 }
 
@@ -729,17 +732,19 @@ public sealed class LiveConfigParser
                 using var doc = JsonDocument.Parse(File.ReadAllText(t.Path), new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
                 if (doc.RootElement.ValueKind != JsonValueKind.Array) continue;
                 res.SyncedSources.Add(t.Label);
-                int idx = 0;
-                foreach (var entry in doc.RootElement.EnumerateArray())
+                var bindings = LiveKeybindingIds.Bindings(doc.RootElement);
+                var ids = LiveKeybindingIds.Ids(LiveKeybindingIds.AppSlug(t.AppId), bindings);
+                int legacyIdx = 0; // releases before state schema 2 numbered the entries that produced an item
+                for (int i = 0; i < bindings.Count; i++)
                 {
-                    string key = entry.TryGetProperty("key", out var kp) ? kp.GetString() ?? "" : "";
-                    string cmd = entry.TryGetProperty("command", out var cp) ? cp.GetString() ?? "" : "";
-                    if (string.IsNullOrWhiteSpace(key) || string.IsNullOrWhiteSpace(cmd) || cmd.StartsWith("-")) continue;
+                    string key = bindings[i].Key;
+                    string cmd = bindings[i].Command;
                     var toks = KeyCodeMap.ParseStringChordToTokens(key);
                     if (toks.Count == 0) continue;
+                    res.LegacyLiveIds[$"ide.live.{t.AppId.ToLowerInvariant()}.{legacyIdx++}"] = ids[i];
                     res.ExtraShortcuts.Add(new ShortcutItem
                     {
-                        Id = $"ide.live.{t.AppId.ToLowerInvariant()}.{idx++}",
+                        Id = ids[i],
                         AppId = t.AppId,
                         AppName = t.AppName,
                         Category = "Live User Keybindings",

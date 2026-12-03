@@ -66,7 +66,7 @@ public sealed class PersistenceStoreTests : IDisposable
         st.MasteredIds.Add("new.mastered");
         store.Save(st);
 
-        Assert.Contains("\"SchemaVersion\": 1", File.ReadAllText(path));
+        Assert.Contains($"\"SchemaVersion\": {PersistedState.CurrentSchemaVersion}", File.ReadAllText(path));
         var again = new PersistenceStore(path).Load();
         Assert.Equal(2, again.MasteredIds.Count);
         Assert.Equal(2, again.PinnedIds.Count);

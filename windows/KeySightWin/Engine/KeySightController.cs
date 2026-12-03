@@ -329,6 +329,13 @@ public sealed class KeySightController : IDisposable
     public void ApplyLiveResult(LiveParseResult live)
     {
         _lastLive = live;
+        if (State.PendingLiveIdMigration)
+        {
+            // Once after upgrading a version 1 state.json: move entries off the old positional live ids.
+            LiveKeybindingIds.RemapLegacyIds(State, live.LegacyLiveIds);
+            State.PendingLiveIdMigration = false;
+            SaveState();
+        }
         RebuildCatalog();
     }
 

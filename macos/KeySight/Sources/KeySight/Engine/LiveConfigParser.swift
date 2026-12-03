@@ -20,6 +20,9 @@ public final class LiveConfigParser: @unchecked Sendable {
         public var syncedSources: [String] = []
         /// Preference plists that contained NSUserKeyEquivalents in this scan (watched individually for changes).
         public var userKeyEquivalentFiles: [String] = []
+        /// Positional ids of live keybindings.json items from before state schema 2 (lower-cased), mapped to
+        /// their stable ids (see `LiveKeybindingIDs`).
+        public var legacyLiveIDs: [String: String] = [:]
 
         public init() {}
 
@@ -33,6 +36,7 @@ public final class LiveConfigParser: @unchecked Sendable {
             if !other.spacemanRulesSummary.isEmpty { spacemanRulesSummary = other.spacemanRulesSummary }
             syncedSources.append(contentsOf: other.syncedSources)
             userKeyEquivalentFiles.append(contentsOf: other.userKeyEquivalentFiles)
+            legacyLiveIDs.merge(other.legacyLiveIDs) { _, new in new }
         }
     }
 
@@ -509,15 +513,20 @@ public final class LiveConfigParser: @unchecked Sendable {
         for t in targets {
             guard let raw = try? String(contentsOf: t.url, encoding: .utf8),
                   let cleanData = stripJSONC(raw).data(using: .utf8),
-                  let arr = try? JSONSerialization.jsonObject(with: cleanData) as? [[String: Any]] else { continue }
+                  let arr = try? JSONSerialization.jsonObject(with: cleanData) as? [Any] else { continue }
             result.syncedSources.append(t.label)
-            for (idx, entry) in arr.enumerated() {
-                guard let key = entry["key"] as? String, !key.isEmpty,
-                      let cmd = entry["command"] as? String, !cmd.isEmpty, !cmd.hasPrefix("-") else { continue }
+            let bindings = LiveKeybindingIDs.bindings(from: arr)
+            let ids = LiveKeybindingIDs.ids(appSlug: LiveKeybindingIDs.appSlug(appName: t.appName), bindings: bindings)
+            // Releases before state schema 2 used the array position (and this slug) as the id.
+            let legacySlug = t.appName.lowercased().replacingOccurrences(of: " ", with: "")
+            for (binding, id) in zip(bindings, ids) {
+                let key = binding.key
+                let cmd = binding.command
+                result.legacyLiveIDs["ide.live.\(legacySlug).\(binding.index)"] = id
                 let toks = parsePlusChordToMacTokens(key)
                 guard !toks.isEmpty else { continue }
                 result.extraShortcuts.append(ShortcutItem(
-                    id: "ide.live.\(t.appName.lowercased().replacingOccurrences(of: " ", with: "")).\(idx)",
+                    id: id,
                     appID: t.appID,
                     appName: t.appName,
                     category: "Live User Keybindings",

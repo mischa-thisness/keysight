@@ -641,6 +641,101 @@ def parse_tokens(val: Any) -> List[str]:
     return []
 
 
+# Ids of live VS Code / Antigravity keybindings.json entries. The rule is shared with the Swift and C# apps and
+# pinned by spec/live_keybinding_ids.json: the id names the entry's content (command and when clause, plus the
+# key only when that pair occurs more than once), so editing other lines of the file never moves overrides,
+# pins or trainer cards to a different command.
+LIVE_IDE_APP_SLUGS = {"Antigravity": "antigravity", "Code": "vscode"}
+LIVE_ID_SCHEME = 2
+LEGACY_LIVE_ID_RE = re.compile(r"^ide\.live\.(?:antigravity|code|vscode)\.\d{1,6}$", re.IGNORECASE)
+
+
+def fnv1a64_hex(text: str) -> str:
+    """64-bit FNV-1a of the UTF-8 bytes, as 16 lower-case hex digits."""
+    h = 0xCBF29CE484222325
+    for b in text.encode("utf-8"):
+        h = ((h ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return f"{h:016x}"
+
+
+def keybinding_entries(arr: Any) -> List[Tuple[int, str, str, str]]:
+    """(array index, key, command, when) for every keybindings.json entry that binds a key to a command, in file
+    order. Removals ("-command") and entries without a string key and command are left out."""
+    out: List[Tuple[int, str, str, str]] = []
+    if not isinstance(arr, list):
+        return out
+    for idx, e in enumerate(arr):
+        if not isinstance(e, dict):
+            continue
+        key, cmd, when = e.get("key"), e.get("command"), e.get("when")
+        if not isinstance(key, str) or not isinstance(cmd, str):
+            continue
+        key, cmd = key.strip(), cmd.strip()
+        if not key or not cmd or cmd.startswith("-"):
+            continue
+        out.append((idx, key, cmd, when if isinstance(when, str) else ""))
+    return out
+
+
+def live_keybinding_ids(app_slug: str, entries: List[Tuple[int, str, str, str]]) -> List[str]:
+    """One stable id per entry of keybinding_entries(), in the same order."""
+    bases = [f"{cmd}\n{' '.join(when.split())}" for _, _, cmd, when in entries]
+    counts: Dict[str, int] = {}
+    for b in bases:
+        counts[b] = counts.get(b, 0) + 1
+    seen: Dict[str, int] = {}
+    ids: List[str] = []
+    for (_, key, _, _), base in zip(entries, bases):
+        material = base if counts[base] == 1 else f"{base}\n{' '.join(key.lower().split())}"
+        n = seen.get(material, 0) + 1
+        seen[material] = n
+        if n > 1:
+            material = f"{material}\n{n}"
+        ids.append(f"ide.live.{app_slug}.{fnv1a64_hex(material)}")
+    return ids
+
+
+def remap_legacy_live_ids(cards: Dict[str, Any], id_lists: Iterable[List[str]], legacy_to_new: Dict[str, str]) -> int:
+    """Moves state stored under positional ide.live ids (before LIVE_ID_SCHEME 2) to the stable ids.
+    legacy_to_new is keyed by lower-cased legacy id. An entry already stored under the new id is kept."""
+    moved = 0
+    for old in [k for k in cards if LEGACY_LIVE_ID_RE.match(k)]:
+        new = legacy_to_new.get(old.lower())
+        if new is None:
+            continue
+        card = cards.pop(old)
+        cards.setdefault(new, card)
+        moved += 1
+    for ids in id_lists:
+        out: List[str] = []
+        for sid in ids:
+            new = legacy_to_new.get(sid.lower()) if isinstance(sid, str) and LEGACY_LIVE_ID_RE.match(sid) else None
+            if new is not None:
+                moved += 1
+                sid = new
+            if sid not in out:
+                out.append(sid)
+        ids[:] = out
+    return moved
+
+
+def live_ide_shortcuts(arr: Any, app_id: str, app_name: str) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
+    """Shortcut items for a parsed keybindings.json array, plus a map from the positional ids this server used
+    before LIVE_ID_SCHEME 2 (lower-cased) to the stable ids, for the one-time trainer stats migration."""
+    entries = keybinding_entries(arr)
+    ids = live_keybinding_ids(LIVE_IDE_APP_SLUGS.get(app_id, app_id.lower()), entries)
+    items: List[Dict[str, Any]] = []
+    legacy: Dict[str, str] = {}
+    for (idx, key, cmd, _), sid in zip(entries, ids):
+        legacy[f"ide.live.{app_id.lower()}.{idx}"] = sid
+        toks = parse_tokens(key)
+        if toks:
+            items.append(_s(sid, app_id, app_name, "Live User Keybindings", cmd,
+                            f"Live custom binding from {app_name} keybindings.json.", toks, "LiveConfig", False, False,
+                            [cmd.lower(), app_name.lower()]))
+    return items, legacy
+
+
 def encode_qmk_keycode(raw: Any) -> Optional[int]:
     if isinstance(raw, int):
         return raw if 0 <= raw <= 0xFFFF else None
@@ -1020,6 +1115,7 @@ class KeySightStore:
             "total_shortcuts_used_live": 0,
             "total_mouse_misses_caught": 0,
             "daily_streak_days": 1,
+            "live_id_scheme": LIVE_ID_SCHEME,
             "updated_utc": utc_now_iso(),
         }
 
@@ -1072,6 +1168,7 @@ class KeySightStore:
                 (home / ".config" / "Code" / "User" / "keybindings.json", "Code", "VS Code"),
             ]
 
+        legacy_live_ids: Dict[str, str] = {}
         for path, app_id, app_name in ide_targets:
             if not path.exists():
                 continue
@@ -1082,17 +1179,9 @@ class KeySightStore:
                 arr = json.loads(clean)
                 if isinstance(arr, list):
                     sources.append(f"{app_name} keybindings.json")
-                    for idx, e in enumerate(arr):
-                        if not isinstance(e, dict):
-                            continue
-                        k = str(e.get("key", "")).strip()
-                        cmd = str(e.get("command", "")).strip()
-                        if not k or not cmd or cmd.startswith("-"):
-                            continue
-                        toks = parse_tokens(k)
-                        if toks:
-                            extras.append(_s(f"ide.live.{app_id.lower()}.{idx}", app_id, app_name, "Live User Keybindings", cmd,
-                                             f"Live custom binding from {app_name} keybindings.json.", toks, "LiveConfig", False, False, [cmd.lower(), app_name.lower()]))
+                    items, legacy = live_ide_shortcuts(arr, app_id, app_name)
+                    extras.extend(items)
+                    legacy_live_ids.update(legacy)
             except Exception:
                 pass
 
@@ -1122,6 +1211,24 @@ class KeySightStore:
         with self._lock:
             self._live_extra = extras
             self._synced_sources = sources
+        self.migrate_legacy_live_ids(legacy_live_ids)
+
+    def migrate_legacy_live_ids(self, legacy_to_new: Dict[str, str]) -> None:
+        """Once per trainer_stats.json: moves cards, mastered and pinned ids from the positional ide.live ids of
+        older releases to the stable ones (matched against the keybindings.json read now) and stamps
+        live_id_scheme. Unreadable stats files are left alone."""
+        with self._lock:
+            st = self._read_json(self.trainer_stats_path)
+            if not isinstance(st, dict) or st.get("live_id_scheme") == LIVE_ID_SCHEME:
+                return
+            cards = st.get("cards") if isinstance(st.get("cards"), dict) else {}
+            lists = [st[k] for k in ("mastered_ids", "pinned_ids") if isinstance(st.get(k), list)]
+            remap_legacy_live_ids(cards, lists, legacy_to_new)
+            st["live_id_scheme"] = LIVE_ID_SCHEME
+            try:
+                self.save_trainer_stats(st)
+            except OSError:
+                pass
 
     def all_shortcuts(self) -> List[Dict[str, Any]]:
         seen = set()

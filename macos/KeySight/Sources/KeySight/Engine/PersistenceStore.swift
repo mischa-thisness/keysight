@@ -165,7 +165,13 @@ public final class PersistenceStore: @unchecked Sendable {
     public static func migrate(_ state: inout PersistedState) {
         // Version 1 is the first versioned layout; a missing or invalid version means version 1.
         if state.schemaVersion < 1 { state.schemaVersion = 1 }
-        // Future layouts: if state.schemaVersion == 1 { ...convert...; state.schemaVersion = 2 }
+        if state.schemaVersion == 1 {
+            // Live keybindings.json items had positional ids; the controller moves their entries to the stable
+            // ids once it has parsed the files (`LiveKeybindingIDs.remapLegacyIDs`).
+            state.pendingLiveIDMigration = true
+            state.schemaVersion = 2
+        }
+        // Future layouts: if state.schemaVersion == 2 { ...convert...; state.schemaVersion = 3 }
         state.schemaVersion = PersistedState.currentSchemaVersion
     }
 

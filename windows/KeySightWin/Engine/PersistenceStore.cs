@@ -129,7 +129,14 @@ public sealed class PersistenceStore
     {
         // Version 1 is the first versioned layout; a missing or invalid version means version 1.
         if (state.SchemaVersion < 1) state.SchemaVersion = 1;
-        // Future layouts: if (state.SchemaVersion == 1) { ...convert...; state.SchemaVersion = 2; }
+        if (state.SchemaVersion == 1)
+        {
+            // Live keybindings.json items had positional ids; the controller moves their entries to the stable ids
+            // once it has parsed the files (LiveKeybindingIds.RemapLegacyIds).
+            state.PendingLiveIdMigration = true;
+            state.SchemaVersion = 2;
+        }
+        // Future layouts: if (state.SchemaVersion == 2) { ...convert...; state.SchemaVersion = 3; }
         state.SchemaVersion = PersistedState.CurrentSchemaVersion;
     }
 
@@ -366,13 +373,14 @@ public sealed class PersistenceStore
             var old = store.Load();
             if (store.LoadNotice != null) problems.Add("old layout raised a notice");
             if (old.SchemaVersion != PersistedState.CurrentSchemaVersion) problems.Add("schema version not stamped");
+            if (!old.PendingLiveIdMigration) problems.Add("version 1 file not marked for the live id migration");
             if (old.PinnedIds.Count != 2 || old.MasteredIds.Count != 1 || !old.Overrides.ContainsKey("pt.fancyzones_editor")) problems.Add("pins/mastered/overrides lost");
             if (old.CustomShortcuts.Count != 1 || old.CustomShortcuts[0].Source != ShortcutSource.Custom || old.CustomShortcuts[0].Tokens.Count != 2) problems.Add("custom shortcut lost");
             if (!old.Cards.TryGetValue("sys.display_off", out var card) || card.Repetitions != 3 || card.TotalCorrect != 7) problems.Add("card lost");
             if (Math.Abs(old.Settings.HudOpacity - 0.8) > 1e-9 || old.Settings.DefaultScope != nameof(HudScope.ActivePlus)) problems.Add("settings defaults wrong");
             store.Save(old);
             var again = new PersistenceStore(v1Path).Load();
-            if (again.PinnedIds.Count != 2 || again.Cards.Count != 1 || !File.ReadAllText(v1Path).Contains("\"SchemaVersion\": 1")) problems.Add("round trip failed");
+            if (again.PinnedIds.Count != 2 || again.Cards.Count != 1 || !File.ReadAllText(v1Path).Contains($"\"SchemaVersion\": {PersistedState.CurrentSchemaVersion}")) problems.Add("round trip failed");
 
             // 2. Unreadable file: kept under another name, never overwritten.
             string badPath = Path.Combine(dir, "bad", "state.json");
