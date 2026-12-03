@@ -347,6 +347,15 @@ class ConfigGuardrailTests(IsolatedConfigTestCase):
         self.assertIs(cfg["agent_mcp_enabled"], False)
         self.assertIn(ks.CONFIG_ERROR_KEY, cfg)
 
+    def test_duplicate_keys_and_nan_fail_closed(self) -> None:
+        # Python's json keeps the last duplicate; that must not re-enable a switch the user turned off above it.
+        for text in ('{"agent_mcp_enabled": false, "theme": "x", "agent_mcp_enabled": true}',
+                     '{"agent_mcp_enabled": true, "overlay_opacity": NaN}'):
+            self.store.config_path.write_text(text, encoding="utf-8")
+            cfg = self.store.load_config()
+            self.assertIs(cfg["agent_mcp_enabled"], False, text)
+            self.assertIn("not valid JSON", cfg[ks.CONFIG_ERROR_KEY])
+
     def test_fixed_config_is_used_again(self) -> None:
         self.store.config_path.write_text("{oops", encoding="utf-8")
         self.assertIs(self.store.load_config()["agent_mcp_enabled"], False)

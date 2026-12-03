@@ -346,6 +346,19 @@ def validate_config_value(key: str, value: Any) -> Tuple[bool, Any]:
     return True, value
 
 
+def _reject_duplicate_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate key {k!r}")
+        out[k] = v
+    return out
+
+
+def _reject_json_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not valid JSON")
+
+
 class ConfigUnreadableError(Exception):
     """config.json exists but cannot be parsed, so KeySight refuses to overwrite it."""
 
@@ -683,7 +696,9 @@ class KeySightStore:
         except OSError as e:
             return None, f"{path.name} cannot be read: {e.strerror or e}"
         try:
-            raw = json.loads(text)
+            # Strict like the C# loader: a duplicated key (for example "agent_mcp_enabled": false added above an
+            # older true) or NaN/Infinity makes the file unusable instead of silently keeping the last value.
+            raw = json.loads(text, object_pairs_hook=_reject_duplicate_keys, parse_constant=_reject_json_constant)
         except ValueError as e:
             return None, f"{path.name} is not valid JSON: {e}"
         if not isinstance(raw, dict):
