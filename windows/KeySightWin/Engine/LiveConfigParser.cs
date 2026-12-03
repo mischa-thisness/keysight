@@ -1068,14 +1068,35 @@ public sealed class LiveConfigParser
             bool free = RegisterHotKey(IntPtr.Zero, 0x7799, p.Mods | MOD_NOREPEAT, p.Vk);
             if (free) UnregisterHotKey(IntPtr.Zero, 0x7799);
             bool isKeySight = p.Owner.StartsWith("KeySightWin", StringComparison.Ordinal);
-            res.AuditEntries.Add(new HotkeyAuditEntry(
-                p.Label,
-                p.Owner,
-                free ? "FREE" : (isKeySight ? "REGISTERED (KeySightWin)" : "CLAIMED (Active)"),
-                "Global Win32",
-                free ? "Available via RegisterHotKey." : "Actively claimed in Windows session (ERROR_HOTKEY_ALREADY_REGISTERED).",
-                false));
+            bool? own = isKeySight && OwnHotkeyRegistrations.TryGet(p.Label, out bool ok) ? ok : null;
+            var (status, notes, conflict) = DescribeOccupancy(isKeySight, free, own);
+            res.AuditEntries.Add(new HotkeyAuditEntry(p.Label, p.Owner, status, "Global Win32", notes, conflict));
         }
+    }
+
+    /// <summary>
+    /// Status for one occupancy probe. For KeySight's own chords the label comes from the tray's actual
+    /// RegisterHotKey result (<paramref name="ownRegistered"/>, null when this process has no tray), never
+    /// from the probe table alone, so a chord another app holds is reported as a conflict.
+    /// </summary>
+    internal static (string Status, string Notes, bool IsConflict) DescribeOccupancy(bool isKeySight, bool free, bool? ownRegistered)
+    {
+        if (!isKeySight || ownRegistered == null)
+        {
+            if (free) return ("FREE", "Available via RegisterHotKey.", false);
+            return ("CLAIMED (Active)", isKeySight
+                ? "Claimed in this Windows session; KeySightWin's own registration result is unknown in this process."
+                : "Actively claimed in Windows session (ERROR_HOTKEY_ALREADY_REGISTERED).", false);
+        }
+        if (ownRegistered.Value)
+        {
+            return free
+                ? ("FREE (KeySightWin released it)", "KeySightWin registered this chord but no longer holds it.", true)
+                : ("REGISTERED (KeySightWin)", "Held by KeySightWin's tray hotkey.", false);
+        }
+        return free
+            ? ("FREE (KeySightWin registration failed)", "KeySightWin could not register this chord at startup; it is free now, so restart KeySight to claim it.", true)
+            : ("CONFLICT (claimed by another app)", "KeySightWin's RegisterHotKey failed: another app owns this chord, so KeySight's hotkey never fires.", true);
     }
 
     private static void DetectLogicalConflicts(LiveParseResult res)

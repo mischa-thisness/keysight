@@ -100,7 +100,10 @@ public sealed class TrayIconHost : IDisposable
             (HkKeychronStudio, "Ctrl+Alt+Win+G", 0x47),
         };
         foreach (var (id, name, vk) in defs)
+        {
             _hkStatus[name] = RegisterHotKey(_hwndSource.Handle, id, hyper3, vk);
+            Engine.OwnHotkeyRegistrations.Record(name, _hkStatus[name]);
+        }
     }
 
     public void UpdateIconAndTooltip(IntPtr newHicon, string tooltip)
