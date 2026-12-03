@@ -54,6 +54,11 @@ public final class ShortcutRebindEngine: Sendable {
         // 1. Live AX Menu item or curated item with an attached menuPath -> native NSUserKeyEquivalents!
         if let menuPath = item.menuPath, let leafTitle = menuPath.last, !leafTitle.isEmpty,
            !item.appID.hasPrefix("layer.") {
+            // The bundle ID of a live menu item comes from the app itself: only a plain reverse-DNS ID may become
+            // a `defaults` domain or a plist file name.
+            guard Self.isWritableBundleID(item.appID) else {
+                return .keySightOverlayOnly(openSettingsHint: "Saved in KeySight only: this app's bundle ID cannot be written to macOS preferences safely")
+            }
             return .nsUserKeyEquivalent(bundleID: item.appID, menuTitle: leafTitle)
         }
 
@@ -201,7 +206,34 @@ public final class ShortcutRebindEngine: Sendable {
 
     // MARK: - Backend 1: macOS NSUserKeyEquivalents
 
+    /// True for a bundle ID that is safe as a `defaults write` domain and as a file name under
+    /// ~/Library/Preferences: letters, digits, '.', '-' and '_' only, starting with a letter or digit (never '-',
+    /// which `defaults` reads as an option such as -g), no '..', and not the global domain.
+    public static func isWritableBundleID(_ bundleID: String) -> Bool {
+        guard !bundleID.isEmpty, bundleID.utf8.count <= 255, !bundleID.contains("..") else { return false }
+        let lowered = bundleID.lowercased()
+        guard lowered != "nsglobaldomain", lowered != ".globalpreferences" else { return false }
+        for (i, b) in bundleID.utf8.enumerated() {
+            let alnum = (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+            if i == 0 && !alnum { return false }
+            if !(alnum || b == 0x2E || b == 0x2D || b == 0x5F) { return false }
+        }
+        return true
+    }
+
+    /// ~/Library/Preferences/<bundleID>.plist, or nil if the ID is unsafe or the path would leave that folder.
+    func preferencesPlistURL(for bundleID: String) -> URL? {
+        guard Self.isWritableBundleID(bundleID) else { return nil }
+        let prefsDir = homeDirectory.appendingPathComponent("Library/Preferences", isDirectory: true).standardizedFileURL
+        let url = prefsDir.appendingPathComponent("\(bundleID).plist").standardizedFileURL
+        guard url.deletingLastPathComponent().path == prefsDir.path else { return nil }
+        return url
+    }
+
     private func writeNSUserKeyEquivalent(bundleID: String, menuTitle: String, tokens: [String]) -> Result<String, Error> {
+        guard Self.isWritableBundleID(bundleID) else {
+            return .failure(RebindError.validationFailed("Refusing to write preferences for an unsafe bundle ID."))
+        }
         guard let encoded = encodeNSUserKeyEquivalent(tokens) else {
             return .failure(RebindError.invalidChord("Chord must contain a single key (e.g. ⌥ ⌘ S)."))
         }
@@ -221,8 +253,9 @@ public final class ShortcutRebindEngine: Sendable {
     }
 
     private func removeNSUserKeyEquivalent(bundleID: String, menuTitle: String) -> Result<String, Error> {
-        let plistPath = homeDirectory
-            .appendingPathComponent("Library/Preferences/\(bundleID).plist")
+        guard let plistPath = preferencesPlistURL(for: bundleID) else {
+            return .failure(RebindError.validationFailed("Refusing to edit preferences for an unsafe bundle ID."))
+        }
         guard let data = try? Data(contentsOf: plistPath),
               var dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
               var equivs = dict["NSUserKeyEquivalents"] as? [String: String] else {

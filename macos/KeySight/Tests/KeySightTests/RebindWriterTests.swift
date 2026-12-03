@@ -158,6 +158,31 @@ final class RebindWriterTests: XCTestCase {
         XCTAssertTrue(contents.isEmpty, "\(contents)")
     }
 
+    // MARK: NSUserKeyEquivalents bundle IDs
+
+    func testOnlyPlainBundleIDsAreWritable() {
+        typealias E = ShortcutRebindEngine
+        XCTAssertTrue(E.isWritableBundleID("com.google.Chrome"))
+        XCTAssertTrue(E.isWritableBundleID("org.example.my-app_2"))
+        for bad in ["", "-g", "-globalDomain", "NSGlobalDomain", "../../.ssh/config", "com.example/evil",
+                    ".hidden", "com.example..x", "com example", "com.example\u{0}"] {
+            XCTAssertFalse(E.isWritableBundleID(bad), bad)
+        }
+    }
+
+    func testPlistPathStaysUnderPreferences() {
+        let prefs = home.url.appendingPathComponent("Library/Preferences").standardizedFileURL.path
+        XCTAssertEqual(engine.preferencesPlistURL(for: "com.example.app")?.deletingLastPathComponent().path, prefs)
+        XCTAssertNil(engine.preferencesPlistURL(for: "../escape"))
+    }
+
+    func testLiveMenuItemWithUnsafeBundleIDFallsBackToOverlay() {
+        let item = ShortcutItem(id: "missed.test", appID: "-g", appName: "Odd", category: "Menu",
+                                title: "Do Thing", description: "", tokens: ["⌘", "K"], menuPath: ["File", "Do Thing"])
+        XCTAssertFalse(engine.backend(for: item).isRealSystemWrite)
+        XCTAssertTrue(isSuccess(engine.applyRealRebind(item: item, newTokens: ["⌘", "J"])))
+    }
+
     func testDefaultHomeIsTheUsersHome() {
         XCTAssertEqual(ShortcutRebindEngine().homeDirectory.standardizedFileURL,
                        FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL)
