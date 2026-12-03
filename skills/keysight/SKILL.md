@@ -27,7 +27,7 @@ Use this skill whenever the user wants to find a keyboard shortcut, summon or fi
 - **Find hotkey collisions & shadows:** `keysight_audit_conflicts(conflicts_only=false, include_ergonomic_suggestions=true)`
 - **Control desktop HUD:** `keysight_overlay(action="show"|"hide"|"toggle"|"filter"|"xray"|"strip", app="...", query="...")`
 - **Manage personal shortcuts:** `keysight_custom_shortcuts(action="list"|"upsert"|"delete"|"import"|"export", ...)`
-- **Interactive SM-2 drills:** `keysight_trainer(action="stats"|"next_card"|"submit_answer"|"reset_deck", ...)`
+- **Interactive SM-2 drills:** `keysight_trainer(action="stats"|"next_card"|"submit_answer"|"reset_deck", ...)`. `reset_deck` without `app` clears the whole deck and needs `confirm=true`; an unknown `app` returns `app_not_found`
 - **Keychron Q12 HE QMK/VIA studio:** `keysight_keychron(action="status"|"list_layers"|"set_layer_binding"|"export_profile", ...)`
 - **Config & live reload:** `keysight_config(action="get"|"set", ...)` and `keysight_reload()`
 

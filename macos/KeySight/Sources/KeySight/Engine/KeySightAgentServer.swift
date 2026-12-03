@@ -1785,8 +1785,13 @@ public final class KeySightAgentServer: @unchecked Sendable {
         guard let out = runOnMain({ ctrl -> (Bool, [String: Any]) in
             var pool = ctrl.allKnownShortcuts.filter { !$0.isDisabledOnSystem && !$0.tokens.isEmpty }
             if !appFilter.isEmpty {
-                let sub = pool.filter { $0.appID.localizedCaseInsensitiveContains(appFilter) || $0.appName.localizedCaseInsensitiveContains(appFilter) }
-                if !sub.isEmpty { pool = sub }
+                pool = pool.filter { $0.appID.localizedCaseInsensitiveContains(appFilter) || $0.appName.localizedCaseInsensitiveContains(appFilter) }
+                // Never fall back to the whole deck for an app that matches nothing: a typo would make
+                // reset_deck wipe every card while reporting a scoped reset.
+                if pool.isEmpty {
+                    return (false, ["ok": false, "error": "app_not_found", "app": appFilter,
+                                    "hint": "No shortcut matches this app id or name. Call keysight_list_apps for the exact names."])
+                }
             }
 
             switch action {
@@ -1878,6 +1883,10 @@ public final class KeySightAgentServer: @unchecked Sendable {
                 ])
 
             case "reset_deck":
+                if appFilter.isEmpty && KeySightSharedConfig.strictBool(args["confirm"]) != true {
+                    return (false, ["ok": false, "error": "confirmation_required",
+                                    "hint": "reset_deck without 'app' clears the whole deck. Pass confirm=true to do that, or 'app' to reset one app."])
+                }
                 if !appFilter.isEmpty {
                     let ids = Set(pool.map(\.id))
                     for id in ids { ctrl.state.cards.removeValue(forKey: id) }

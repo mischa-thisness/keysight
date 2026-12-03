@@ -2434,7 +2434,14 @@ public sealed class KeySightAgentServer : IDisposable
         var pool = string.IsNullOrWhiteSpace(appFilter)
             ? all.Where(s => !s.IsDisabledOnSystem && s.Tokens.Count > 0).ToList()
             : all.Where(s => !s.IsDisabledOnSystem && (s.AppId.Contains(appFilter, StringComparison.OrdinalIgnoreCase) || s.AppName.Contains(appFilter, StringComparison.OrdinalIgnoreCase))).ToList();
-        if (pool.Count == 0) pool = all.Where(s => !s.IsDisabledOnSystem).ToList();
+        if (pool.Count == 0)
+        {
+            // Never fall back to the whole deck for an app that matches nothing: a typo would make
+            // reset_deck wipe every card while reporting a scoped reset.
+            if (!string.IsNullOrWhiteSpace(appFilter))
+                return (false, new { ok = false, error = "app_not_found", app = appFilter, hint = "No shortcut matches this app id or name. Call keysight_list_apps for the exact names." });
+            pool = all.Where(s => !s.IsDisabledOnSystem).ToList();
+        }
 
         if (_ctrl != null)
         {
@@ -2648,6 +2655,8 @@ public sealed class KeySightAgentServer : IDisposable
 
             case "reset_deck":
             {
+                if (string.IsNullOrWhiteSpace(appFilter) && KeySightSharedConfig.StrictBool(args["confirm"]) != true)
+                    return (false, new { ok = false, error = "confirmation_required", hint = "reset_deck without 'app' clears the whole deck. Pass confirm=true to do that, or 'app' to reset one app." });
                 if (!string.IsNullOrWhiteSpace(appFilter))
                 {
                     var targetIds = new HashSet<string>(pool.Select(s => s.Id), StringComparer.OrdinalIgnoreCase);
@@ -2660,7 +2669,7 @@ public sealed class KeySightAgentServer : IDisposable
                     st.MasteredIds.Clear();
                 }
                 saveAndSync();
-                return (true, new { ok = true, action = "reset_deck", scope = appFilter ?? "all", remaining_cards = st.Cards.Count, mastered_count = st.MasteredIds.Count });
+                return (true, new { ok = true, action = "reset_deck", scope = string.IsNullOrWhiteSpace(appFilter) ? "all" : appFilter, remaining_cards = st.Cards.Count, mastered_count = st.MasteredIds.Count });
             }
 
             default:

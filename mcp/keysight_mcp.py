@@ -1555,8 +1555,11 @@ class KeySightMcpEngine:
             app_f = str(args.get("app", "")).strip()
             all_sc = [s for s in self.store.all_shortcuts() if not s.get("is_disabled") and s.get("tokens")]
             pool = [s for s in all_sc if app_f.lower() in s["app_id"].lower() or app_f.lower() in s["app_name"].lower()] if app_f else all_sc
-            if not pool:
-                pool = all_sc
+            if app_f and not pool:
+                # Never fall back to the whole deck for an app that matches nothing: a typo would make
+                # reset_deck wipe every card while reporting a scoped reset.
+                return False, {"ok": False, "error": "app_not_found", "app": app_f,
+                               "hint": "No shortcut matches this app id or name. Call keysight_list_apps for the exact names."}
             st = self.store.load_trainer_stats()
             cards: Dict[str, Dict[str, Any]] = st.setdefault("cards", {})
             mastered: List[str] = st.setdefault("mastered_ids", [])
@@ -1680,6 +1683,9 @@ class KeySightMcpEngine:
                 }
 
             if action == "reset_deck":
+                if not app_f and args.get("confirm") is not True:
+                    return False, {"ok": False, "error": "confirmation_required",
+                                   "hint": "reset_deck without 'app' clears the whole deck. Pass confirm=true to do that, or 'app' to reset one app."}
                 if app_f:
                     ids = {s["id"] for s in pool}
                     for i in ids:

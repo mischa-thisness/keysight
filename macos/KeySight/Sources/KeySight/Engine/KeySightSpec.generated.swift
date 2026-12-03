@@ -263,7 +263,7 @@ enum KeySightSpecJSON {
     {
       "name": "keysight_trainer",
       "title": "Interactive SM-2 Spaced-Repetition Trainer",
-      "description": "Inspect mastery stats, draw highest-priority due card, submit recall answers, or reset SM-2 deck progress.",
+      "description": "Inspect mastery stats, draw highest-priority due card, submit recall answers, or reset SM-2 deck progress. An app that matches nothing returns app_not_found; reset_deck without app needs confirm=true.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -295,6 +295,10 @@ enum KeySightSpecJSON {
           },
           "reaction_ms": {
             "type": "number"
+          },
+          "confirm": {
+            "type": "boolean",
+            "description": "reset_deck only: must be true to clear the whole deck when no app is given."
           }
         },
         "required": [

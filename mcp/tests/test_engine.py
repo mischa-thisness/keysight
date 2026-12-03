@@ -198,8 +198,22 @@ class ToolTests(IsolatedConfigTestCase):
         self.assertTrue(ok)
         self.assertEqual(ts["total_correct"], 1)
         ok, rs = self.engine.execute_tool("keysight_trainer", {"action": "reset_deck"})
+        self.assertFalse(ok)
+        self.assertEqual(rs["error"], "confirmation_required")
+        ok, rs = self.engine.execute_tool("keysight_trainer", {"action": "reset_deck", "confirm": True})
         self.assertTrue(ok)
         self.assertEqual(rs["remaining_cards"], 0)
+
+    def test_trainer_unknown_app_never_falls_back_to_whole_deck(self) -> None:
+        ok, nc = self.engine.execute_tool("keysight_trainer", {"action": "next_card"})
+        sid = nc["card"]["shortcut_id"]
+        ok, _ = self.engine.execute_tool("keysight_trainer", {"action": "submit_answer", "shortcut_id": sid, "correct": True})
+        self.assertTrue(ok)
+        for action in ("stats", "next_card", "submit_answer", "reset_deck"):
+            ok, out = self.engine.execute_tool("keysight_trainer", {"action": action, "app": "No Such App 9", "shortcut_id": sid, "correct": True})
+            self.assertFalse(ok, action)
+            self.assertEqual(out["error"], "app_not_found", action)
+        self.assertIn(sid, self.store.load_trainer_stats()["cards"])
 
     def test_reload(self) -> None:
         ok, out = self.engine.execute_tool("keysight_reload", {})

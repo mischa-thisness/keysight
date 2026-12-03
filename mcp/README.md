@@ -126,7 +126,7 @@ CI runs it against the Python server, `KeySightWin.exe --mcp`, the live KeySight
 | `keysight_audit_conflicts` | Yes | Detect duplicate/conflicting global & per-app bindings, shadowed combos, OS hotkey occupancy & ergonomic suggestions |
 | `keysight_overlay` | No | `show`, `hide`, `toggle`, `filter` live HUD overlay for any target app/scope/query, plus `xray` and `strip` |
 | `keysight_custom_shortcuts` | No | `list`, `upsert`, `delete`, `import`, `export` custom user shortcuts in `~/.config/keysight/custom_shortcuts.json` |
-| `keysight_trainer` | No | Active-recall SM-2 spaced-repetition trainer: `stats`, `next_card`, `submit_answer`, `reset_deck` |
+| `keysight_trainer` | No | Active-recall SM-2 spaced-repetition trainer: `stats`, `next_card`, `submit_answer`, `reset_deck`. An `app` that matches nothing returns `app_not_found` (never the whole deck); `reset_deck` without `app` needs `confirm: true` |
 | `keysight_keychron` | No | Keychron Q12 HE / QMK/VIA layer studio: `status`, `list_layers`, `set_layer_binding` (allowlisted keycodes only; EEPROM flash needs the user-set opt-in plus an on-screen confirmation per flash), `export_profile` |
 | `keysight_config` | No | `get` (secrets automatically redacted) and `set` display preferences (`hotkey_toggle_hud`, `theme`, `overlay_opacity`, peek/echo toggles). `agent_*` safety keys and `keystroke_echo_only_known_shortcuts` are read-only and come back under `rejected`. A `set` changes only the keys it names; keys that are saved but have no live effect in the running app (theme, hotkeys, the other platform's peek keys) are also listed under `ignored` |
 | `keysight_reload` | No | Immediately reload live config parsers, custom shortcuts, Keychron EEPROM, and active app UI menus |

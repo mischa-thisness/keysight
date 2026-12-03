@@ -351,6 +351,27 @@ public class AgentRoutingTests
     }
 
     [Fact]
+    public async Task Trainer_UnknownAppAndUnconfirmedFullResetAreRefused()
+    {
+        using var cfg = new TempConfigDir();
+        using var srv = new KeySightAgentServer(null, null, 18999);
+        foreach (var action in new[] { "stats", "next_card", "submit_answer", "reset_deck" })
+        {
+            var (ok, res) = await srv.ExecuteToolAsync("keysight_trainer", new JsonObject { ["action"] = action, ["app"] = "No Such App 9", ["shortcut_id"] = "x", ["correct"] = true });
+            Assert.False(ok, action);
+            Assert.Contains("app_not_found", System.Text.Json.JsonSerializer.Serialize(res));
+        }
+        var (ok1, r1) = await srv.ExecuteToolAsync("keysight_trainer", new JsonObject { ["action"] = "reset_deck" });
+        Assert.False(ok1);
+        Assert.Contains("confirmation_required", System.Text.Json.JsonSerializer.Serialize(r1));
+        var (ok2, _) = await srv.ExecuteToolAsync("keysight_trainer", new JsonObject { ["action"] = "reset_deck", ["confirm"] = "true" });
+        Assert.False(ok2); // only a JSON true confirms
+        var (ok3, r3) = await srv.ExecuteToolAsync("keysight_trainer", new JsonObject { ["action"] = "reset_deck", ["confirm"] = true });
+        Assert.True(ok3);
+        Assert.Contains("\"scope\":\"all\"", System.Text.Json.JsonSerializer.Serialize(r3));
+    }
+
+    [Fact]
     public void HotkeyProbes_AreRateLimited()
     {
         using var cfg = new TempConfigDir();
