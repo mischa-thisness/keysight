@@ -284,9 +284,39 @@ public enum KeyCodeMap {
         return labelToKeyCode[trimmed] ?? labelToKeyCode[trimmed.uppercased()]
     }
 
+    /// The modifier a token names, in any spelling or case KeySight's platforms and agents use ("⌘", "Cmd",
+    /// "command", "Win", "super", "meta"; "⌃", "ctrl", "Control"; ...), or nil for a key or separator token.
+    public static func modifier(forToken raw: String) -> KeyModifiers? {
+        switch raw.trimmingCharacters(in: .whitespaces).lowercased() {
+        case "⌘", "cmd", "command", "super", "meta", "win", "windows": return .command
+        case "⌥", "opt", "option", "alt": return .option
+        case "⌃", "ctrl", "control": return .control
+        case "⇧", "shift": return .shift
+        case "🌐", "fn", "globe": return .fn
+        case "✦", "hyper": return .hyper4
+        default: return nil
+        }
+    }
+
+    /// `tokens` with every modifier spelling replaced by KeySight's macOS label (`["control", "k"]` becomes
+    /// `["⌃", "k"]`); key and separator tokens are kept as they are.
+    public static func normalizedModifierTokens(_ tokens: [String]) -> [String] {
+        tokens.map { t in
+            guard let m = modifier(forToken: t) else { return t }
+            switch m {
+            case .command: return "⌘"
+            case .option: return "⌥"
+            case .control: return "⌃"
+            case .shift: return "⇧"
+            case .fn: return "🌐"
+            default: return "✦"
+            }
+        }
+    }
+
     public static func isModifierToken(_ raw: String) -> Bool {
         switch raw.trimmingCharacters(in: .whitespaces).lowercased() {
-        case "⌘", "cmd", "command", "super", "meta",
+        case "⌘", "cmd", "command", "super", "meta", "win", "windows",
              "⌥", "opt", "option", "alt",
              "⌃", "ctrl", "control",
              "⇧", "shift",
@@ -335,7 +365,7 @@ public enum KeyCodeMap {
     public static func normalizeKeyLabel(_ raw: String) -> String {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         switch s.lowercased() {
-        case "cmd", "command", "super", "meta", "⌘": return "⌘"
+        case "cmd", "command", "super", "meta", "win", "windows", "⌘": return "⌘"
         case "opt", "option", "alt", "⌥": return "⌥"
         case "ctrl", "control", "⌃": return "⌃"
         case "shift", "⇧": return "⇧"
@@ -433,15 +463,7 @@ public enum KeyCodeMap {
             if let dashIdx = seg.firstIndex(of: "–"), dashIdx > 0, dashIdx + 1 < seg.count,
                let expanded = expandDigitRange(start: seg[dashIdx - 1], end: seg[dashIdx + 1]) {
                 for tok in seg[0..<(dashIdx - 1)] {
-                    switch tok {
-                    case "⌘", "Cmd": mods.insert(.command)
-                    case "⌥", "Opt", "Alt": mods.insert(.option)
-                    case "⌃", "Ctrl": mods.insert(.control)
-                    case "⇧", "Shift": mods.insert(.shift)
-                    case "🌐", "Fn": mods.insert(.fn)
-                    case "✦", "Hyper": mods.formUnion(.hyper4)
-                    default: hasNonChordPhrase = true
-                    }
+                    if let m = modifier(forToken: tok) { mods.formUnion(m) } else { hasNonChordPhrase = true }
                 }
                 if !hasNonChordPhrase {
                     if idx == 0 { inheritedMods = mods }
@@ -458,25 +480,20 @@ public enum KeyCodeMap {
                     hasNonChordPhrase = true
                     break
                 }
-                switch t {
-                case "⌘", "Cmd": mods.insert(.command)
-                case "⌥", "Opt", "Alt": mods.insert(.option)
-                case "⌃", "Ctrl": mods.insert(.control)
-                case "⇧", "Shift": mods.insert(.shift)
-                case "🌐", "Fn": mods.insert(.fn)
-                case "✦", "Hyper": mods.formUnion(.hyper4)
-                default:
-                    // Handle compact range token like "1–9", "1–4", "1–0"
-                    if t.contains("–") {
-                        let parts = t.split(separator: "–", maxSplits: 1).map { String($0).trimmingCharacters(in: .whitespaces) }
-                        if parts.count == 2, let expanded = expandDigitRange(start: parts[0], end: parts[1]) {
-                            keys.append(contentsOf: expanded)
-                        } else {
-                            hasNonChordPhrase = true
-                        }
+                if let m = modifier(forToken: t) {
+                    mods.formUnion(m)
+                    continue
+                }
+                // Handle compact range token like "1–9", "1–4", "1–0"
+                if t.contains("–") {
+                    let parts = t.split(separator: "–", maxSplits: 1).map { String($0).trimmingCharacters(in: .whitespaces) }
+                    if parts.count == 2, let expanded = expandDigitRange(start: parts[0], end: parts[1]) {
+                        keys.append(contentsOf: expanded)
                     } else {
-                        keys.append(normalizeKeyLabel(t))
+                        hasNonChordPhrase = true
                     }
+                } else {
+                    keys.append(normalizeKeyLabel(t))
                 }
             }
 

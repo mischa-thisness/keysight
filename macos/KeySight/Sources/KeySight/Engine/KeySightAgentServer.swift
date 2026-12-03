@@ -2485,8 +2485,12 @@ public final class KeySightAgentServer: @unchecked Sendable {
         return mods + keys
     }
 
-    private static func parseTokensArg(_ val: Any?) -> [String] {
-        if let arr = val as? [String] { return arr.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } }
+    /// Agent `tokens` arrays may spell modifiers any way ("control", "Win", "cmd"); they are stored with the
+    /// modifier symbols KeySight's own UI writes, so display, conflicts and matching agree.
+    static func parseTokensArg(_ val: Any?) -> [String] {
+        if let arr = val as? [String] {
+            return KeyCodeMap.normalizedModifierTokens(arr.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
+        }
         if let s = val as? String { return parseChordString(s) }
         return []
     }

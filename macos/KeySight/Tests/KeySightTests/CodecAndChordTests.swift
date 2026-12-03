@@ -132,6 +132,24 @@ final class KeyCodeMapTests: XCTestCase {
         XCTAssertEqual(chords.first?.key, "K")
     }
 
+    func testModifierSpellingsFromOtherPlatformsAndAgents() {
+        // Tokens synced from Windows or sent by agents use any spelling or case.
+        let win = KeyCodeMap.parseChords(from: ["Ctrl", "Alt", "Win", "/"])
+        XCTAssertEqual(win.count, 1)
+        XCTAssertEqual(win.first?.modifiers, [.control, .option, .command])
+        XCTAssertEqual(win.first?.key, "/")
+        let lower = KeyCodeMap.parseChords(from: ["control", "k"])
+        XCTAssertEqual(lower.first?.modifiers, [.control])
+        XCTAssertEqual(lower.first?.key, "K")
+        XCTAssertEqual(KeyCodeMap.parseChords(from: ["Command", "Option", "Shift", "P"]).first?.modifiers, [.command, .option, .shift])
+        XCTAssertEqual(KeyCodeMap.parseChords(from: ["super", "1", "–", "3"]).map(\.modifiers), [[.command], [.command], [.command]])
+        XCTAssertEqual(KeyCodeMap.normalizedModifierTokens(["control", "Win", "k"]), ["⌃", "⌘", "k"])
+    }
+
+    func testAgentTokensArrayIsNormalized() {
+        XCTAssertEqual(KeySightAgentServer.parseTokensArg(["control", " shift ", "k"]), ["⌃", "⇧", "k"])
+    }
+
     func testKeybindingSequencesParseAsThenSequences() {
         XCTAssertEqual(LiveConfigParser.parseKeySequenceToMacTokens("cmd+k cmd+s"), ["⌘", "K", "then", "⌘", "S"])
         XCTAssertEqual(LiveConfigParser.parseKeySequenceToMacTokens("ctrl+k v"), ["⌃", "K", "then", "V"])
