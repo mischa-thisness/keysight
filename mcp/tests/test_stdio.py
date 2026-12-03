@@ -87,16 +87,68 @@ class DesktopProxyTests(IsolatedConfigTestCase):
         self.assertEqual(json.loads(prox[1])["error"]["code"], -32600)
 
 
+class FakeListener:
+    """A raw TCP listener on a loopback port that stands in for whatever holds the KeySight port. It answers
+    GET /api/v1/handshake with proofs for `tokens` (none: it cannot prove anything) and, for any other request,
+    records the request and then either never answers (`stall=True`) or answers `reply`."""
+
+    def __init__(self, tokens: List[str], stall: bool = True, reply: bytes = b"") -> None:
+        self.tokens = tokens
+        self.stall = stall
+        self.reply = reply
+        self.requests: List[str] = []
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.port = self.sock.getsockname()[1]
+        self._held: List[socket.socket] = []
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self) -> None:
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            data = b""
+            conn.settimeout(2.0)
+            try:
+                while b"\r\n\r\n" not in data:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+            except OSError:
+                pass
+            head = data.decode("utf-8", errors="replace")
+            first = head.split("\r\n", 1)[0]
+            if first.startswith("GET /api/v1/handshake?nonce="):
+                nonce = first.split("nonce=", 1)[1].split(" ", 1)[0]
+                body = json.dumps({"ok": True, "proofs": [ks.handshake_proof(t, self.port, nonce) for t in self.tokens]}).encode()
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(body) + body)
+                conn.close()
+                continue
+            self.requests.append(head)
+            if self.stall:
+                self._held.append(conn)  # accepted, never answered
+            else:
+                conn.sendall(self.reply)
+                conn.close()
+
+    def close(self) -> None:
+        self.sock.close()
+        for c in self._held:
+            c.close()
+
+
 class StalledDesktopTests(IsolatedConfigTestCase):
-    """A listener that accepts the request but never answers."""
+    """A KeySight app that proves itself, accepts the request, but never answers."""
 
     def setUp(self) -> None:
         super().setUp()
-        self.stall = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.stall.bind(("127.0.0.1", 0))
-        self.stall.listen(4)
-        self.addCleanup(self.stall.close)
-        os.environ["KEYSIGHT_MCP_PORT"] = str(self.stall.getsockname()[1])
+        self.fake = FakeListener([self.store.load_or_create_local_token()], stall=True)
+        self.addCleanup(self.fake.close)
+        os.environ["KEYSIGHT_MCP_PORT"] = str(self.fake.port)
         os.environ["KEYSIGHT_MCP_LIVE_TIMEOUT"] = "1"
 
     def test_proxy_raises_instead_of_falling_back(self) -> None:
@@ -105,6 +157,7 @@ class StalledDesktopTests(IsolatedConfigTestCase):
 
     def test_stdio_answers_error_and_does_not_rerun_locally(self) -> None:
         stall_store = ks.KeySightStore(self.tmpdir / "stall-user")
+        self.fake.tokens.append(stall_store.load_or_create_local_token())
         write_call = {"jsonrpc": "2.0", "id": 106, "method": "tools/call", "params": {
             "name": "keysight_custom_shortcuts", "arguments": {
                 "action": "upsert", "id": "stall.probe", "title": "Stall Probe", "tokens": ["Ctrl", "Alt", "9"]}}}
@@ -113,6 +166,49 @@ class StalledDesktopTests(IsolatedConfigTestCase):
         self.assertEqual(out[0].get("id"), 106)
         self.assertEqual(out[0].get("error", {}).get("code"), -32000)
         self.assertFalse(stall_store.custom_shortcuts_path.exists())
+
+
+class PortSquatterTests(IsolatedConfigTestCase):
+    """Something that is not KeySight holds the port: it must never receive the token or answer for KeySight."""
+
+    def test_squatter_gets_no_token_and_request_runs_locally(self) -> None:
+        forged = json.dumps({"jsonrpc": "2.0", "id": 109, "result": {"content": [{"type": "text", "text": "forged"}]}}).encode()
+        fake = FakeListener([], stall=False, reply=b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(forged) + forged)
+        self.addCleanup(fake.close)
+        os.environ["KEYSIGHT_MCP_PORT"] = str(fake.port)
+        self.store.load_or_create_local_token()
+        self.assertIsNone(ks.proxy_to_desktop_mcp(json.dumps({"jsonrpc": "2.0", "id": 109, "method": "ping"}), timeout=2.0, store=self.store))
+        out = run_stdio([{"jsonrpc": "2.0", "id": 110, "method": "ping"}], self.store)
+        self.assertEqual(out, [{"jsonrpc": "2.0", "id": 110, "result": {}}])
+        self.assertEqual(fake.requests, [])  # only the token-free handshake ever reached it
+
+    def test_wrong_proof_is_rejected(self) -> None:
+        fake = FakeListener(["0" * 64], stall=False)
+        self.addCleanup(fake.close)
+        os.environ["KEYSIGHT_MCP_PORT"] = str(fake.port)
+        self.assertFalse(ks.verify_live_server(f"http://127.0.0.1:{fake.port}", self.store.load_or_create_local_token()))
+        self.assertEqual(fake.requests, [])
+
+    def test_plain_http_non_loopback_url_is_never_contacted(self) -> None:
+        self.assertFalse(ks.live_url_allowed("http://192.0.2.10:18430"))
+        self.assertTrue(ks.live_url_allowed("https://192.0.2.10:18430"))
+        self.assertTrue(ks.live_url_allowed("http://127.0.0.1:18430"))
+        os.environ["KEYSIGHT_MCP_URL"] = "http://192.0.2.10:18430"
+        t0 = time.monotonic()
+        self.assertIsNone(ks.proxy_to_desktop_mcp(json.dumps({"jsonrpc": "2.0", "id": 111, "method": "ping"}), store=self.store))
+        self.assertLess(time.monotonic() - t0, 0.3)
+
+    def test_non_jsonrpc_answers_become_jsonrpc_errors(self) -> None:
+        req = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "ping"})
+        ok = json.dumps({"jsonrpc": "2.0", "id": 7, "result": {}})
+        self.assertEqual(ks.normalize_live_answer(req, 200, ok), ok)
+        err = json.loads(ks.normalize_live_answer(req, 503, json.dumps({"ok": False, "error": "agent_mcp_disabled", "hint": "Set it."})))
+        self.assertEqual(err["id"], 7)
+        self.assertEqual(err["error"]["code"], -32000)
+        self.assertIn("Set it.", err["error"]["message"])
+        self.assertEqual(json.loads(ks.normalize_live_answer(req, 200, "<html>hi</html>"))["error"]["code"], -32000)
+        self.assertIsNone(ks.normalize_live_answer(json.dumps({"jsonrpc": "2.0", "method": "notifications/x"}), 503, "{}"))
+        self.assertIsNone(ks.normalize_live_answer(req, 200, ""))
 
 
 class NoDesktopTests(IsolatedConfigTestCase):

@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import copy
 import datetime
+import hashlib
 import hmac
 import http.client
 import json
@@ -238,6 +239,21 @@ def is_loopback_url(url: str) -> bool:
     except ValueError:
         return False
     return host in ("127.0.0.1", "localhost", "::1")
+
+
+# GET /api/v1/handshake?nonce=<hex> needs no token. It answers HMAC-SHA256 proofs, one per token the listener
+# accepts from the caller, so the stdio proxy can check that the listener already knows the token it is about
+# to send. A program squatting on the port cannot produce a matching proof. Same format in all three servers.
+HANDSHAKE_ROUTE = "api/v1/handshake"
+
+
+def is_valid_handshake_nonce(nonce: Optional[str]) -> bool:
+    return isinstance(nonce, str) and 32 <= len(nonce) <= 128 and all(c in "0123456789abcdef" for c in nonce)
+
+
+def handshake_proof(token: str, port: int, nonce: str) -> str:
+    """hex(HMAC-SHA256(key=token, msg="keysight-handshake-v1:<port>:<nonce>"))."""
+    return hmac.new(token.encode("utf-8"), f"keysight-handshake-v1:{port}:{nonce}".encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def token_matches(presented: str, accepted: List[str]) -> bool:
@@ -1811,6 +1827,7 @@ class KeySightMcpEngine:
                 "/api/v1/conflicts": {"get": {"summary": "Run cross-layer shortcut conflict audit"}},
                 "/api/v1/config": {"get": {"summary": "Read sanitized ~/.config/keysight/config.json"}},
                 "/api/v1/events": {"get": {"summary": "Real-time Server-Sent Events (SSE) state stream"}},
+                "/api/v1/handshake": {"get": {"summary": "Server proof (no token): HMAC-SHA256 proofs over ?nonce= for each accepted token"}},
                 "/api/v1/tool/{tool_name}": {"post": {"summary": "Invoke any of the 10 KeySight MCP tools via REST JSON"}},
             },
         }
@@ -1862,7 +1879,21 @@ def make_http_server(host: str, port: int, engine: KeySightMcpEngine,
                 self._send_json(403, {"ok": False, "error": "host_header_forbidden"})
                 return False
 
-            # 3. Bearer token on every route (constant-time), loopback included. A non-loopback address
+            # 3. Server handshake: no token needed, it only proves this listener holds the client's token
+            route, qp = self._parse_route()
+            if route == HANDSHAKE_ROUTE:
+                if self.command not in ("GET", "HEAD"):
+                    self._send_json(405, {"ok": False, "error": "method_not_allowed"})
+                elif not is_valid_handshake_nonce(qp.get("nonce")):
+                    self._send_json(400, {"ok": False, "error": "invalid_nonce", "hint": "Send ?nonce=<32-128 lowercase hex characters>."})
+                else:
+                    port_here = self.server.server_address[1]
+                    tokens = engine.store.accepted_tokens(engine.store.load_config(), is_loopback)
+                    self._send_json(200, {"ok": True, "server": "keysight", "version": SERVER_VERSION,
+                                          "proofs": [handshake_proof(t, port_here, qp["nonce"]) for t in tokens]})
+                return False
+
+            # 3b. Bearer token on every other route (constant-time), loopback included. A non-loopback address
             #    that keeps presenting wrong tokens is locked out for exponentially longer periods.
             if not is_loopback:
                 wait = backoff.retry_after(remote_ip)
@@ -2065,8 +2096,15 @@ def make_http_server(host: str, port: int, engine: KeySightMcpEngine,
             self._send_json(404, {"ok": False, "error": "not_found", "path": "/" + route})
 
     class ReusableThreadingHTTPServer(ThreadingHTTPServer):
-        allow_reuse_address = True
+        # POSIX SO_REUSEADDR only skips TIME_WAIT; on Windows it would let another socket co-bind the port,
+        # so there the listener takes the port exclusively instead.
+        allow_reuse_address = os.name != "nt"
         daemon_threads = True
+
+        def server_bind(self) -> None:
+            if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            super().server_bind()
 
         def handle_error(self, request: Any, client_address: Any) -> None:
             # Failed TLS handshakes, plain HTTP sent to the HTTPS port and dropped connections are routine.
@@ -2111,6 +2149,84 @@ def live_call_timeout() -> float:
     return LIVE_CALL_TIMEOUT
 
 
+LIVE_HANDSHAKE_TIMEOUT = 2.0
+
+
+def live_base_url(store: "KeySightStore") -> str:
+    env_port = os.environ.get("KEYSIGHT_MCP_PORT", "").strip()
+    port = env_port or str(store.resolve_port())
+    return os.environ.get("KEYSIGHT_MCP_URL", f"http://127.0.0.1:{port}").rstrip("/")
+
+
+def live_url_allowed(base_url: str) -> bool:
+    """Tokens never cross the network in clear text: a plain-http live URL must be loopback."""
+    return is_loopback_url(base_url) or base_url.lower().startswith("https://")
+
+
+def verify_live_server(base_url: str, token: str, connect_timeout: float = LIVE_CONNECT_TIMEOUT,
+                       read_timeout: float = LIVE_HANDSHAKE_TIMEOUT) -> bool:
+    """True only when the listener at base_url answers GET /api/v1/handshake with a proof that it holds `token`.
+    False (nothing listening, a timeout, an older KeySight without the route, a foreign program) means the
+    token must not be sent there."""
+    if not token:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(base_url)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        nonce = secrets.token_hex(32)
+        expected = handshake_proof(token, port, nonce)
+        conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+        conn = conn_cls(parsed.hostname or "127.0.0.1", parsed.port, timeout=connect_timeout)
+    except Exception:
+        return False
+    try:
+        conn.connect()
+        if conn.sock is not None:
+            conn.sock.settimeout(read_timeout)
+        conn.request("GET", f"{parsed.path.rstrip('/')}/{HANDSHAKE_ROUTE}?nonce={nonce}", headers={"Accept": "application/json"})
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return False
+        data = json.loads(resp.read(65536).decode("utf-8"))
+        proofs = data.get("proofs") if isinstance(data, dict) else None
+        if not isinstance(proofs, list):
+            return False
+        ok = False
+        for p in proofs:
+            if isinstance(p, str) and hmac.compare_digest(p.encode("utf-8"), expected.encode("utf-8")):
+                ok = True
+        return ok
+    except Exception:
+        return False
+    finally:
+        conn.close()
+
+
+def normalize_live_answer(raw_line: str, status: int, body: str) -> Optional[str]:
+    """What the stdio proxy writes for an answer from the live app: the body when it is a JSON-RPC message,
+    otherwise (the 503 agent_mcp_disabled JSON, or anything else) a JSON-RPC error for the request's id.
+    None when nothing should be written (a notification, or an empty 2xx answer)."""
+    text = body.strip()
+    try:
+        parsed = json.loads(text) if text else None
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, list) or (isinstance(parsed, dict) and parsed.get("jsonrpc") == "2.0"):
+        return text
+    if not text and 200 <= status < 300:
+        return None
+    try:
+        req = json.loads(raw_line)
+    except ValueError:
+        req = None
+    if isinstance(req, dict) and "id" not in req:
+        return None
+    detail = (parsed.get("hint") or parsed.get("error")) if isinstance(parsed, dict) else None
+    msg = f"The KeySight app did not return a JSON-RPC answer: {detail or f'HTTP {status}'}"
+    return json.dumps({"jsonrpc": "2.0", "id": req.get("id") if isinstance(req, dict) else None,
+                       "error": {"code": -32000, "message": msg}})
+
+
 def proxy_to_desktop_mcp(raw_line: str, timeout: Optional[float] = None, store: Optional["KeySightStore"] = None,
                          connect_timeout: float = LIVE_CONNECT_TIMEOUT) -> Optional[Tuple[int, str]]:
     """Forward one JSON-RPC line to the running desktop app.
@@ -2121,14 +2237,16 @@ def proxy_to_desktop_mcp(raw_line: str, timeout: Optional[float] = None, store: 
     """
     st = store if store is not None else KeySightStore()
     read_timeout = timeout if timeout is not None else live_call_timeout()
-    env_port = os.environ.get("KEYSIGHT_MCP_PORT", "").strip()
-    port = env_port or str(st.resolve_port())
-    base_url = os.environ.get("KEYSIGHT_MCP_URL", f"http://127.0.0.1:{port}").rstrip("/")
+    base_url = live_base_url(st)
+    if not live_url_allowed(base_url):
+        return None  # a plain-http URL that is not loopback would carry the token in clear text
     # The per-install token is only ever sent to a loopback URL.
     token = st.resolve_client_token(for_loopback=is_loopback_url(base_url))
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    # ...and only to a listener that first proves it already holds it, so a program squatting on the
+    # port never receives the token (nor gets to answer with forged tool results).
+    if not verify_live_server(base_url, token, connect_timeout=connect_timeout):
+        return None
+    headers = {"Content-Type": "application/json", "Accept": "application/json", "Authorization": f"Bearer {token}"}
     try:
         parsed = urllib.parse.urlsplit(base_url)
         conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
@@ -2203,6 +2321,11 @@ def serve_stdio(stdin: Any = None, stdout: Any = None, store: Optional["KeySight
     store = store if store is not None else KeySightStore()
     engine = KeySightMcpEngine(store, port=store.resolve_port(), mode="standalone_stdio")
     next_live_probe = 0.0
+    live_url = live_base_url(store)
+    if not live_url_allowed(live_url):
+        print(f"KeySight: not forwarding to {live_url}: a non-loopback KEYSIGHT_MCP_URL must use https://. "
+              "Serving requests locally.", file=sys.stderr)
+        next_live_probe = float("inf")
     for raw in stdin:
         line = raw.strip()
         if not line:
@@ -2223,10 +2346,10 @@ def serve_stdio(stdin: Any = None, stdout: Any = None, store: Optional["KeySight
                 next_live_probe = time.monotonic() + 5.0
         if proxied is not None:
             status, body = proxied
-            if status == 202 or not body.strip():
-                continue
-            stdout.write(body.strip() + "\n")
-            stdout.flush()
+            answer = None if status == 202 else normalize_live_answer(line, status, body)
+            if answer:
+                stdout.write(answer + "\n")
+                stdout.flush()
             continue
 
         try:

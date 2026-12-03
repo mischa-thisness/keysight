@@ -625,6 +625,9 @@ public sealed class KeySightAgentServer : IDisposable
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
     public int Port { get; private set; }
+
+    /// <summary>Why the server is not listening after Start() (the port was taken, for example), or null while it runs.</summary>
+    public string? StartError { get; private set; }
     public bool IsListening => _listener != null;
 
     // Standalone state (used only when --mcp runs without the GUI app)
@@ -705,24 +708,21 @@ public sealed class KeySightAgentServer : IDisposable
 
         try
         {
-            _listener = new TcpListener(bindAddr, Port);
-            _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            // Exclusive: no other socket may co-bind this port while KeySight holds it. If the port is taken,
+            // fail closed instead of moving to another port that clients and the stdio proxy do not expect.
+            _listener = new TcpListener(bindAddr, Port) { ExclusiveAddressUse = true };
             _listener.Start(32);
             Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            StartError = null;
         }
-        catch
+        catch (Exception ex)
         {
-            try
-            {
-                _listener = new TcpListener(IPAddress.Loopback, 0);
-                _listener.Start(32);
-                Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
-            }
-            catch
-            {
-                _listener = null;
-                return;
-            }
+            try { _listener?.Stop(); } catch { }
+            _listener = null;
+            StartError = $"127.0.0.1:{Port} is not available ({(ex as SocketException)?.SocketErrorCode.ToString() ?? ex.Message}). " +
+                         "Another program may be using it; close it or set agent_mcp_port in config.json, then restart KeySight.";
+            PersistenceStore.Log($"[mcp] KeySightAgentServer not started: {StartError}");
+            return;
         }
 
         // Make sure the per-install token exists (and is private to this user) before the first request.
@@ -804,6 +804,88 @@ public sealed class KeySightAgentServer : IDisposable
         var envToken = Environment.GetEnvironmentVariable("KEYSIGHT_MCP_TOKEN")?.Trim() ?? "";
         string localToken = isLoopback && string.IsNullOrEmpty(envToken) ? KeySightSharedConfig.LoadOrCreateLocalToken() : "";
         return IsAuthorized(isLoopback, bearerToken, envToken, KeySightSharedConfig.ConfiguredRemoteToken(cfg), localToken);
+    }
+
+    // -----------------------------------------------------------------------
+    // Server handshake: a client proves it reached KeySight before it sends its token
+    // -----------------------------------------------------------------------
+
+    /// <summary>
+    /// GET /api/v1/handshake?nonce=&lt;hex&gt; needs no token. It answers HMAC-SHA256 proofs, one per token this
+    /// listener accepts from the caller, so a client (the stdio proxy) can check that the listener already knows
+    /// the token it is about to send. A program squatting on the port cannot produce a matching proof.
+    /// </summary>
+    public const string HandshakeRoute = "api/v1/handshake";
+
+    public static bool IsValidHandshakeNonce(string? nonce)
+    {
+        if (nonce == null || nonce.Length < 32 || nonce.Length > 128) return false;
+        foreach (char c in nonce)
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+        return true;
+    }
+
+    /// <summary>hex(HMAC-SHA256(key: token, message: "keysight-handshake-v1:&lt;port&gt;:&lt;nonce&gt;")), the same in all three servers.</summary>
+    public static string HandshakeProof(string token, int port, string nonce) =>
+        Convert.ToHexString(HMACSHA256.HashData(Encoding.UTF8.GetBytes(token),
+            Encoding.UTF8.GetBytes($"keysight-handshake-v1:{port}:{nonce}"))).ToLowerInvariant();
+
+    /// <summary>Every token this listener accepts from a caller (the same rules as AuthorizeRequest).</summary>
+    public static List<string> AcceptedTokens(bool isLoopback)
+    {
+        var envToken = Environment.GetEnvironmentVariable("KEYSIGHT_MCP_TOKEN")?.Trim() ?? "";
+        if (envToken.Length > 0) return new List<string> { envToken };
+        var list = new List<string>();
+        string remote = KeySightSharedConfig.ConfiguredRemoteToken(KeySightSharedConfig.LoadConfig());
+        if (remote.Length > 0) list.Add(remote);
+        if (isLoopback)
+        {
+            string local = KeySightSharedConfig.LoadOrCreateLocalToken();
+            if (local.Length > 0) list.Add(local);
+        }
+        return list;
+    }
+
+    public static (int Status, byte[] Body) BuildHandshakeResponse(string method, string queryString, bool isLoopback, int port)
+    {
+        if (method is not ("GET" or "HEAD"))
+            return (405, Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"method_not_allowed\"}"));
+        ParseQuery(queryString).TryGetValue("nonce", out var nonce);
+        if (!IsValidHandshakeNonce(nonce))
+            return (400, Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"invalid_nonce\",\"hint\":\"Send ?nonce=<32-128 lowercase hex characters>.\"}"));
+        var proofs = new JsonArray();
+        foreach (var tok in AcceptedTokens(isLoopback)) proofs.Add(HandshakeProof(tok, port, nonce!));
+        var body = new JsonObject { ["ok"] = true, ["server"] = "keysight", ["version"] = ServerVersion, ["proofs"] = proofs };
+        return (200, Encoding.UTF8.GetBytes(body.ToJsonString(CompactJson)));
+    }
+
+    /// <summary>
+    /// Client side: asks the listener at baseUrl for a handshake proof and checks it against the token the client
+    /// would send. True only when the listener demonstrably holds that token. False (nothing listening, a timeout,
+    /// an older KeySight without the route, or a foreign program) means the token must not be sent there.
+    /// </summary>
+    public static bool VerifyLiveServer(string baseUrl, string token, TimeSpan connectTimeout, TimeSpan readTimeout)
+    {
+        if (string.IsNullOrEmpty(token) || !Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri)) return false;
+        string nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+        string expected = HandshakeProof(token, uri.Port, nonce);
+        try
+        {
+            using var handler = new SocketsHttpHandler { ConnectTimeout = connectTimeout, UseProxy = false, AllowAutoRedirect = false };
+            using var http = new HttpClient(handler) { Timeout = connectTimeout + readTimeout };
+            using var resp = http.GetAsync($"{baseUrl}/{HandshakeRoute}?nonce={nonce}").GetAwaiter().GetResult();
+            if ((int)resp.StatusCode != 200) return false;
+            var obj = JsonNode.Parse(resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()) as JsonObject;
+            if (obj?["proofs"] is not JsonArray proofs) return false;
+            bool ok = false;
+            foreach (var p in proofs)
+                if (p is JsonValue v && v.TryGetValue<string>(out var s) && ConstantTimeEquals(s, expected)) ok = true;
+            return ok;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -938,7 +1020,15 @@ public sealed class KeySightAgentServer : IDisposable
                     return;
                 }
 
-                // 3. Bearer Token Guard: required on every route, loopback included
+                // 3. Server handshake (no token: it only proves this listener holds the client's token)
+                if (string.Equals(routeKey, HandshakeRoute, StringComparison.OrdinalIgnoreCase))
+                {
+                    var (hsStatus, hsBody) = BuildHandshakeResponse(method, queryString, loopbackPeer, Port);
+                    await WriteHttpResponseAsync(stream, hsStatus, "application/json", hsBody, null, method == "HEAD", ct).ConfigureAwait(false);
+                    return;
+                }
+
+                // 3b. Bearer Token Guard: required on every other route, loopback included
                 if (!AuthorizeRequest(remoteIp, bearerToken))
                 {
                     string denyBody = loopbackPeer
@@ -2912,6 +3002,7 @@ public sealed class KeySightAgentServer : IDisposable
             ["/api/v1/conflicts"] = new { get = new { summary = "Cross-layer shortcut conflict audit of the live catalog (Win32 occupancy probes run via the keysight_audit_conflicts tool)" } },
             ["/api/v1/config"] = new { get = new { summary = "Read sanitized ~/.config/keysight/config.json" } },
             ["/api/v1/events"] = new { get = new { summary = "Real-time Server-Sent Events (SSE) state stream" } },
+            ["/api/v1/handshake"] = new { get = new { summary = "Server proof (no token): HMAC-SHA256 proofs over ?nonce= for each accepted token" } },
             ["/api/v1/tool/{tool_name}"] = new { post = new { summary = "Invoke any of the 10 KeySight MCP tools via REST JSON" } }
         };
         return new
@@ -2966,6 +3057,9 @@ public sealed class KeySightAgentServer : IDisposable
     /// <summary>Connecting to the live app is quick or it is not running.</summary>
     private static readonly TimeSpan LiveConnectTimeout = TimeSpan.FromMilliseconds(350);
 
+    /// <summary>How long the handshake answer may take (it never touches the UI thread).</summary>
+    private static readonly TimeSpan LiveHandshakeTimeout = TimeSpan.FromSeconds(2);
+
     /// <summary>How long a forwarded call may take (a flash waits for an on-screen confirmation).
     /// KEYSIGHT_MCP_LIVE_TIMEOUT (seconds) overrides the 60 s default.</summary>
     private static TimeSpan ResolveLiveCallTimeout()
@@ -2984,7 +3078,7 @@ public sealed class KeySightAgentServer : IDisposable
     /// only then may the caller use the standalone engine. Failed means the request was sent but no usable
     /// answer came back: it may have run, so it must not be repeated locally.
     /// </summary>
-    private static (LiveForwardOutcome Outcome, string Text) ForwardToLiveApp(
+    private static (LiveForwardOutcome Outcome, int Status, string Text) ForwardToLiveApp(
         string baseUrl, string token, string line, TimeSpan connectTimeout, TimeSpan callTimeout)
     {
         // One handler per call, so "a connection was opened" always refers to this request.
@@ -3023,22 +3117,22 @@ public sealed class KeySightAgentServer : IDisposable
             int status = (int)respMsg.StatusCode;
             var respBody = respMsg.Content.ReadAsStringAsync().GetAwaiter().GetResult().Trim();
             if (respMsg.IsSuccessStatusCode || status is 400 or 503)
-                return (LiveForwardOutcome.Answered, status == 202 ? "" : respBody);
+                return (LiveForwardOutcome.Answered, status, status == 202 ? "" : respBody);
             if (status < 500)
             {
                 // 401/403/404 and the like: whatever listens there rejected the request before running it
                 // (another user's instance, a different config dir, or not KeySight at all).
-                return (LiveForwardOutcome.NotDelivered, "");
+                return (LiveForwardOutcome.NotDelivered, status, "");
             }
-            return (LiveForwardOutcome.Failed,
+            return (LiveForwardOutcome.Failed, status,
                 $"The KeySight app answered HTTP {status}. The request may have run there; it was not retried.");
         }
         catch (Exception ex)
         {
             if (Volatile.Read(ref connected) == 0)
-                return (LiveForwardOutcome.NotDelivered, "");
+                return (LiveForwardOutcome.NotDelivered, 0, "");
             bool timedOut = ex is OperationCanceledException;
-            return (LiveForwardOutcome.Failed, timedOut
+            return (LiveForwardOutcome.Failed, 0, timedOut
                 ? $"The KeySight app did not answer within {callTimeout.TotalSeconds.ToString("0.#", CultureInfo.InvariantCulture)} s. The request may still complete there; it was not retried."
                 : $"The connection to the KeySight app failed after the request was sent ({ex.GetBaseException().Message}). The request may have run there; it was not retried.");
         }
@@ -3060,15 +3154,49 @@ public sealed class KeySightAgentServer : IDisposable
         return Encoding.UTF8.GetString(JsonRpcErrorBytes(id, -32000, message));
     }
 
+    /// <summary>
+    /// What the stdio proxy writes for an answer from the live app: the body itself when it is a JSON-RPC message,
+    /// otherwise (for example the 503 "agent_mcp_disabled" JSON, or anything a foreign program returned) a proper
+    /// JSON-RPC error for the request's id. Null when nothing should be written (a notification).
+    /// </summary>
+    public static string? NormalizeLiveAnswer(string requestLine, int status, string body)
+    {
+        JsonNode? parsed = null;
+        try { parsed = string.IsNullOrWhiteSpace(body) ? null : JsonNode.Parse(body); } catch { }
+        if (parsed is JsonObject o && o["jsonrpc"] is JsonValue jv && jv.TryGetValue<string>(out var ver) && ver == "2.0")
+            return body;
+        if (parsed is JsonArray) return body;
+        JsonNode? id = null;
+        try
+        {
+            if (JsonNode.Parse(requestLine) is JsonObject req)
+            {
+                if (!req.ContainsKey("id")) return null;
+                id = req["id"]?.DeepClone();
+            }
+        }
+        catch { }
+        if (string.IsNullOrWhiteSpace(body) && status is >= 200 and < 300) return null;
+        string detail = parsed is JsonObject po
+            ? (po["hint"] ?? po["error"])?.ToString() ?? $"HTTP {status}"
+            : $"HTTP {status} with a body that is not JSON-RPC";
+        return Encoding.UTF8.GetString(JsonRpcErrorBytes(id, -32000, $"The KeySight app did not return a JSON-RPC answer: {detail}"));
+    }
+
     public static int RunStdioMcp()
     {
         int port = KeySightSharedConfig.ResolvePort();
         string baseUrl = (Environment.GetEnvironmentVariable("KEYSIGHT_MCP_URL") ?? $"http://127.0.0.1:{port}").TrimEnd('/');
+        bool loopbackUrl = KeySightSharedConfig.IsLoopbackUrl(baseUrl);
+        // Tokens never cross the network in clear text: a plain-http URL must be loopback.
+        bool liveAllowed = loopbackUrl || baseUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+        if (!liveAllowed)
+            Console.Error.WriteLine($"KeySight: not forwarding to {baseUrl}: a non-loopback KEYSIGHT_MCP_URL must use https://. Serving requests locally.");
         // The per-install token is only ever sent to a loopback URL.
-        string token = KeySightSharedConfig.ResolveClientToken(forLoopback: KeySightSharedConfig.IsLoopbackUrl(baseUrl));
+        string token = KeySightSharedConfig.ResolveClientToken(forLoopback: loopbackUrl);
         TimeSpan callTimeout = ResolveLiveCallTimeout();
         using var standalone = new KeySightAgentServer(ctrl: null, dispatcher: null, preferredPort: port);
-        DateTime nextLiveProbeUtc = DateTime.MinValue;
+        DateTime nextLiveProbeUtc = liveAllowed ? DateTime.MinValue : DateTime.MaxValue;
 
         string? line;
         while ((line = Console.ReadLine()) != null)
@@ -3080,12 +3208,17 @@ public sealed class KeySightAgentServer : IDisposable
             // below serves the request only when it was certainly not executed there (5 s offline backoff).
             if (DateTime.UtcNow >= nextLiveProbeUtc)
             {
-                var (outcome, text) = ForwardToLiveApp(baseUrl, token, line, LiveConnectTimeout, callTimeout);
+                // The token goes only to a listener that first proves it already holds it, so a program
+                // squatting on the port never receives it (nor gets to answer with forged results).
+                var (outcome, status, text) = VerifyLiveServer(baseUrl, token, LiveConnectTimeout, LiveHandshakeTimeout)
+                    ? ForwardToLiveApp(baseUrl, token, line, LiveConnectTimeout, callTimeout)
+                    : (LiveForwardOutcome.NotDelivered, 0, "");
                 if (outcome == LiveForwardOutcome.Answered)
                 {
-                    if (!string.IsNullOrEmpty(text))
+                    string? answer = NormalizeLiveAnswer(line, status, text);
+                    if (!string.IsNullOrEmpty(answer))
                     {
-                        Console.WriteLine(text);
+                        Console.WriteLine(answer);
                         Console.Out.Flush();
                     }
                     continue;

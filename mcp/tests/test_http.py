@@ -265,6 +265,26 @@ class SecurityTests(HttpServerTestCase):
         ]
         self.assertTrue(all(c == 403 for c in anon), anon)
 
+    def test_handshake_proves_the_token_without_needing_it(self) -> None:
+        nonce = "ab" * 32
+        code, hdrs, txt = self.http("GET", f"/api/v1/handshake?nonce={nonce}", auth=False)
+        self.assertEqual(code, 200)
+        self.assertEqual(hdrs.get("cache-control"), "no-store")
+        proofs = json.loads(txt)["proofs"]
+        self.assertIn(ks.handshake_proof(self.token, self.engine.port, nonce), proofs)
+        self.assertNotIn(self.token, txt)
+        self.assertNotIn(ks.handshake_proof(self.token, self.engine.port + 1, nonce), proofs)
+        self.assertTrue(ks.verify_live_server(self.base, self.token))
+        self.assertFalse(ks.verify_live_server(self.base, "f" * 64))
+
+    def test_handshake_rejects_bad_nonces_and_foreign_requests(self) -> None:
+        for q in ("", "?nonce=short", "?nonce=" + "Z" * 40, "?nonce=" + "a" * 129):
+            self.assertEqual(self.http("GET", f"/api/v1/handshake{q}", auth=False)[0], 400, q)
+        self.assertEqual(self.http("GET", "/api/v1/handshake?nonce=" + "a" * 64, auth=False,
+                                   headers={"Origin": "https://evil.example"})[0], 403)
+        self.assertEqual(self.http("GET", "/api/v1/handshake?nonce=" + "a" * 64, auth=False,
+                                   headers={"Host": f"rebind.attacker.example:{self.engine.port}"})[0], 403)
+
     def test_wrong_token_rejected(self) -> None:
         code, _, txt = self.http("GET", "/api/v1/status", headers={"Authorization": "Bearer wrong"})
         self.assertEqual(code, 403)

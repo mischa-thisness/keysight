@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -458,6 +459,31 @@ public final class KeySightAgentServer: @unchecked Sendable {
         }
     }
 
+    /// Why the agent server is not listening, or nil while it runs (or has not started yet).
+    public private(set) var startError: String?
+
+    /// Records a start-up failure, logs it and tells the user in a toast. The server stays off.
+    private func reportStartFailure(_ message: String) {
+        stateLock.lock()
+        startError = message
+        running = false
+        stateLock.unlock()
+        NSLog("KeySight agent server not started: %@", message)
+        DispatchQueue.main.async { [weak self] in
+            guard let ctrl = self?.controller else { return }
+            MainActor.assumeIsolated {
+                ctrl.showToast(CoachToast(
+                    kind: .info,
+                    title: "Agent API is off",
+                    subtitle: message,
+                    tokens: [],
+                    appName: "KeySight",
+                    badge: "MCP"
+                ), duration: 15.0)
+            }
+        }
+    }
+
     public func stop() {
         stateLock.lock()
         running = false
@@ -536,6 +562,50 @@ public final class KeySightAgentServer: @unchecked Sendable {
                             remoteToken: KeySightSharedConfig.configuredRemoteToken(cfg: cfg), localToken: localTok)
     }
 
+    // MARK: - Server Handshake (a client proves it reached KeySight before it sends its token)
+
+    /// `GET /api/v1/handshake?nonce=<hex>` needs no token. It answers HMAC-SHA256 proofs, one per token this listener
+    /// accepts from the caller, so a client (the stdio proxy) can check that the listener already knows the token it is
+    /// about to send. A program squatting on the port cannot produce a matching proof.
+    public static let handshakeRoute = "api/v1/handshake"
+
+    public static func isValidHandshakeNonce(_ nonce: String?) -> Bool {
+        guard let nonce, (32...128).contains(nonce.utf8.count) else { return false }
+        return nonce.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }
+    }
+
+    /// hex(HMAC-SHA256(key: token, message: "keysight-handshake-v1:<port>:<nonce>")), the same in all three servers.
+    public static func handshakeProof(token: String, port: UInt16, nonce: String) -> String {
+        let mac = HMAC<SHA256>.authenticationCode(for: Data("keysight-handshake-v1:\(port):\(nonce)".utf8),
+                                                  using: SymmetricKey(data: Data(token.utf8)))
+        return mac.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Every token this listener accepts from a caller (the same rules as `authorizeRequest`).
+    public static func acceptedTokens(isLoopback: Bool) -> [String] {
+        let envTok = ProcessInfo.processInfo.environment["KEYSIGHT_MCP_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !envTok.isEmpty { return [envTok] }
+        var out: [String] = []
+        let remote = KeySightSharedConfig.configuredRemoteToken(cfg: KeySightSharedConfig.loadConfig())
+        if !remote.isEmpty { out.append(remote) }
+        if isLoopback {
+            let local = KeySightSharedConfig.loadOrCreateLocalToken()
+            if !local.isEmpty { out.append(local) }
+        }
+        return out
+    }
+
+    public static func handshakeResponse(method: String, queryString: String, isLoopback: Bool, port: UInt16) -> (Int, Data) {
+        guard method == "GET" || method == "HEAD" else {
+            return (405, Data("{\"ok\":false,\"error\":\"method_not_allowed\"}".utf8))
+        }
+        guard let nonce = parseQuery(queryString)["nonce"], isValidHandshakeNonce(nonce) else {
+            return (400, Data("{\"ok\":false,\"error\":\"invalid_nonce\",\"hint\":\"Send ?nonce=<32-128 lowercase hex characters>.\"}".utf8))
+        }
+        let proofs = acceptedTokens(isLoopback: isLoopback).map { handshakeProof(token: $0, port: port, nonce: nonce) }
+        return (200, encodeJSON(["ok": true, "server": "keysight", "version": serverVersion, "proofs": proofs], pretty: false))
+    }
+
     // MARK: - POSIX TCP HTTP Server (127.0.0.1:18430 by default)
 
     private func serveLoop() {
@@ -567,15 +637,12 @@ public final class KeySightAgentServer: @unchecked Sendable {
             }
         }
         if bindRes != 0 {
-            // Fallback to ephemeral loopback port if preferred port is busy
-            addr.sin_port = 0
-            inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
-            let fallbackRes = withUnsafePointer(to: &addr) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-                }
-            }
-            guard fallbackRes == 0 else { Darwin.close(fd); return }
+            // Fail closed: never move to another port. Clients and the stdio proxies expect the configured
+            // port, and whatever already holds it is not KeySight's to trust.
+            let reason = String(cString: strerror(errno))
+            Darwin.close(fd)
+            reportStartFailure("127.0.0.1:\(targetPort) is not available (\(reason)). Another program may be using it; quit it or set agent_mcp_port in config.json, then restart KeySight.")
+            return
         }
 
         var actualAddr = sockaddr_in()
@@ -587,7 +654,12 @@ public final class KeySightAgentServer: @unchecked Sendable {
         }
         self.port = UInt16(bigEndian: actualAddr.sin_port)
 
-        guard Darwin.listen(fd, 32) == 0 else { Darwin.close(fd); return }
+        guard Darwin.listen(fd, 32) == 0 else {
+            let reason = String(cString: strerror(errno))
+            Darwin.close(fd)
+            reportStartFailure("listening on 127.0.0.1:\(targetPort) failed (\(reason)).")
+            return
+        }
 
         stateLock.lock()
         listenFD = fd
@@ -705,7 +777,16 @@ public final class KeySightAgentServer: @unchecked Sendable {
             return
         }
 
-        // Bearer token guard: required on every route, loopback included
+        // Server handshake (no token: it only proves this listener holds the client's token)
+        if routeKey == Self.handshakeRoute {
+            let (hsStatus, hsBody) = Self.handshakeResponse(method: method, queryString: queryString,
+                                                            isLoopback: Self.isLoopbackPeer(remoteIP), port: port)
+            sendHTTP(fd: fd, status: hsStatus, contentType: "application/json", body: hsBody,
+                     extraHeaders: [:], isHead: method == "HEAD")
+            return
+        }
+
+        // Bearer token guard: required on every other route, loopback included
         if !Self.authorizeRequest(remoteIP: remoteIP, bearerToken: bearerToken) {
             let denyBody = Self.isLoopbackPeer(remoteIP)
                 ? "{\"ok\":false,\"error\":\"unauthorized_bearer_token\",\"hint\":\"Send 'Authorization: Bearer <token>'. Run 'keysight mcp-config' to get a client snippet with the local token.\"}"
@@ -2028,6 +2109,7 @@ public final class KeySightAgentServer: @unchecked Sendable {
                 "/api/v1/conflicts": ["get": ["summary": "Run cross-layer shortcut conflict audit"]],
                 "/api/v1/config": ["get": ["summary": "Read sanitized ~/.config/keysight/config.json"]],
                 "/api/v1/events": ["get": ["summary": "Real-time Server-Sent Events (SSE) state stream"]],
+                "/api/v1/handshake": ["get": ["summary": "Server proof (no token): HMAC-SHA256 proofs over ?nonce= for each accepted token"]],
                 "/api/v1/tool/{tool_name}": ["post": ["summary": "Invoke any of the 10 KeySight MCP tools via REST JSON"]]
             ]
         ]

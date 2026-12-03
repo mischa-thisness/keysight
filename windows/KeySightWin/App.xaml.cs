@@ -117,6 +117,12 @@ public partial class App : System.Windows.Application
         _ipc = new KeySightIpcServer(_ctrl.HandleIpcCommandAsync);
         _agentServer = new KeySightAgentServer(_ctrl, Dispatcher);
         _agentServer.Start();
+        if (_agentServer.StartError is string agentError)
+        {
+            // The configured port was taken: the agent API stays off rather than moving to another port.
+            Dispatcher.BeginInvoke(() => _ctrl?.ShowToast(
+                new CoachToast(CoachToastKind.Info, "Agent API is off", agentError, new List<string>(), "KeySight", "MCP"), 15.0));
+        }
 
         IntPtr initHicon = TrayIconRenderer.CreateTrayHicon();
         var contextMenu = CreateDynamicTrayMenu();

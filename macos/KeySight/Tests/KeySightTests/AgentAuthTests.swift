@@ -210,3 +210,35 @@ final class SharedConfigTests: IsolatedConfigTestCase {
         XCTAssertFalse(KeySightSharedConfig.isAgentWritableConfigKey("not_a_real_key"))
     }
 }
+
+final class AgentHandshakeTests: IsolatedConfigTestCase {
+    private let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    private let nonce = String(repeating: "ab", count: 32)
+
+    func testProofMatchesThePythonServer() {
+        // Same vector as mcp/keysight_mcp.py handshake_proof(token, 18430, "ab" * 32).
+        XCTAssertEqual(KeySightAgentServer.handshakeProof(token: token, port: 18430, nonce: nonce),
+                       "b149e087c2c437b9be6d522b3bbe05549f9cc89f0118ab49f65f8be16800a0d1")
+    }
+
+    func testNonceValidation() {
+        XCTAssertTrue(KeySightAgentServer.isValidHandshakeNonce("0123456789abcdef0123456789abcdef"))
+        XCTAssertFalse(KeySightAgentServer.isValidHandshakeNonce(nil))
+        XCTAssertFalse(KeySightAgentServer.isValidHandshakeNonce("abc"))
+        XCTAssertFalse(KeySightAgentServer.isValidHandshakeNonce("0123456789ABCDEF0123456789ABCDEF"))
+        XCTAssertFalse(KeySightAgentServer.isValidHandshakeNonce(String(repeating: "a", count: 129)))
+    }
+
+    func testResponseProvesTheLocalTokenWithoutRevealingIt() throws {
+        let tok = KeySightSharedConfig.loadOrCreateLocalToken()
+        let (status, body) = KeySightAgentServer.handshakeResponse(method: "GET", queryString: "nonce=\(nonce)", isLoopback: true, port: 18999)
+        XCTAssertEqual(status, 200)
+        let text = String(decoding: body, as: UTF8.self)
+        XCTAssertFalse(text.contains(tok))
+        let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let proofs = try XCTUnwrap(obj["proofs"] as? [String])
+        XCTAssertTrue(proofs.contains(KeySightAgentServer.handshakeProof(token: tok, port: 18999, nonce: nonce)))
+        XCTAssertEqual(KeySightAgentServer.handshakeResponse(method: "GET", queryString: "nonce=xyz", isLoopback: true, port: 18999).0, 400)
+        XCTAssertEqual(KeySightAgentServer.handshakeResponse(method: "POST", queryString: "nonce=\(nonce)", isLoopback: true, port: 18999).0, 405)
+    }
+}
