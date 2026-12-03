@@ -2199,8 +2199,13 @@ public final class KeySightAgentServer: @unchecked Sendable {
                 "events_sse": "http://127.0.0.1:\(port)/api/v1/events",
                 "tool_invoke_template": "http://127.0.0.1:\(port)/api/v1/tool/{tool_name}"
             ],
+            // Fixed design guarantees, then live state: the app only ever listens on 127.0.0.1 (see serveLoop()),
+            // and hardware_flash_enabled reflects the user's agent_allow_hardware_flash setting right now.
             "security": [
                 "loopback_only_default": true,
+                "listening_loopback_only": true,
+                "remote_access_enabled": false,
+                "hardware_flash_enabled": KeySightSharedConfig.isHardwareFlashAllowed(cfg: cfg),
                 "browser_origin_csrf_rejected": true,
                 "host_header_validated": true,
                 "bearer_auth_supported": true,

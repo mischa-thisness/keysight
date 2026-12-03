@@ -4,6 +4,21 @@
 
 KeySight is a **100% local, zero-cloud** desktop shortcut overlay, auditor, spaced-repetition trainer, Keychron Q12 HE USB Raw HID studio, and embedded MCP / REST / SSE server (`127.0.0.1:18430`).
 
+This file describes what the code enforces today. Where a protection has a limit, the limit is stated next to it and collected under [Known Gaps](#known-gaps).
+
+### Who KeySight Defends Against
+
+| Actor | What stops it |
+|---|---|
+| **Web pages in your browser** | Every HTTP route rejects a browser `Origin:` header and, for loopback callers, any `Host:` that is not a loopback name (blocks CSRF and DNS rebinding); `POST` needs `Content-Type: application/json`; every route needs the bearer token, which a page cannot read. |
+| **Other users on the same computer** | Every route needs the per-install token, stored owner-only; the Windows CLI pipe and the macOS command socket accept only the signed-in user; config files and Keychron backups are owner-only. |
+| **Sandboxed apps running as you** | They cannot read `~/.config/keysight/agent_token`, so they cannot call the API. |
+| **Programs squatting on the port** | The stdio servers send the token only to a listener that proves it already holds it (HMAC handshake); the desktop apps fail closed on a busy port instead of moving. |
+| **AI agents and MCP clients you connected** | They hold the token, so they can call every tool, but they cannot change any `agent_*` guardrail key, cannot flash the keyboard without your opt-in and an on-screen approval per flash, are limited to allowlisted keycodes, and receive third-party text tagged as untrusted. |
+| **Other machines on the network** | The desktop apps listen on `127.0.0.1` only. `mcp/keysight_mcp.py --http` binds another interface only with `agent_allow_remote`, a 32+ character token and TLS, and locks out wrong tokens. |
+
+**Out of scope:** software already running as your user account (it can read the token file, talk to the keyboard's VIA interface directly, or edit `config.json`), administrators, and anyone with physical access to an unlocked session.
+
 ### Built-In Guardrails
 
 - **Zero Telemetry & Zero Cloud:** All shortcut indexing, UI Automation / Accessibility inspection, config parsing, Keychron HID I/O, and MCP traffic remain strictly local.
@@ -25,12 +40,30 @@ KeySight is a **100% local, zero-cloud** desktop shortcut overlay, auditor, spac
   2. The user approves that single write in a native, always-on-top prompt in `KeySight.app` / `KeySightWin.exe` that names the layer, key and new binding. The prompt denies by default and closes without flashing after 30 seconds; a declined request saves and flashes nothing (`hardware_flash_declined`).
   3. The keycode is on the agent allowlist: basic HID keys (including media, mouse and modifiers), modifier chords, mod-tap, layer-tap, layer-mod, layer switching (`TO`/`MO`/`DF`/`TG`/`OSL`/`OSM`/`TT`) and macros `M0`-`M15`. Bootloader, reboot, EEPROM-clear and the rest of the QMK quantum range, magic, lighting, persistent default layer, wireless and vendor keycodes are rejected (`keycode_not_allowed`), for saved profiles as well.
 
-  Every flash still takes an automatic pre-flash backup plus readback verification. The allowlist and prompt restrain the agent API only: the Keychron Studio UI is unrestricted, and software already running as you can talk to the keyboard's VIA interface directly.
+  Backups and verification, as implemented in both desktop apps:
+  - The first write to the keyboard (when the `keychron-backups` folder is empty) saves an `auto_initial` firmware backup. Later single writes do **not** take a new backup, so take a manual backup in Keychron Studio before a larger change. Restoring a backup first saves a `pre_restore` backup of the current firmware.
+  - A single key write (the only kind of write the agent API makes, besides knob bindings) is read back from the keyboard and reported as failed on a mismatch. A knob write is compared when the keyboard answers the read request; if it does not answer, the write is not compared.
+  - Macro writes and backup restores are not compared byte by byte: the app re-reads the full firmware afterwards and shows the result.
+
+  The allowlist and prompt restrain the agent API only: the Keychron Studio UI is unrestricted, and software already running as you can talk to the keyboard's VIA interface directly.
 - **Keyboard Macro Text Stays Private:** Firmware macros `M0`-`M15` often hold typed secrets, so the shortcut catalog, search and every API response describe a macro only by slot and length ("contents hidden"), and `keysight_keychron(action="export_profile")` leaves macros out (`"macros_omitted": true`). The desktop apps' own firmware backups keep macro text so a restore is complete, but are written owner-only (folder `0700` and files `0600` on macOS, current-user ACL on Windows); set `"keychron_backup_macros": false` in `config.json` to leave macros out of new backups.
 - **Windows CLI Pipe Is Current-User Only:** `\\.\pipe\KeySightWin_IPC_v1` (used by `keysight.cmd`, `keysight.ps1`, `KeySightWin.exe <verb>` and the Python server's overlay fast path) grants access only to the signed-in user's SID, denies network logons, and is owned by that SID. KeySightWin creates its first instance with `FILE_FLAG_FIRST_PIPE_INSTANCE` and keeps an instance listening at all times, so a pipe another process created first is detected and not joined. Every client connects at identification level (the server cannot impersonate it) and refuses a pipe that is not owned by the current user.
 - **macOS CLI Commands Stay Local:** `keysight` talks to `KeySight.app` over `~/Library/Application Support/KeySight/command.sock` (mode `0600`), and the app checks that the peer runs as the same user, so search text is never broadcast. `keysight://` links ignore unknown commands, ask before opening a window, and rate-limit rescans. The legacy distributed notification can only show or hide the HUD.
 - **Hardened Runtime on macOS:** `macos/KeySight/build.sh` signs `KeySight.app` and the CLI with the hardened runtime (`--options runtime`), signs nested code explicitly instead of using `--deep`, adds no entitlements (never `allow-dyld-environment-variables` or `disable-library-validation`), and fails the build if the result lacks the runtime flag or carries either entitlement. The signing identity comes from `KEYSIGHT_SIGN_IDENTITY` (Developer ID; ad-hoc when unset) and `KEYSIGHT_NOTARY_PROFILE` enables notarization. The app also refuses to start its keyboard event tap when any `DYLD_*` variable is set. Launch at login uses `SMAppService`; there is no LaunchAgent plist to edit.
 - **Elevation on Windows Is Opt-In and Installed Under Program Files:** `KeySightWin.exe` runs with normal rights unless the user installs it with `windows\install.ps1 -Elevated`, which copies it to `%ProgramFiles%\KeySight` (writable only by Administrators and SYSTEM) and registers the elevated `\KeySightWin-Tray` logon task with that absolute path. An elevated task must never start a copy in the repository or the user profile. The app is built with .NET startup hooks and BinaryFormatter disabled, starts `schtasks.exe` by its full System32 path, ignores `KEYSIGHT_CONFIG_DIR` while elevated, writes its own files through randomly named temp files, and, while elevated, refuses to write through a symbolic link or junction in its config, state or log paths. Limit: the elevated task still runs with your user environment, and .NET honours per-user variables such as `DOTNET_ROOT` (which picks the runtime `hostfxr.dll` the framework-dependent `KeySightWin.exe` loads) and the `CORECLR_*` profiler variables. A program already running as you can set these in `HKCU\Environment` and get its code loaded into the elevated process at the next logon, so `-Elevated` is not a boundary against software running as you; use it only if you accept that, and prefer the default non-elevated install.
+
+### Agent Manifest
+
+`GET /.well-known/agent.json` (token required) has a `security` block. Most fields describe fixed design properties of the code (`bearer_auth_required`, `host_header_validated`, `hardware_flash_user_confirmation` and so on). Three fields report live state: `listening_loopback_only` and `remote_access_enabled` reflect the address the server actually bound (always loopback in the desktop apps; for `mcp/keysight_mcp.py --http` it follows `--host`, which also sets `tls`), and `hardware_flash_enabled` is the current value of `agent_allow_hardware_flash`. `loopback_only_default` and `hardware_flash_opt_in` mean that loopback and flash-off are the defaults, not that they are in effect right now.
+
+### Known Gaps
+
+- **The token protects against other users and sandboxed apps, not against software running as you.** Such software can read `agent_token`, use the keyboard's VIA interface, and edit `config.json` (including `agent_allow_hardware_flash`).
+- **`agent_remote_token` is stored in plain text** in `config.json` (no Keychain, DPAPI or libsecret yet).
+- **Keychron backups are not taken before every write** and macro writes and restores are not read back and compared (see above).
+- **`-Elevated` on Windows is not a boundary** against software running as you (see above).
+- **Prompt injection through third-party text is limited, not ruled out**; MCP clients should confirm write-tool calls.
+- **Builds are not reproducible and Windows binaries are not code-signed** by this repository; build from source or verify the source of a binary you download.
 
 ## Privacy: What the Agent API Exposes
 

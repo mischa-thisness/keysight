@@ -116,6 +116,23 @@ public class AgentRoutingTests
     }
 
     [Fact]
+    public async Task Manifest_SecurityBlockReportsLiveFlashSetting()
+    {
+        using var cfg = new TempConfigDir();
+        using var srv = new KeySightAgentServer(null, null, 18999);
+        var sec = (await Call(srv, "GET", ".well-known/agent.json")).Body!["security"]!;
+        Assert.True(sec["listening_loopback_only"]!.GetValue<bool>());
+        Assert.False(sec["remote_access_enabled"]!.GetValue<bool>());
+        Assert.False(sec["hardware_flash_enabled"]!.GetValue<bool>());
+
+        var c = KeySightSharedConfig.LoadConfig();
+        c["agent_allow_hardware_flash"] = true;
+        KeySightSharedConfig.SaveConfig(c);
+        sec = (await Call(srv, "GET", ".well-known/agent.json")).Body!["security"]!;
+        Assert.True(sec["hardware_flash_enabled"]!.GetValue<bool>());
+    }
+
+    [Fact]
     public async Task ConfigRoute_RedactsRemoteToken()
     {
         using var cfg = new TempConfigDir();

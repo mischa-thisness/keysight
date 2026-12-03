@@ -1211,6 +1211,9 @@ class KeySightMcpEngine:
         self.store = store
         self.port = port
         self.mode = mode
+        # Set by make_http_server() from the address actually bound; reported in /.well-known/agent.json.
+        self.listening_loopback_only = True
+        self.listening_tls = False
         self.session_id = f"keysightpy-{uuid.uuid4().hex[:12]}"
 
     def status_payload(self, include_sources: bool = True) -> Dict[str, Any]:
@@ -1973,8 +1976,13 @@ class KeySightMcpEngine:
                 "events_sse": f"http://127.0.0.1:{self.port}/api/v1/events",
                 "tool_invoke_template": f"http://127.0.0.1:{self.port}/api/v1/tool/{{tool_name}}",
             },
+            # Fixed design guarantees, then live state from the bound socket and config.json.
             "security": {
                 "loopback_only_default": True,
+                "listening_loopback_only": self.listening_loopback_only,
+                "remote_access_enabled": not self.listening_loopback_only,
+                "tls": self.listening_tls,
+                "hardware_flash_enabled": config_flag(cfg, "agent_allow_hardware_flash"),
                 "browser_origin_csrf_rejected": True,
                 "host_header_validated": True,
                 "bearer_auth_supported": True,
@@ -2350,6 +2358,11 @@ def make_http_server(host: str, port: int, engine: KeySightMcpEngine,
         # cannot stall the accept loop.
         srv.socket = tls_context.wrap_socket(srv.socket, server_side=True, do_handshake_on_connect=False)
     engine.port = srv.server_address[1]
+    try:
+        engine.listening_loopback_only = ipaddress.ip_address(str(srv.server_address[0]).split("%")[0]).is_loopback
+    except ValueError:
+        engine.listening_loopback_only = False
+    engine.listening_tls = tls_context is not None
     return srv
 
 

@@ -240,6 +240,18 @@ class RoutingTests(HttpServerTestCase):
         self.assertEqual(code, 200)
         self.assertEqual(hdrs.get("cache-control"), "no-store")
 
+    def test_manifest_security_reports_live_state(self) -> None:
+        sec = json.loads(self.http("GET", "/.well-known/agent.json")[2])["security"]
+        self.assertTrue(sec["listening_loopback_only"])
+        self.assertFalse(sec["remote_access_enabled"])
+        self.assertFalse(sec["tls"])
+        self.assertFalse(sec["hardware_flash_enabled"])
+        cfg = self.store.load_config()
+        cfg["agent_allow_hardware_flash"] = True
+        self.store.save_config(cfg)
+        sec = json.loads(self.http("GET", "/.well-known/agent.json")[2])["security"]
+        self.assertTrue(sec["hardware_flash_enabled"])
+
     def test_openapi(self) -> None:
         code, _, txt = self.http("GET", "/openapi.json")
         self.assertEqual(code, 200)

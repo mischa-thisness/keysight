@@ -151,7 +151,8 @@ CI runs it against the Python server, `KeySightWin.exe --mcp`, the live KeySight
 KS_TOKEN="$(cat ~/.config/keysight/agent_token)"
 AUTH="Authorization: Bearer $KS_TOKEN"
 
-# Discover agent manifest & OpenAPI 3.1 schema
+# Discover agent manifest & OpenAPI 3.1 schema. The manifest's "security" block reports live state in
+# listening_loopback_only, remote_access_enabled, tls (Python --http only) and hardware_flash_enabled; see SECURITY.md.
 curl -s -H "$AUTH" http://127.0.0.1:18430/.well-known/agent.json
 curl -s -H "$AUTH" http://127.0.0.1:18430/openapi.json
 
