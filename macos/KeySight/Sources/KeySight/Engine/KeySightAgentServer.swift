@@ -518,6 +518,9 @@ public final class KeySightAgentServer: @unchecked Sendable {
     /// How long the on-screen flash confirmation waits before it denies on its own.
     public static let flashConfirmTimeout: TimeInterval = 30
     private let flashConfirmLock = NSLock()
+    /// How long an agent request waits for an approved EEPROM write (pre-write backup read, write, readback and
+    /// full re-read) before it answers with flash_pending instead of a result.
+    static let hardwareFlashWaitSeconds: TimeInterval = 20
     private var sseClients: [SSEClient] = []
     /// SSE streams that passed the cap but are still sending their first frame (guarded by sseLock).
     private var sseReserved = 0
@@ -2105,34 +2108,44 @@ public final class KeySightAgentServer: @unchecked Sendable {
             }
 
             var flashed = false
+            var flashPending = false
             var msg = "Saved to keychron_profiles.json (EEPROM flashing needs flash_eeprom=true, the user-set agent_allow_hardware_flash opt-in and an on-screen confirmation)."
             if flashEeprom, let ctrl = controller {
+                // The completion runs on the main queue after the HID work (pre-write backup read, write,
+                // readback, full re-read), so its result is handed over through a locked box, never captured vars.
                 let sem = DispatchSemaphore(value: 0)
+                let box = FlashResultBox()
                 if let ed = encDir {
                     ctrl.keychronEngine.writeEncoder(layer: layer, clockwise: ed == "cw", keycode: code) { res in
                         switch res {
-                        case .success: flashed = true; msg = "Flashed encoder \(ed.uppercased()) to Q12 HE EEPROM."
-                        case .failure(let err): msg = err.localizedDescription
+                        case .success: box.set(flashed: true, message: "Flashed encoder \(ed.uppercased()) to Q12 HE EEPROM.")
+                        case .failure(let err): box.set(flashed: false, message: err.localizedDescription)
                         }
                         sem.signal()
                     }
                 } else {
                     ctrl.keychronEngine.writeKeycode(layer: layer, row: row, col: col, keycode: code) { res in
                         switch res {
-                        case .success: flashed = true; msg = "Flashed 0x\(String(format: "%04X", code)) to L\(layer) (\(row),\(col)) & verified."
-                        case .failure(let err): msg = err.localizedDescription
+                        case .success: box.set(flashed: true, message: "Flashed 0x\(String(format: "%04X", code)) to L\(layer) (\(row),\(col)) & verified.")
+                        case .failure(let err): box.set(flashed: false, message: err.localizedDescription)
                         }
                         sem.signal()
                     }
                 }
-                _ = sem.wait(timeout: .now() + 4.0)
+                if sem.wait(timeout: .now() + Self.hardwareFlashWaitSeconds) == .timedOut {
+                    flashPending = true
+                    msg = "Saved to keychron_profiles.json; the EEPROM write is still running and its result is not known yet. Check keysight_keychron(action=\"status\") in a few seconds before retrying."
+                } else if let result = box.get() {
+                    flashed = result.flashed
+                    msg = result.message
+                }
             }
 
             return (true, [
                 "ok": true, "layer": layer, "slot": slotLabel,
                 "keycode": String(format: "0x%04X", code), "decoded_label": dec.shortLabel, "decoded_name": dec.fullName,
                 "saved_profile": KeySightSharedConfig.keychronProfilesURL.path,
-                "flashed_eeprom": flashed, "message": msg
+                "flashed_eeprom": flashed, "flash_pending": flashPending, "message": msg
             ])
 
         case "export_profile":
@@ -2558,6 +2571,24 @@ public final class KeySightAgentServer: @unchecked Sendable {
 
     private static func encodeJSONString(_ obj: Any, pretty: Bool) -> String {
         String(data: encodeJSON(obj, pretty: pretty), encoding: .utf8) ?? "{}"
+    }
+}
+
+/// Hands an EEPROM write's result from the HID completion (main queue) to the request thread waiting for it.
+final class FlashResultBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: (flashed: Bool, message: String)?
+
+    func set(flashed: Bool, message: String) {
+        lock.lock()
+        result = (flashed: flashed, message: message)
+        lock.unlock()
+    }
+
+    func get() -> (flashed: Bool, message: String)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return result
     }
 }
 

@@ -2971,6 +2971,7 @@ public sealed class KeySightAgentServer : IDisposable
                     decoded_name = decoded.FullName,
                     saved_profile = KeySightSharedConfig.KeychronProfilesPath,
                     flashed_eeprom = flashed,
+                    flash_pending = false, // the write is awaited to completion here
                     message = flashMsg
                 });
             }

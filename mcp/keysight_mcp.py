@@ -1947,6 +1947,7 @@ class KeySightMcpEngine:
                     "decoded_label": lbl, "decoded_name": full,
                     "saved_profile": str(self.store.keychron_profiles_path),
                     "flashed_eeprom": False,
+                    "flash_pending": False,
                     "message": "Saved to keychron_profiles.json (start KeySight.app / KeySightWin.exe with USB keyboard connected to flash live EEPROM).",
                 }
 
