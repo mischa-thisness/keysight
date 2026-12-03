@@ -2025,19 +2025,7 @@ public final class KeySightAgentServer: @unchecked Sendable {
         var cfg = KeySightSharedConfig.loadConfig()
 
         if action == "get" {
-            runOnMain { ctrl in
-                let s = ctrl.state.settings
-                cfg["overlay_opacity"] = (s.hudOpacity * 100).rounded() / 100
-                // Settings keep the HUDScope raw value; config.json and the API use the shared spec names.
-                cfg["default_scope"] = HUDScope(configName: s.defaultScope)?.configName ?? s.defaultScope
-                cfg["hold_left_cmd_peek_enabled"] = s.holdLeftCmdPeekEnabled
-                cfg["hold_left_opt_peek_enabled"] = s.holdLeftOptPeekEnabled
-                cfg["live_modifier_ribbon_enabled"] = s.liveModifierRibbonEnabled
-                cfg["mouse_to_shortcut_coach_enabled"] = s.mouseToShortcutCoachEnabled
-                cfg["keystroke_echo_enabled"] = s.keystrokeEchoEnabled
-                cfg["hide_mastered_in_hud"] = s.hideMasteredInHUD
-                cfg["auto_master_after_uses"] = s.autoMasterAfterUses
-            }
+            overlayLiveSettings(into: &cfg)
             return (true, ["ok": true, "config": KeySightSharedConfig.redactConfig(cfg)])
         }
 
@@ -2064,37 +2052,91 @@ public final class KeySightAgentServer: @unchecked Sendable {
                 cfg[kl] = stored
                 applied[kl] = stored
             }
+            // `applied` lists every key saved to config.json. Those this app does not use live (theme, hotkeys,
+            // Windows-only peek keys) are also listed in `ignored`, so an agent knows nothing visible changed.
+            let ignored = applied.keys.filter { !Self.liveConfigKeys.contains($0) }
             if !applied.isEmpty {
-                let savedCfg = cfg
-                guard KeySightSharedConfig.saveConfig(savedCfg) else {
+                guard KeySightSharedConfig.saveConfig(cfg) else {
                     if let nowError = KeySightSharedConfig.configError(KeySightSharedConfig.loadConfig()) {
                         return (false, Self.configUnreadablePayload(nowError))
                     }
                     return (false, ["ok": false, "error": "config_write_failed", "hint": "config.json could not be written; nothing was changed."])
                 }
+                // Only the keys in this request touch the settings. The user's other preferences live in
+                // state.json and must not be reset to whatever config.json (usually the defaults) holds.
+                let changes = applied
                 runOnMain { ctrl in
-                    ctrl.updateSettings { s in
-                        if let d = savedCfg["overlay_opacity"] as? Double { s.hudOpacity = max(0.4, min(1.0, d)) }
-                        if let ds = savedCfg["default_scope"] as? String, let scope = HUDScope(configName: ds) { s.defaultScope = scope.rawValue }
-                        if let b = savedCfg["hold_left_cmd_peek_enabled"] as? Bool { s.holdLeftCmdPeekEnabled = b }
-                        if let b = savedCfg["hold_left_opt_peek_enabled"] as? Bool { s.holdLeftOptPeekEnabled = b }
-                        if let b = savedCfg["live_modifier_ribbon_enabled"] as? Bool { s.liveModifierRibbonEnabled = b }
-                        if let b = savedCfg["mouse_to_shortcut_coach_enabled"] as? Bool { s.mouseToShortcutCoachEnabled = b }
-                        if let b = savedCfg["keystroke_echo_enabled"] as? Bool { s.keystrokeEchoEnabled = b }
-                        if let b = savedCfg["hide_mastered_in_hud"] as? Bool { s.hideMasteredInHUD = b }
-                        if let i = savedCfg["auto_master_after_uses"] as? Int { s.autoMasterAfterUses = max(1, min(50, i)) }
-                    }
+                    ctrl.updateSettings { s in Self.applyConfigValues(changes, to: &s) }
                 }
                 broadcastSSE(event: "config", payload: ["applied": applied])
             }
-            var result: [String: Any] = ["ok": true, "applied": applied, "rejected": rejected.sorted(), "config": KeySightSharedConfig.redactConfig(cfg)]
-            if !rejected.isEmpty {
-                result["hint"] = "Rejected: agent_* safety keys and unknown keys (only the user can change those, by editing ~/.config/keysight/config.json), and values whose type does not match spec/config.schema.json."
+            overlayLiveSettings(into: &cfg)
+            var result: [String: Any] = ["ok": true, "applied": applied, "ignored": ignored.sorted(), "rejected": rejected.sorted(), "config": KeySightSharedConfig.redactConfig(cfg)]
+            var hints: [String] = []
+            if !ignored.isEmpty {
+                hints.append("Ignored: saved to config.json, but this app does not use these keys live (theme, hotkeys and keys for the other platform), so nothing visible changes.")
             }
+            if !rejected.isEmpty {
+                hints.append("Rejected: agent_* safety keys and unknown keys (only the user can change those, by editing ~/.config/keysight/config.json), and values whose type does not match spec/config.schema.json.")
+            }
+            if !hints.isEmpty { result["hint"] = hints.joined(separator: " ") }
             return (true, result)
         }
 
         return (false, ["ok": false, "error": "invalid_action", "action": action])
+    }
+
+    /// config.json keys that this app applies to its live settings (or, for keychron_backup_macros, reads from
+    /// config.json each time it is needed). Every other writable key is stored but also reported as `ignored`.
+    static let liveConfigKeys: Set<String> = [
+        "overlay_opacity", "default_scope",
+        "hold_left_cmd_peek_enabled", "hold_left_cmd_delay", "hold_left_opt_peek_enabled", "hold_left_opt_delay",
+        "live_modifier_ribbon_enabled", "mouse_to_shortcut_coach_enabled",
+        "keystroke_echo_enabled", "keystroke_echo_only_known_shortcuts",
+        "hide_mastered_in_hud", "only_essentials_in_peek", "auto_master_after_uses",
+        "keychron_backup_macros"
+    ]
+
+    /// Applies validated config values to the settings. Only the keys present in `values` change.
+    static func applyConfigValues(_ values: [String: Any], to s: inout KeySightSettings) {
+        func number(_ key: String) -> Double? { (values[key] as? NSNumber)?.doubleValue }
+        if let d = number("overlay_opacity") { s.hudOpacity = max(0.4, min(1.0, d)) }
+        if let ds = values["default_scope"] as? String, let scope = HUDScope(configName: ds) { s.defaultScope = scope.rawValue }
+        if let b = values["hold_left_cmd_peek_enabled"] as? Bool { s.holdLeftCmdPeekEnabled = b }
+        if let d = number("hold_left_cmd_delay") { s.holdLeftCmdDelay = max(0.30, min(1.20, d)) }
+        if let b = values["hold_left_opt_peek_enabled"] as? Bool { s.holdLeftOptPeekEnabled = b }
+        if let d = number("hold_left_opt_delay") { s.holdLeftOptDelay = max(0.30, min(1.20, d)) }
+        if let b = values["live_modifier_ribbon_enabled"] as? Bool { s.liveModifierRibbonEnabled = b }
+        if let b = values["mouse_to_shortcut_coach_enabled"] as? Bool { s.mouseToShortcutCoachEnabled = b }
+        if let b = values["keystroke_echo_enabled"] as? Bool { s.keystrokeEchoEnabled = b }
+        if let b = values["keystroke_echo_only_known_shortcuts"] as? Bool { s.keystrokeEchoOnlyKnownShortcuts = b }
+        if let b = values["hide_mastered_in_hud"] as? Bool { s.hideMasteredInHUD = b }
+        if let b = values["only_essentials_in_peek"] as? Bool { s.onlyEssentialsInPeek = b }
+        if let i = number("auto_master_after_uses") { s.autoMasterAfterUses = max(1, min(50, Int(i))) }
+    }
+
+    /// Replaces the config.json copies of UI-managed preferences with the live values from state.json.
+    private func overlayLiveSettings(into cfg: inout [String: Any]) {
+        guard let live = runOnMain({ ctrl -> [String: Any] in
+            let s = ctrl.state.settings
+            return [
+                "overlay_opacity": (s.hudOpacity * 100).rounded() / 100,
+                // Settings keep the HUDScope raw value; config.json and the API use the shared spec names.
+                "default_scope": HUDScope(configName: s.defaultScope)?.configName ?? s.defaultScope,
+                "hold_left_cmd_peek_enabled": s.holdLeftCmdPeekEnabled,
+                "hold_left_cmd_delay": s.holdLeftCmdDelay,
+                "hold_left_opt_peek_enabled": s.holdLeftOptPeekEnabled,
+                "hold_left_opt_delay": s.holdLeftOptDelay,
+                "live_modifier_ribbon_enabled": s.liveModifierRibbonEnabled,
+                "mouse_to_shortcut_coach_enabled": s.mouseToShortcutCoachEnabled,
+                "keystroke_echo_enabled": s.keystrokeEchoEnabled,
+                "keystroke_echo_only_known_shortcuts": s.keystrokeEchoOnlyKnownShortcuts,
+                "hide_mastered_in_hud": s.hideMasteredInHUD,
+                "only_essentials_in_peek": s.onlyEssentialsInPeek,
+                "auto_master_after_uses": s.autoMasterAfterUses
+            ]
+        }) else { return }
+        for (k, v) in live { cfg[k] = v }
     }
 
     static func configUnreadablePayload(_ detail: String) -> [String: Any] {

@@ -2829,27 +2829,7 @@ public sealed class KeySightAgentServer : IDisposable
 
         if (action == "get")
         {
-            if (_ctrl != null)
-            {
-                await RunOnUiAsync(() =>
-                {
-                    var s = _ctrl.State.Settings;
-                    cfg["overlay_opacity"] = Math.Round(s.HudOpacity, 2);
-                    cfg["default_scope"] = s.DefaultScope;
-                    cfg["hold_left_ctrl_peek_enabled"] = s.HoldLeftCtrlPeekEnabled;
-                    cfg["hold_left_ctrl_delay"] = s.HoldLeftCtrlDelay;
-                    cfg["hold_left_alt_peek_enabled"] = s.HoldLeftAltPeekEnabled;
-                    cfg["hold_left_alt_delay"] = s.HoldLeftAltDelay;
-                    cfg["live_modifier_ribbon_enabled"] = s.LiveModifierRibbonEnabled;
-                    cfg["mouse_to_shortcut_coach_enabled"] = s.MouseToShortcutCoachEnabled;
-                    cfg["keystroke_echo_enabled"] = s.KeystrokeEchoEnabled;
-                    cfg["keystroke_echo_only_known_shortcuts"] = s.KeystrokeEchoOnlyKnownShortcuts;
-                    cfg["hide_mastered_in_hud"] = s.HideMasteredInHud;
-                    cfg["only_essentials_in_peek"] = s.OnlyEssentialsInPeek;
-                    cfg["auto_master_after_uses"] = s.AutoMasterAfterUses;
-                    return true;
-                }).ConfigureAwait(false);
-            }
+            await OverlayLiveSettingsAsync(cfg).ConfigureAwait(false);
             return (true, new { ok = true, config = KeySightSharedConfig.RedactConfig(cfg) });
         }
 
@@ -2891,47 +2871,109 @@ public sealed class KeySightAgentServer : IDisposable
                     : new { ok = false, error = "config_write_failed", hint = "config.json could not be written; nothing was changed." });
             }
 
+            // `applied` lists every key saved to config.json. Those this app does not use live (theme, hotkeys,
+            // macOS-only peek keys) are also listed in `ignored`, so an agent knows nothing visible changed.
+            var ignored = applied.Keys.Where(k => !LiveConfigKeys.Contains(k)).OrderBy(k => k, StringComparer.Ordinal).ToList();
+
             if (_ctrl != null && applied.Count > 0)
             {
+                // Only the keys in this request touch the settings. The user's other preferences live in
+                // state.json and must not be reset to whatever config.json (usually the defaults) holds.
+                var changes = new JsonObject();
+                foreach (var kv in applied) changes[kv.Key] = (kv.Value as JsonNode)?.DeepClone();
                 await RunOnUiAsync(() =>
                 {
-                    _ctrl.UpdateSettings(s =>
-                    {
-                        if (cfg["overlay_opacity"] != null && double.TryParse(cfg["overlay_opacity"]!.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out double op))
-                            s.HudOpacity = Math.Clamp(op, 0.4, 1.0);
-                        if (cfg["default_scope"]?.GetValue<string>() is string ds && Enum.TryParse<HudScope>(ds, true, out var sc))
-                            s.DefaultScope = sc.ToString();
-                        if (cfg["hold_left_ctrl_peek_enabled"] is JsonValue v1 && v1.TryGetValue<bool>(out bool b1)) s.HoldLeftCtrlPeekEnabled = b1;
-                        if (cfg["hold_left_alt_peek_enabled"] is JsonValue v2 && v2.TryGetValue<bool>(out bool b2)) s.HoldLeftAltPeekEnabled = b2;
-                        if (cfg["live_modifier_ribbon_enabled"] is JsonValue v3 && v3.TryGetValue<bool>(out bool b3)) s.LiveModifierRibbonEnabled = b3;
-                        if (cfg["mouse_to_shortcut_coach_enabled"] is JsonValue v4 && v4.TryGetValue<bool>(out bool b4)) s.MouseToShortcutCoachEnabled = b4;
-                        if (cfg["keystroke_echo_enabled"] is JsonValue v5 && v5.TryGetValue<bool>(out bool b5)) s.KeystrokeEchoEnabled = b5;
-                        if (cfg["keystroke_echo_only_known_shortcuts"] is JsonValue v6 && v6.TryGetValue<bool>(out bool b6)) s.KeystrokeEchoOnlyKnownShortcuts = b6;
-                        if (cfg["hide_mastered_in_hud"] is JsonValue v7 && v7.TryGetValue<bool>(out bool b7)) s.HideMasteredInHud = b7;
-                        if (cfg["only_essentials_in_peek"] is JsonValue v8 && v8.TryGetValue<bool>(out bool b8)) s.OnlyEssentialsInPeek = b8;
-                        if (cfg["auto_master_after_uses"] != null && int.TryParse(cfg["auto_master_after_uses"]!.ToString(), out int am)) s.AutoMasterAfterUses = Math.Clamp(am, 1, 50);
-                    });
+                    _ctrl.UpdateSettings(s => ApplyConfigValues(changes, s));
                     return true;
                 }).ConfigureAwait(false);
             }
 
             if (applied.Count > 0)
                 BroadcastSseEvent("config", JsonSerializer.Serialize(new { applied }, CompactJson));
+            await OverlayLiveSettingsAsync(cfg).ConfigureAwait(false);
+            var hints = new List<string>();
+            if (ignored.Count > 0)
+                hints.Add("Ignored: saved to config.json, but this app does not use these keys live (theme, hotkeys and keys for the other platform), so nothing visible changes.");
             if (rejected.Count > 0)
+                hints.Add("Rejected: agent_* safety keys and unknown keys (only the user can change those, by editing ~/.config/keysight/config.json), and values whose type does not match spec/config.schema.json.");
+            if (hints.Count > 0)
             {
                 return (true, new
                 {
                     ok = true,
                     applied,
+                    ignored,
                     rejected,
-                    hint = "Rejected: agent_* safety keys and unknown keys (only the user can change those, by editing ~/.config/keysight/config.json), and values whose type does not match spec/config.schema.json.",
+                    hint = string.Join(" ", hints),
                     config = KeySightSharedConfig.RedactConfig(cfg)
                 });
             }
-            return (true, new { ok = true, applied, rejected, config = KeySightSharedConfig.RedactConfig(cfg) });
+            return (true, new { ok = true, applied, ignored, rejected, config = KeySightSharedConfig.RedactConfig(cfg) });
         }
 
         return (false, new { ok = false, error = "invalid_action", action, supported = new[] { "get", "set" } });
+    }
+
+    /// <summary>config.json keys this app applies to its live settings (or, for keychron_backup_macros, reads
+    /// from config.json each time it is needed). Every other writable key is stored but also reported as ignored.</summary>
+    internal static readonly HashSet<string> LiveConfigKeys = new(StringComparer.Ordinal)
+    {
+        "overlay_opacity", "default_scope",
+        "hold_left_ctrl_peek_enabled", "hold_left_ctrl_delay", "hold_left_alt_peek_enabled", "hold_left_alt_delay",
+        "live_modifier_ribbon_enabled", "mouse_to_shortcut_coach_enabled",
+        "keystroke_echo_enabled", "keystroke_echo_only_known_shortcuts",
+        "hide_mastered_in_hud", "only_essentials_in_peek", "auto_master_after_uses",
+        "keychron_backup_macros",
+    };
+
+    /// <summary>Applies validated config values to the settings. Only the keys present in <paramref name="values"/> change.</summary>
+    internal static void ApplyConfigValues(JsonObject values, KeySightSettings s)
+    {
+        static double? Number(JsonNode? n) =>
+            n is JsonValue v && v.TryGetValue<double>(out double d) ? d
+            : n is JsonValue vi && vi.TryGetValue<int>(out int i) ? i
+            : n is JsonValue vl && vl.TryGetValue<long>(out long l) ? l
+            : null;
+        static bool? Flag(JsonNode? n) => n is JsonValue v && v.TryGetValue<bool>(out bool b) ? b : null;
+
+        if (Number(values["overlay_opacity"]) is double op) s.HudOpacity = Math.Clamp(op, 0.4, 1.0);
+        if (values["default_scope"] is JsonValue dv && dv.TryGetValue<string>(out var ds) && Enum.TryParse<HudScope>(ds, true, out var sc))
+            s.DefaultScope = sc.ToString();
+        if (Flag(values["hold_left_ctrl_peek_enabled"]) is bool b1) s.HoldLeftCtrlPeekEnabled = b1;
+        if (Number(values["hold_left_ctrl_delay"]) is double d1) s.HoldLeftCtrlDelay = Math.Round(Math.Clamp(d1, 0.30, 1.20), 2);
+        if (Flag(values["hold_left_alt_peek_enabled"]) is bool b2) s.HoldLeftAltPeekEnabled = b2;
+        if (Number(values["hold_left_alt_delay"]) is double d2) s.HoldLeftAltDelay = Math.Round(Math.Clamp(d2, 0.30, 1.20), 2);
+        if (Flag(values["live_modifier_ribbon_enabled"]) is bool b3) s.LiveModifierRibbonEnabled = b3;
+        if (Flag(values["mouse_to_shortcut_coach_enabled"]) is bool b4) s.MouseToShortcutCoachEnabled = b4;
+        if (Flag(values["keystroke_echo_enabled"]) is bool b5) s.KeystrokeEchoEnabled = b5;
+        if (Flag(values["keystroke_echo_only_known_shortcuts"]) is bool b6) s.KeystrokeEchoOnlyKnownShortcuts = b6;
+        if (Flag(values["hide_mastered_in_hud"]) is bool b7) s.HideMasteredInHud = b7;
+        if (Flag(values["only_essentials_in_peek"]) is bool b8) s.OnlyEssentialsInPeek = b8;
+        if (Number(values["auto_master_after_uses"]) is double am) s.AutoMasterAfterUses = (int)Math.Clamp(am, 1, 50);
+    }
+
+    /// <summary>Replaces the config.json copies of UI-managed preferences with the live values from state.json.</summary>
+    private async Task OverlayLiveSettingsAsync(JsonObject cfg)
+    {
+        if (_ctrl == null) return;
+        await RunOnUiAsync(() =>
+        {
+            var s = _ctrl.State.Settings;
+            cfg["overlay_opacity"] = Math.Round(s.HudOpacity, 2);
+            cfg["default_scope"] = s.DefaultScope;
+            cfg["hold_left_ctrl_peek_enabled"] = s.HoldLeftCtrlPeekEnabled;
+            cfg["hold_left_ctrl_delay"] = s.HoldLeftCtrlDelay;
+            cfg["hold_left_alt_peek_enabled"] = s.HoldLeftAltPeekEnabled;
+            cfg["hold_left_alt_delay"] = s.HoldLeftAltDelay;
+            cfg["live_modifier_ribbon_enabled"] = s.LiveModifierRibbonEnabled;
+            cfg["mouse_to_shortcut_coach_enabled"] = s.MouseToShortcutCoachEnabled;
+            cfg["keystroke_echo_enabled"] = s.KeystrokeEchoEnabled;
+            cfg["keystroke_echo_only_known_shortcuts"] = s.KeystrokeEchoOnlyKnownShortcuts;
+            cfg["hide_mastered_in_hud"] = s.HideMasteredInHud;
+            cfg["only_essentials_in_peek"] = s.OnlyEssentialsInPeek;
+            cfg["auto_master_after_uses"] = s.AutoMasterAfterUses;
+            return true;
+        }).ConfigureAwait(false);
     }
 
     private static object ConfigUnreadableResult(string detail) => new

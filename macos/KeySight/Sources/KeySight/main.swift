@@ -286,6 +286,16 @@ func runSelfTest() -> Int32 {
           agentKeys.sorted().joined(separator: ", "))
     check("Display preferences stay agent-writable",
           KeySightSharedConfig.isAgentWritableConfigKey("theme") && KeySightSharedConfig.isAgentWritableConfigKey("overlay_opacity"))
+    // keysight_config(set) changes only the keys it was given; the user's other preferences stay as they are.
+    var cfgSettings = KeySightSettings()
+    cfgSettings.mouseToShortcutCoachEnabled = false
+    cfgSettings.keystrokeEchoEnabled = false
+    cfgSettings.hudOpacity = 0.6
+    KeySightAgentServer.applyConfigValues(["theme": "aurora", "hold_left_cmd_delay": 0.9, "only_essentials_in_peek": true], to: &cfgSettings)
+    check("Config set applies only the supplied keys",
+          !cfgSettings.mouseToShortcutCoachEnabled && !cfgSettings.keystrokeEchoEnabled && cfgSettings.hudOpacity == 0.6
+          && cfgSettings.holdLeftCmdDelay == 0.9 && cfgSettings.onlyEssentialsInPeek
+          && !KeySightAgentServer.liveConfigKeys.contains("theme") && KeySightAgentServer.liveConfigKeys.contains("hold_left_opt_delay"))
 
     // 14. Agent keycode allowlist: firmware/bootloader/EEPROM/vendor keycodes are never agent-bindable
     let agentBlockedCodes: [UInt16] = [0x7C00, 0x7C01, 0x7C03, 0x7000, 0x7820, 0x7E0E, 0x52E0, 0x5300, 0xFFFF, 0x00E8, 0x01FF, 0x7710, 0x771F]

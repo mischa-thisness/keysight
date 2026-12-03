@@ -1812,7 +1812,9 @@ class KeySightMcpEngine:
                     except ConfigUnreadableError as e:
                         return False, config_unreadable_error(str(e))
                     self.store.emit_sse("config", {"applied": applied})
-                res: Dict[str, Any] = {"ok": True, "applied": applied, "rejected": sorted(rejected), "config": self.store.redact_config(cfg)}
+                # The native apps list keys they save but do not use live under "ignored". This server has no
+                # live settings of its own (config.json is all there is), so the list is always empty here.
+                res: Dict[str, Any] = {"ok": True, "applied": applied, "ignored": [], "rejected": sorted(rejected), "config": self.store.redact_config(cfg)}
                 if rejected:
                     res["hint"] = "Rejected: agent_* safety keys and unknown keys (only the user can change those, by editing ~/.config/keysight/config.json), and values whose type does not match spec/config.schema.json."
                 return True, res

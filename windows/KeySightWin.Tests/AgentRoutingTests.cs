@@ -285,6 +285,46 @@ public class AgentRoutingTests
     }
 
     [Fact]
+    public void ConfigValues_ChangeOnlyTheSuppliedSettings()
+    {
+        var s = new KeySightWin.Models.KeySightSettings
+        {
+            MouseToShortcutCoachEnabled = false,
+            KeystrokeEchoEnabled = false,
+            HudOpacity = 0.6,
+            AutoMasterAfterUses = 12,
+        };
+        var values = JsonNode.Parse("{\"theme\":\"aurora\",\"hold_left_alt_delay\":0.9,\"only_essentials_in_peek\":true,\"auto_master_after_uses\":7}")!.AsObject();
+        KeySightAgentServer.ApplyConfigValues(values, s);
+        Assert.False(s.MouseToShortcutCoachEnabled);
+        Assert.False(s.KeystrokeEchoEnabled);
+        Assert.Equal(0.6, s.HudOpacity);
+        Assert.Equal(0.9, s.HoldLeftAltDelay);
+        Assert.True(s.OnlyEssentialsInPeek);
+        Assert.Equal(7, s.AutoMasterAfterUses);
+        // Integers stored by ValidatedConfigValue are applied too, and delays stay inside the UI slider range.
+        KeySightAgentServer.ApplyConfigValues(new JsonObject { ["auto_master_after_uses"] = 3, ["hold_left_ctrl_delay"] = 5 }, s);
+        Assert.Equal(3, s.AutoMasterAfterUses);
+        Assert.Equal(1.2, s.HoldLeftCtrlDelay);
+    }
+
+    [Fact]
+    public async Task ConfigTool_ReportsKeysWithNoLiveEffectAsIgnored()
+    {
+        using var cfg = new TempConfigDir();
+        using var srv = new KeySightAgentServer(null, null, 18999);
+        var resp = await srv.ProcessJsonRpcAsync(new JsonObject
+        {
+            ["jsonrpc"] = "2.0", ["id"] = 11, ["method"] = "tools/call",
+            ["params"] = new JsonObject { ["name"] = "keysight_config", ["arguments"] = new JsonObject { ["action"] = "set", ["values"] = JsonNode.Parse("{\"theme\":\"aurora\",\"hold_left_cmd_delay\":0.7,\"keystroke_echo_enabled\":false}") } }
+        });
+        var sc = resp!["result"]!["structuredContent"]!;
+        Assert.Equal(3, sc["applied"]!.AsObject().Count);
+        var ignored = sc["ignored"]!.AsArray().Select(n => n!.GetValue<string>()).ToList();
+        Assert.Equal(new[] { "hold_left_cmd_delay", "theme" }, ignored);
+    }
+
+    [Fact]
     public void RedactConfig_HidesANonStringRemoteToken()
     {
         var red = KeySightSharedConfig.RedactConfig(new JsonObject { ["agent_remote_token"] = 123456789 });
