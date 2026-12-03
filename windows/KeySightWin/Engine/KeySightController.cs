@@ -32,7 +32,7 @@ public sealed class KeySightController : IDisposable
     private readonly int _selfPid = Environment.ProcessId;
     private readonly Random _rng = new();
 
-    public PersistenceStore Persistence { get; } = new();
+    public PersistenceStore Persistence { get; }
     public LiveConfigParser LiveParser { get; } = new();
     public UiAutomationScraper UiaScraper { get; } = new();
     public XRayInspector XRay { get; } = new();
@@ -120,9 +120,16 @@ public sealed class KeySightController : IDisposable
     private Dictionary<(KeyModifiers Mods, int Vk), ShortcutItem> _liveChordIndex = new();
     private long _lastEchoToastTicks;
 
-    public KeySightController(Dispatcher dispatcher, bool startLiveHooks = true, bool includeInitialWin32Probes = true)
+    /// <param name="persistence">State store to use; the default is %LOCALAPPDATA%\KeySightWin\state.json. The
+    /// self-test passes one in a throwaway folder.</param>
+    /// <param name="parseLiveConfigs">False builds the catalog from the curated catalog and saved state only, without
+    /// reading this machine's app configs (the self-test, so its result does not depend on what is installed).</param>
+    /// <param name="captureForeground">False leaves the active app neutral instead of adopting the window in front.</param>
+    public KeySightController(Dispatcher dispatcher, bool startLiveHooks = true, bool includeInitialWin32Probes = true,
+        PersistenceStore? persistence = null, bool parseLiveConfigs = true, bool captureForeground = true)
     {
         _dispatcher = dispatcher;
+        Persistence = persistence ?? new PersistenceStore();
         _fgDelegate = OnForegroundChanged;
         _toastTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3.0) };
         _toastTimer.Tick += (_, _) =>
@@ -138,9 +145,9 @@ public sealed class KeySightController : IDisposable
             HudScope = saved;
 
         // Once, synchronously, so the catalog is complete at launch; every later parse runs off the UI thread.
-        ApplyLiveResult(LiveParser.ParseAll(includeInitialWin32Probes));
+        ApplyLiveResult(parseLiveConfigs ? LiveParser.ParseAll(includeInitialWin32Probes) : new LiveParseResult());
         RefreshRunningApps();
-        CaptureCurrentForegroundApp();
+        if (captureForeground) CaptureCurrentForegroundApp();
         SyncSettingsToEventEngine();
 
         KeychronEngine.SnapshotUpdated += OnKeychronSnapshotUpdated;

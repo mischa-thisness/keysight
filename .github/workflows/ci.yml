@@ -101,7 +101,7 @@ jobs:
         shell: pwsh
         run: |
           # KeySightWin is a GUI-subsystem exe: wait for it and read its exit code explicitly.
-          # The runner is a throwaway VM, so the self-test's writes to the runner's own state are harmless.
+          # The self-test redirects state, log and config to its own temp folder and reads no machine configs.
           $exe = (Resolve-Path "windows\KeySightWin\publish_stage\KeySightWin.exe").Path
           $p = Start-Process -FilePath $exe -ArgumentList "--self-test" -Wait -PassThru
           $report = Join-Path ([System.IO.Path]::GetTempPath()) "keysightwin-selftest.json"
@@ -217,7 +217,7 @@ jobs:
         timeout-minutes: 5
         run: |
           BIN="$(swift build -c release --show-bin-path)/KeySight"
-          # Accessibility is not granted on the runner, so the self-test skips its live AX menu check.
+          # The self-test keeps state and config in its own temp folder; the throwaway HOME is belt and braces.
           export HOME="$(mktemp -d)"
           export KEYSIGHT_CONFIG_DIR="$HOME/.config/keysight"
           "$BIN" --self-test

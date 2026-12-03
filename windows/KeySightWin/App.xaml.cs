@@ -87,6 +87,13 @@ public partial class App : System.Windows.Application
             return;
         }
 
+        if (e.Args.Any(a => a.Equals("--diagnose", StringComparison.OrdinalIgnoreCase)))
+        {
+            int rc = RunDiagnose();
+            Shutdown(rc);
+            return;
+        }
+
         bool createdNew;
         try
         {
@@ -357,14 +364,29 @@ public partial class App : System.Windows.Application
         catch { }
     }
 
+    /// <summary>
+    /// Machine-independent checks, safe to run anywhere: every file this run reads or writes lives under a throwaway
+    /// folder (state, log, status and the shared config dir are redirected there and it is deleted afterwards). It does
+    /// not read this machine's app configs, the window in front or an attached keyboard; those checks are in
+    /// --diagnose. KeySightWin is a GUI exe, so wait for it: Start-Process -Wait -PassThru, then check ExitCode.
+    /// The report goes to %TEMP%\keysightwin-selftest.json.
+    /// </summary>
     private int RunSelfTest()
     {
         string outPath = Path.Combine(Path.GetTempPath(), "keysightwin-selftest.json");
+        string root = Path.Combine(Path.GetTempPath(), "keysightwin-selftest-" + Guid.NewGuid().ToString("N"));
         try
         {
-            using var ctrl = new KeySightController(Dispatcher, startLiveHooks: false, includeInitialWin32Probes: false);
-            var q12Snap = ctrl.KeychronEngine.ReadFullSnapshotSync();
-            var q12Shortcuts = q12Snap != null ? KeychronHidEngine.BuildFirmwareShortcuts(q12Snap) : new List<ShortcutItem>();
+            string dataDir = Path.Combine(root, "data");
+            string configDir = Path.Combine(root, "config");
+            Directory.CreateDirectory(dataDir);
+            Directory.CreateDirectory(configDir);
+            PersistenceStore.RedirectDataDir(dataDir);
+            KeySightSharedConfig.RedirectConfigDir(configDir);
+
+            using var ctrl = new KeySightController(Dispatcher, startLiveHooks: false, includeInitialWin32Probes: false,
+                persistence: new PersistenceStore(Path.Combine(dataDir, "state.json")),
+                parseLiveConfigs: false, captureForeground: false);
 
             using var wm = new OverlayWindowManager(ctrl);
             var editor = new ShortcutEditorWindow(ctrl, ctrl.CuratedAndConfigShortcuts.FirstOrDefault());
@@ -420,16 +442,11 @@ public partial class App : System.Windows.Application
             bool uniqueIdsOk = idSet.Count == allCuratedIds.Count;
             bool toursValidOk = CuratedCatalog.GuidedTours.All(t => t.ShortcutIds.All(idSet.Contains));
 
-            // 6. Typing-lag & O(1) index regression checks (machine-independent)
-            var hwMods = EventMonitorEngine.ReadHardwareModifiers();
+            // 6. Typing-lag regression check (pure logic; the live chord index check is in --diagnose)
             bool plainLetterRejected = !EventMonitorEngine.IsShortcutCandidate(KeyModifiers.None, 0x48)
                                     && !EventMonitorEngine.IsShortcutCandidate(KeyModifiers.Shift, 0x41)
                                     && !EventMonitorEngine.IsShortcutCandidate(KeyModifiers.Shift, 0x48)
                                     && !EventMonitorEngine.IsShortcutCandidate(KeyModifiers.Shift, 0x20);
-            bool spaceWinIndexed = ctrl.LookupLiveChord(KeyModifiers.Alt, 0x48)?.Id == "sw.focus_left";
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < 10_000; i++) _ = ctrl.LookupLiveChord(KeyModifiers.Alt, 0x48);
-            sw.Stop();
 
             // 7. Agent API auth: a Bearer token is required on every request, loopback included (pure logic, no I/O)
             const string tLocal = "local-install-token-for-selftest-0001";
@@ -501,18 +518,16 @@ public partial class App : System.Windows.Application
 
             bool ok = slashAndRangeOk && mediaNextOk && qmkOk && crossOsBackupOk && persistenceOk && safeFileOk && logonParseOk
                    && conflictDetectionOk && uniqueIdsOk && toursValidOk
-                   && plainLetterRejected && spaceWinIndexed && agentAuthOk && agentHostGuardOk && agentGuardrailKeysOk && agentKeycodeAllowlistOk;
+                   && plainLetterRejected && agentAuthOk && agentHostGuardOk && agentGuardrailKeysOk && agentKeycodeAllowlistOk;
 
             var report = new
             {
                 ok,
+                isolated_root = root,
                 elevated = IsElevated(),
-                curated_and_live_shortcuts = ctrl.CuratedAndConfigShortcuts.Count,
+                curated_shortcuts = ctrl.CuratedAndConfigShortcuts.Count,
                 profiles = CuratedCatalog.AllProfiles.Count,
                 guided_tours = CuratedCatalog.GuidedTours.Count,
-                synced_sources = ctrl.SyncedConfigSources,
-                audit_entries_count = ctrl.AuditEntries.Count,
-                audit_conflicts = ctrl.AuditEntries.Count(a => a.IsConflict),
                 slash_and_range_ok = slashAndRangeOk,
                 persistence_ok = persistenceOk,
                 persistence_detail = persistenceDetail,
@@ -529,16 +544,11 @@ public partial class App : System.Windows.Application
                 agent_keycode_allowlist_ok = agentKeycodeAllowlistOk,
                 unique_curated_ids = uniqueIdsOk,
                 all_tours_valid = toursValidOk,
-                keychron_connected = q12Snap != null,
-                keychron_generated_shortcuts = q12Shortcuts.Count,
                 qmk_roundtrip_code = encoded.HasValue ? $"0x{encoded.Value:X4}" : null,
                 qmk_roundtrip_label = decoded?.ShortLabel,
                 tray_icon = $"{trayBmp.Width}x{trayBmp.Height} command.square.fill",
                 app_icon = $"{appBmp.Width}x{appBmp.Height} macos-squircle",
-                hw_mods_at_rest = hwMods.ToString(),
-                plain_and_shift_typing_rejected = plainLetterRejected,
-                spacewin_o1_indexed = spaceWinIndexed,
-                chord_lookup_10k_ms = Math.Round(sw.Elapsed.TotalMilliseconds, 3)
+                plain_and_shift_typing_rejected = plainLetterRejected
             };
             SafeFile.WriteAllText(outPath, JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }));
             return ok ? 0 : 1;
@@ -547,6 +557,97 @@ public partial class App : System.Windows.Application
         {
             SafeFile.WriteAllText(outPath, JsonSerializer.Serialize(new { ok = false, error = ex.ToString() }, new JsonSerializerOptions { WriteIndented = true }));
             return 1;
+        }
+        finally
+        {
+            // The controller (declared in the try block) is disposed, and has saved its state, before this runs.
+            try { Directory.Delete(root, recursive: true); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// Checks that depend on this machine: the live app configs, the window in front, the keyboard layout and an
+    /// attached Keychron. Reads the real configs and a copy of state.json but writes nothing of the user's (state,
+    /// log and status go to a throwaway folder). A check that cannot run here is reported as "skip", never as a pass.
+    /// Exit code 1 only when a check that ran failed. The report goes to %TEMP%\keysightwin-diagnose.json.
+    /// </summary>
+    private int RunDiagnose()
+    {
+        string outPath = Path.Combine(Path.GetTempPath(), "keysightwin-diagnose.json");
+        string realStatePath = PersistenceStore.StatePath;
+        string root = Path.Combine(Path.GetTempPath(), "keysightwin-diagnose-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            string dataDir = Path.Combine(root, "data");
+            Directory.CreateDirectory(dataDir);
+            string statePath = Path.Combine(dataDir, "state.json");
+            // A copy, so the user's overrides apply but nothing is ever written back to the real file.
+            if (File.Exists(realStatePath)) File.Copy(realStatePath, statePath);
+            PersistenceStore.RedirectDataDir(dataDir);
+
+            using var ctrl = new KeySightController(Dispatcher, startLiveHooks: false, includeInitialWin32Probes: false,
+                persistence: new PersistenceStore(statePath));
+
+            var checks = new List<object>();
+            int failed = 0;
+            void Check(string name, string result, string detail)
+            {
+                if (result == "fail") failed++;
+                checks.Add(new { name, result, detail });
+            }
+
+            // Hold-Alt SpaceWin chords must be in the O(1) live chord index (unless the user rebound or disabled Alt+H).
+            var swItem = ctrl.CuratedAndConfigShortcuts.FirstOrDefault(s => s.Id == "sw.focus_left");
+            bool swDefault = swItem != null && !swItem.IsDisabledOnSystem
+                             && swItem.PlayableChords.Any(c => c.Modifiers == KeyModifiers.Alt && c.VirtualKey == 0x48);
+            if (!swDefault)
+                Check("spacewin_alt_h_indexed", "skip", "sw.focus_left is rebound or disabled on this machine");
+            else
+            {
+                var hit = ctrl.LookupLiveChord(KeyModifiers.Alt, 0x48);
+                Check("spacewin_alt_h_indexed", hit != null ? "pass" : "fail",
+                    $"Alt+H resolves to {hit?.Id ?? "nothing"} with {ctrl.ActiveAppName} in front");
+            }
+
+            var sw = Stopwatch.StartNew();
+            for (int i = 0; i < 10_000; i++) _ = ctrl.LookupLiveChord(KeyModifiers.Alt, 0x48);
+            sw.Stop();
+            Check("chord_lookup_10k", sw.Elapsed.TotalMilliseconds < 250 ? "pass" : "fail",
+                $"{Math.Round(sw.Elapsed.TotalMilliseconds, 3)} ms");
+
+            var q12Snap = ctrl.KeychronEngine.ReadFullSnapshotSync();
+            if (q12Snap == null)
+                Check("keychron_snapshot", "skip", "no Keychron Q12 HE attached (or it did not answer)");
+            else
+            {
+                var q12Shortcuts = KeychronHidEngine.BuildFirmwareShortcuts(q12Snap);
+                Check("keychron_snapshot", q12Snap.LayerCount > 0 ? "pass" : "fail",
+                    $"{q12Snap.ProductName}, VIA v{q12Snap.ViaProtocolVersion}, {q12Snap.LayerCount} layers, {q12Shortcuts.Count} firmware shortcuts");
+            }
+
+            var report = new
+            {
+                ok = failed == 0,
+                elevated = IsElevated(),
+                active_app = ctrl.ActiveAppName,
+                curated_and_live_shortcuts = ctrl.CuratedAndConfigShortcuts.Count,
+                synced_sources = ctrl.SyncedConfigSources,
+                audit_entries_count = ctrl.AuditEntries.Count,
+                audit_conflicts = ctrl.AuditEntries.Count(a => a.IsConflict),
+                hw_mods_at_rest = EventMonitorEngine.ReadHardwareModifiers().ToString(),
+                checks
+            };
+            SafeFile.WriteAllText(outPath, JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }));
+            return failed == 0 ? 0 : 1;
+        }
+        catch (Exception ex)
+        {
+            SafeFile.WriteAllText(outPath, JsonSerializer.Serialize(new { ok = false, error = ex.ToString() }, new JsonSerializerOptions { WriteIndented = true }));
+            return 1;
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { }
         }
     }
 

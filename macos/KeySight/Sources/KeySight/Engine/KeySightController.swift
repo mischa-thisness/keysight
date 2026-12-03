@@ -91,7 +91,7 @@ public final class KeySightController: ObservableObject {
     public let liveConfigParser = LiveConfigParser.shared
     public let axMenuScraper = AXMenuScraper()
     public let xrayInspector = XRayInspector()
-    public let persistence = PersistenceStore()
+    public let persistence: PersistenceStore
     public let eventEngine = EventMonitorEngine()
     public let keychronEngine = KeychronHIDEngine()
     public let rebindEngine = ShortcutRebindEngine()
@@ -121,8 +121,17 @@ public final class KeySightController: ObservableObject {
     private var terminateObserver: NSObjectProtocol?
     private var trustPollTimer: Timer?
 
-    public init() {
-        let (loaded, loadNotice) = PersistenceStore().loadWithNotice()
+    /// - Parameters:
+    ///   - persistence: state store; the default is `~/Library/Application Support/KeySight`. The self-test passes
+    ///     one in a throwaway folder.
+    ///   - parseLiveConfigs: false builds the catalog from the curated catalog and saved state only, without reading
+    ///     this Mac's app configs (the self-test, so its result does not depend on what is installed).
+    ///   - observeSystem: false skips adopting the frontmost app, the app-activation observer and the
+    ///     Accessibility poll timer (the self-test and --diagnose, which run once and exit).
+    public init(persistence: PersistenceStore? = nil, parseLiveConfigs: Bool = true, observeSystem: Bool = true) {
+        let store = persistence ?? PersistenceStore()
+        self.persistence = store
+        let (loaded, loadNotice) = store.loadWithNotice()
         self.state = loaded
         self.stateLoadNotice = loadNotice
         self.isPinnedStripVisible = loaded.settings.pinnedStripVisible
@@ -130,14 +139,17 @@ public final class KeySightController: ObservableObject {
             self.hudScope = savedScope
         }
         setupConfigFileWatcher()
-        applyLiveConfig(liveConfigParser.parseAll()) // once, synchronously, so the catalog is complete at launch
+        // Once, synchronously, so the catalog is complete at launch.
+        applyLiveConfig(parseLiveConfigs ? liveConfigParser.parseAll() : LiveConfigParser.LiveSyncResult())
         refreshRunningApps()
-        captureCurrentFrontmostApp()
-        setupWorkspaceObserver()
+        if observeSystem {
+            captureCurrentFrontmostApp()
+            setupWorkspaceObserver()
+        }
         setupEventCallbacks()
         setupKeychronLiveSync()
         syncSettingsToEventEngine()
-        startTimers()
+        if observeSystem { startTimers() }
     }
 
     public func attachWindowManager(_ wm: OverlayWindowManager) {

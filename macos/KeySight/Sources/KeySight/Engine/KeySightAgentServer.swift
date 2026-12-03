@@ -9,7 +9,12 @@ public enum KeySightSharedConfig {
     public static let defaultPort: UInt16 = 18430
     private static let fileLock = NSLock()
 
+    /// Set only by the built-in --self-test, before anything is read, so it never reads or writes the user's
+    /// ~/.config/keysight. Not an environment variable on purpose: nothing outside this process can set it.
+    static var configDirOverride: URL?
+
     public static var configDir: URL {
+        if let redirected = configDirOverride { return redirected }
         if let envDir = ProcessInfo.processInfo.environment["KEYSIGHT_CONFIG_DIR"],
            !envDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return URL(fileURLWithPath: (envDir as NSString).expandingTildeInPath, isDirectory: true)

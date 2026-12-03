@@ -34,10 +34,17 @@ public static class KeySightSharedConfig
         TypeInfoResolver = new DefaultJsonTypeInfoResolver()
     };
 
+    private static volatile string? _configDirOverride;
+
+    /// <summary>Points <see cref="ConfigDir"/> at a throwaway folder for the rest of this process. Only the built-in
+    /// --self-test calls it, so the self-test never reads or writes the user's ~/.config/keysight.</summary>
+    internal static void RedirectConfigDir(string dir) => _configDirOverride = Path.GetFullPath(dir);
+
     public static string ConfigDir
     {
         get
         {
+            if (_configDirOverride is string redirected) return redirected;
             // Any program running as the user can set this variable, so an elevated KeySight ignores it
             // rather than let it choose where administrator writes go.
             var envDir = SafeFile.ProcessIsElevated ? null : Environment.GetEnvironmentVariable("KEYSIGHT_CONFIG_DIR");

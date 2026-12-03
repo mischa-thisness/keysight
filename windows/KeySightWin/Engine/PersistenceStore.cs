@@ -6,13 +6,24 @@ namespace KeySightWin.Engine;
 
 public sealed class PersistenceStore
 {
-    public static readonly string DataDir = Path.Combine(
+    private static readonly string DefaultDataDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "KeySightWin");
+    private static volatile string? _dataDirOverride;
 
-    public static readonly string StatePath = Path.Combine(DataDir, "state.json");
-    public static readonly string StatusPath = Path.Combine(DataDir, "keysightwin-status.json");
-    public static readonly string LogPath = Path.Combine(DataDir, "keysightwin.log");
+    /// <summary>%LOCALAPPDATA%\KeySightWin, or the throwaway folder <see cref="RedirectDataDir"/> set.</summary>
+    public static string DataDir => _dataDirOverride ?? DefaultDataDir;
+
+    public static string StatePath => Path.Combine(DataDir, "state.json");
+    public static string StatusPath => Path.Combine(DataDir, "keysightwin-status.json");
+    public static string LogPath => Path.Combine(DataDir, "keysightwin.log");
+
+    /// <summary>
+    /// Points <see cref="DataDir"/> (state, status file, log) at another folder for the rest of this process.
+    /// Only the built-in --self-test and --diagnose call it, first thing, so they never write the user's files.
+    /// It is deliberately not an environment variable: an elevated instance must not let other programs pick it.
+    /// </summary>
+    internal static void RedirectDataDir(string dir) => _dataDirOverride = Path.GetFullPath(dir);
 
     public static readonly string ShortcutCoachStatePath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),

@@ -65,8 +65,14 @@ Pins, mastery, trainer cards, overrides, UI-created custom shortcuts and setting
 cd macos/KeySight
 ./build.sh
 /Applications/KeySight.app/Contents/MacOS/KeySight --self-test
+/Applications/KeySight.app/Contents/MacOS/KeySight --diagnose   # optional: checks that depend on this Mac
 swift test    # XCTest unit tests in Tests/KeySightTests (temp folders only; no real config or dotfiles)
 ```
+
+`--self-test` keeps state, the status file and the shared config dir in a throwaway temp folder (deleted
+afterwards) and reads neither your app configs, the frontmost app nor Accessibility, so it gives the same result on
+every Mac. `--diagnose` reads your live configs and a copy of `state.json`, scrapes Finder's menus when
+Accessibility is granted, prints `SKIP` for checks it cannot run, and writes none of your files.
 
 The unit tests cover the agent API token and Host checks, the shared config store under a temporary
 `KEYSIGHT_CONFIG_DIR`, the JSON rebind writers against fixture files in a temporary home folder

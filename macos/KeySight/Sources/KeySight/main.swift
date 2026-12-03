@@ -107,6 +107,9 @@ final class KeySightAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+/// Machine-independent checks, safe to run anywhere: state, the status file and the shared config dir live in a
+/// throwaway folder that is deleted afterwards, and nothing reads this Mac's app configs, the frontmost app or
+/// Accessibility. Those checks are in `--diagnose`.
 @MainActor
 func runSelfTest() -> Int32 {
     var passed = 0
@@ -122,6 +125,15 @@ func runSelfTest() -> Int32 {
     }
 
     print("=== KeySight Built-In Self-Test ===")
+
+    let selfTestRoot = FileManager.default.temporaryDirectory.appendingPathComponent("keysight-selftest-root-\(UUID().uuidString)")
+    let selfTestData = selfTestRoot.appendingPathComponent("data", isDirectory: true)
+    let selfTestConfig = selfTestRoot.appendingPathComponent("config", isDirectory: true)
+    try? FileManager.default.createDirectory(at: selfTestData, withIntermediateDirectories: true)
+    try? FileManager.default.createDirectory(at: selfTestConfig, withIntermediateDirectories: true)
+    KeySightSharedConfig.configDirOverride = selfTestConfig
+    defer { try? FileManager.default.removeItem(at: selfTestRoot) }
+    print("  [INFO] Isolated root: \(selfTestRoot.path)")
 
     // 1. KeyCodeMap chord parsing, literal "/" keycaps, ranges & non-chords
     let altArrows = KeyCodeMap.parseChords(from: ["⌥", "↑", "/", "↓"])
@@ -154,13 +166,11 @@ func runSelfTest() -> Int32 {
     let hyperB = KeyCodeMap.parseChords(from: ["⌃", "⌥", "⌘", "B"])
     check("Parse Hammerspoon ⌃ ⌥ ⌘ B", hyperB.count == 1 && hyperB[0].matches(modifiers: .hyper3, keyCode: 11, characters: "b"))
 
-    // 2. LiveConfigParser on local machine configs (informational when configs aren't installed on this Mac)
-    let parser = LiveConfigParser()
-    let live = parser.parseAll()
-    print("  [INFO] LiveConfigParser synced sources (\(live.syncedSources.count)): \(live.syncedSources.joined(separator: ", "))")
+    // 2. Live app configs, the frontmost app and Accessibility depend on this Mac: see --diagnose.
 
-    // 3. Controller catalog uniqueness, search ranking & Guided Tours integrity
-    let ctrl = KeySightController()
+    // 3. Controller catalog uniqueness, search ranking & Guided Tours integrity (curated catalog, throwaway state)
+    let ctrl = KeySightController(persistence: PersistenceStore(dataDirectory: selfTestData),
+                                  parseLiveConfigs: false, observeSystem: false)
     let allCuratedIDs = CuratedCatalog.allShortcuts.map(\.id)
     check("No duplicate curated shortcut IDs", allCuratedIDs.count == Set(allCuratedIDs).count, "\(allCuratedIDs.count) unique curated shortcuts across \(CuratedCatalog.allProfiles.count) profiles")
     check("Exhaustive catalog populated", ctrl.curatedAndConfigShortcuts.count >= 250, "\(ctrl.curatedAndConfigShortcuts.count) shortcuts")
@@ -201,15 +211,7 @@ func runSelfTest() -> Int32 {
     let detected = LiveConfigParser.detectLogicalConflicts(allShortcuts: [syntheticConflictA, syntheticConflictB])
     check("Logical cross-layer conflict detection", detected.count == 1 && detected[0].isConflict, detected.first?.owner ?? "none")
 
-    // 7. Accessibility live menu scraping check (if trusted in current context)
-    if AXIsProcessTrusted() {
-        if let finder = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first {
-            let scraped = ctrl.axMenuScraper.scrapeMenus(pid: finder.processIdentifier, bundleID: "com.apple.finder", appName: "Finder", forceRefresh: true)
-            check("Live AXMenuScraper on Finder", scraped.count >= 20, "\(scraped.count) live Finder menu shortcuts scraped")
-        }
-    } else {
-        print("  [INFO] Accessibility not yet granted to KeySight.app — live AX menu check deferred.")
-    }
+    // 7. The live AX menu scrape needs Accessibility and a running Finder: see --diagnose.
 
     // 8. QMK / VIA Keycode Codec round-trip & edge cases
     let lockEncoded = QMKKeycodeCodec.encode(chord: KeyChord(modifiers: [.control, .command], key: "Q"))
@@ -240,17 +242,14 @@ func runSelfTest() -> Int32 {
     let decodedCross = KeychronFirmwareSnapshot.decodeCrossPlatform(from: Data(winBackupJSON.utf8))
     check("Cross-OS Windows PascalCase Q12 backup decode", decodedCross?.productName == "Keychron Q12 HE" && decodedCross?.keycode(layer: 0, row: 0, col: 0) == 41 && decodedCross?.encodersCW.first == 169 && decodedCross?.macros.first == "hello")
 
-    // 10. ShortcutRebindEngine backend target resolution (read-only)
-    if let smItem = ctrl.curatedAndConfigShortcuts.first(where: { $0.id == "sm.flip_split" }),
-       let hsItem = ctrl.curatedAndConfigShortcuts.first(where: { $0.id == "hs.sonos_toggle" }),
-       let chrItem = ctrl.curatedAndConfigShortcuts.first(where: { $0.id == "chr.split_view" }),
-       let vscItem = ctrl.curatedAndConfigShortcuts.first(where: { $0.id == "vsc.palette" }) {
-        let b1 = ctrl.rebindEngine.backend(for: smItem)
-        let b2 = ctrl.rebindEngine.backend(for: hsItem)
-        let b3 = ctrl.rebindEngine.backend(for: chrItem)
-        let b4 = ctrl.rebindEngine.backend(for: vscItem)
-        check("ShortcutRebindEngine real backends resolved", b1.isRealSystemWrite && b2.isRealSystemWrite && b3.isRealSystemWrite && b4.isRealSystemWrite)
-    }
+    // 10. ShortcutRebindEngine backend target resolution (read-only). The four ids are curated, so a missing one
+    // is a failure rather than a silent pass.
+    let rebindIDs = ["sm.flip_split", "hs.sonos_toggle", "chr.split_view", "vsc.palette"]
+    let rebindItems = rebindIDs.compactMap { id in ctrl.curatedAndConfigShortcuts.first(where: { $0.id == id }) }
+    let missingRebindIDs = rebindIDs.filter { id in !rebindItems.contains(where: { $0.id == id }) }
+    check("ShortcutRebindEngine real backends resolved",
+          missingRebindIDs.isEmpty && rebindItems.allSatisfy { ctrl.rebindEngine.backend(for: $0).isRealSystemWrite },
+          missingRebindIDs.isEmpty ? "\(rebindItems.count) items" : "missing: \(missingRebindIDs)")
 
     // 11. Agent API auth: a Bearer token is required on every request, loopback included (pure logic, no I/O)
     let tLocal = "local-install-token-for-selftest-0001"
@@ -451,9 +450,52 @@ func runSelfTest() -> Int32 {
     return failed == 0 ? 0 : 1
 }
 
+/// Checks that depend on this Mac: its live app configs and the Accessibility menu scrape. Reads the real configs
+/// and a copy of state.json but writes nothing of the user's (state and the status file go to a throwaway
+/// folder). A check that cannot run here prints SKIP, never PASS; exit code 1 only when a check that ran failed.
+@MainActor
+func runDiagnose() -> Int32 {
+    var failed = 0
+    func report(_ result: String, _ name: String, _ detail: String) {
+        if result == "FAIL" { failed += 1 }
+        print("  [\(result)] \(name) — \(detail)")
+    }
+
+    print("=== KeySight Diagnose (this Mac) ===")
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("keysight-diagnose-\(UUID().uuidString)")
+    try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+    // A copy, so the user's overrides apply but nothing is ever written back to the real file.
+    let realState = PersistenceStore().stateURL
+    if fm.fileExists(atPath: realState.path) {
+        try? fm.copyItem(at: realState, to: root.appendingPathComponent("state.json"))
+    }
+
+    let ctrl = KeySightController(persistence: PersistenceStore(dataDirectory: root), observeSystem: false)
+    let sources = ctrl.syncedConfigSources
+    print("  [INFO] Live config sources (\(sources.count)): \(sources.joined(separator: ", "))")
+    print("  [INFO] Catalog: \(ctrl.curatedAndConfigShortcuts.count) shortcuts, \(ctrl.auditEntries.filter(\.isConflict).count) conflicts")
+
+    if !AXIsProcessTrusted() {
+        report("SKIP", "Live AXMenuScraper on Finder", "Accessibility is not granted to this binary")
+    } else if let finder = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first {
+        let scraped = ctrl.axMenuScraper.scrapeMenus(pid: finder.processIdentifier, bundleID: "com.apple.finder", appName: "Finder", forceRefresh: true)
+        report(scraped.count >= 20 ? "PASS" : "FAIL", "Live AXMenuScraper on Finder", "\(scraped.count) live Finder menu shortcuts scraped")
+    } else {
+        report("SKIP", "Live AXMenuScraper on Finder", "Finder is not running")
+    }
+
+    print("=== Diagnose: \(failed) failed ===")
+    return failed == 0 ? 0 : 1
+}
+
 MainActor.assumeIsolated {
     if CommandLine.arguments.contains("--self-test") {
         exit(runSelfTest())
+    }
+    if CommandLine.arguments.contains("--diagnose") {
+        exit(runDiagnose())
     }
     let app = NSApplication.shared
     let delegate = KeySightAppDelegate()

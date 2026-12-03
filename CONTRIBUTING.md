@@ -12,9 +12,16 @@ Contributions, bug reports, catalog additions, and cross-OS parity improvements 
   dotnet build windows\KeySightWin\KeySightWin.csproj -c Release
   dotnet test windows\KeySightWin.Tests -c Release
   .\windows\build.ps1
-  .\windows\KeySightWin\publish\KeySightWin.exe --self-test
+  # KeySightWin.exe is a GUI-subsystem exe: PowerShell does not wait for it, so use Start-Process -Wait.
+  $p = Start-Process .\windows\KeySightWin\publish\KeySightWin.exe -ArgumentList '--self-test' -Wait -PassThru
   Get-Content "$env:TEMP\keysightwin-selftest.json"
+  if ($p.ExitCode -ne 0) { throw "self-test failed ($($p.ExitCode))" }
   ```
+- `--self-test` is isolated: state, log, status file and the shared config dir go to a throwaway folder under
+  `%TEMP%` that is deleted afterwards, and it does not read your app configs, the window in front or an attached
+  keyboard, so it gives the same result on every machine. `--diagnose` (same `Start-Process -Wait -PassThru` pattern,
+  report in `%TEMP%\keysightwin-diagnose.json`) runs the checks that depend on your machine against your real configs
+  and a copy of `state.json`; a check that cannot run there is reported as `skip`.
 
 ### macOS (`KeySight.app`)
 - Requires macOS 14+ (Apple Silicon) and Xcode Command Line Tools (`swiftc`).
@@ -25,6 +32,10 @@ Contributions, bug reports, catalog additions, and cross-OS parity improvements 
   /Applications/KeySight.app/Contents/MacOS/KeySight --self-test
   swift test
   ```
+- `--self-test` keeps its state, status file and shared config dir in a throwaway temp folder and does not read your
+  app configs, the frontmost app or Accessibility. `--diagnose` runs those machine-dependent checks (live configs,
+  the Accessibility menu scrape) against your real configs and a copy of `state.json`, printing `SKIP` for any it
+  cannot run.
 
 ### Universal Python MCP Server (`mcp/keysight_mcp.py`)
 - Pure Python 3.9+ standard library (zero third-party dependencies).

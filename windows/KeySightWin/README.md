@@ -67,9 +67,17 @@ Pins, mastery, trainer cards, overrides, UI-created custom shortcuts and setting
 ```powershell
 cd windows\KeySightWin
 dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o publish
-.\publish\KeySightWin.exe --self-test
+# A GUI-subsystem exe: wait for it and check the exit code (0 = every check passed).
+$p = Start-Process .\publish\KeySightWin.exe -ArgumentList '--self-test' -Wait -PassThru
 Get-Content "$env:TEMP\keysightwin-selftest.json"
+$p.ExitCode
 ```
+
+`--self-test` is isolated: state, log, status file and the shared config dir are redirected to a throwaway folder
+under `%TEMP%` (deleted afterwards), and it reads neither your app configs nor the window in front nor an attached
+Keychron, so its result is the same on every machine. `--diagnose` runs the machine-dependent checks (live chord
+index with your configs and foreground app, chord lookup speed, Keychron snapshot) against a copy of `state.json`,
+writes `%TEMP%\keysightwin-diagnose.json`, reports checks it cannot run as `skip`, and never writes your files.
 
 ## Install & Launch at Logon
 
