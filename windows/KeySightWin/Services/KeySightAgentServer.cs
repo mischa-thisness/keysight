@@ -3627,15 +3627,17 @@ public sealed class KeySightAgentServer : IDisposable
     private static byte[] JsonRpcErrorBytes(JsonNode? id, int code, string message) =>
         Encoding.UTF8.GetBytes(JsonRpcError(id, code, message).ToJsonString(CompactJson));
 
-    private static Dictionary<string, string> ParseQuery(string qs)
+    /// <summary>application/x-www-form-urlencoded query: '+' is a space (as in Python's parse_qs), then %XX decoding.</summary>
+    internal static Dictionary<string, string> ParseQuery(string qs)
     {
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (string.IsNullOrEmpty(qs)) return map;
+        static string Decode(string raw) => Uri.UnescapeDataString(raw.Replace('+', ' '));
         foreach (var part in qs.Split('&', StringSplitOptions.RemoveEmptyEntries))
         {
             int eq = part.IndexOf('=');
             if (eq > 0)
-                map[Uri.UnescapeDataString(part[..eq])] = Uri.UnescapeDataString(part[(eq + 1)..]);
+                map[Decode(part[..eq])] = Decode(part[(eq + 1)..]);
         }
         return map;
     }

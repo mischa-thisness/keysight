@@ -322,6 +322,13 @@ class RoutingTests(HttpServerTestCase):
         self.assertEqual(code, 400)
         self.assertEqual(json.loads(txt).get("error"), "invalid_json")
 
+    def test_shortcuts_query_plus_is_a_space(self) -> None:
+        # The README example; the native servers decode '+' the same way (COR-20).
+        code, _, txt = self.http("GET", "/api/v1/shortcuts?q=command+palette&limit=10")
+        self.assertEqual(code, 200)
+        body = json.loads(txt)
+        self.assertEqual(body.get("query"), "command palette")
+
     def test_shortcuts_query_with_non_numeric_limit_is_ignored(self) -> None:
         code, _, txt = self.http("GET", "/api/v1/shortcuts?limit=abc")
         self.assertEqual(code, 200)

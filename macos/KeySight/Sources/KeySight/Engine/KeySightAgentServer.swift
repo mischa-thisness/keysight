@@ -2493,15 +2493,18 @@ public final class KeySightAgentServer: @unchecked Sendable {
         return nil
     }
 
-    private static func parseQuery(_ qs: String) -> [String: String] {
+    /// application/x-www-form-urlencoded query: '+' is a space (as in Python's parse_qs), then %XX decoding.
+    static func parseQuery(_ qs: String) -> [String: String] {
         var map: [String: String] = [:]
         guard !qs.isEmpty else { return map }
+        func decode(_ raw: Substring) -> String {
+            let spaced = raw.replacingOccurrences(of: "+", with: " ")
+            return spaced.removingPercentEncoding ?? spaced
+        }
         for part in qs.split(separator: "&") {
             let kv = part.split(separator: "=", maxSplits: 1)
             if kv.count == 2 {
-                let k = String(kv[0]).removingPercentEncoding ?? String(kv[0])
-                let v = String(kv[1]).removingPercentEncoding ?? String(kv[1])
-                map[k.lowercased()] = v
+                map[decode(kv[0]).lowercased()] = decode(kv[1])
             }
         }
         return map

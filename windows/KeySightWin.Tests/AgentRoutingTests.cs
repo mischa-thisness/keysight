@@ -426,4 +426,14 @@ public class AgentRoutingTests
         Assert.True(KeySightSharedConfig.IsMcpEnabled(after));
         Assert.Equal("aurora", after["theme"]!.GetValue<string>());
     }
+
+    [Fact]
+    public void ParseQuery_DecodesPlusAsSpace_LikePython()
+    {
+        var q = KeySightAgentServer.ParseQuery("q=command+palette&limit=10&Keys=ctrl%2Bshift%2Bp&x=a%20b");
+        Assert.Equal("command palette", q["q"]);
+        Assert.Equal("10", q["limit"]);
+        Assert.Equal("ctrl+shift+p", q["keys"]);
+        Assert.Equal("a b", q["x"]);
+    }
 }

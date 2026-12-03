@@ -25,4 +25,12 @@ final class AgentArgTests: XCTestCase {
         XCTAssertEqual(S.intArg(args(#"{"limit": -4}"#), "limit"), -4)
         XCTAssertEqual(S.intArg(args(#"{"limit": " 7 "}"#), "limit"), 7)
     }
+
+    func testQueryPlusDecodesToSpaceLikePython() {
+        let q = KeySightAgentServer.parseQuery("q=command+palette&limit=10&Keys=ctrl%2Bshift%2Bp&x=a%20b")
+        XCTAssertEqual(q["q"], "command palette")
+        XCTAssertEqual(q["limit"], "10")
+        XCTAssertEqual(q["keys"], "ctrl+shift+p")
+        XCTAssertEqual(q["x"], "a b")
+    }
 }
