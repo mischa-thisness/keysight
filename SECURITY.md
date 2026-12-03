@@ -41,7 +41,7 @@ This file describes what the code enforces today. Where a protection has a limit
   3. The keycode is on the agent allowlist: basic HID keys (including media, mouse and modifiers), modifier chords, mod-tap, layer-tap, layer-mod, layer switching (`TO`/`MO`/`DF`/`TG`/`OSL`/`OSM`/`TT`) and macros `M0`-`M15`. Bootloader, reboot, EEPROM-clear and the rest of the QMK quantum range, magic, lighting, persistent default layer, wireless and vendor keycodes are rejected (`keycode_not_allowed`), for saved profiles as well.
 
   Backups and verification, as implemented in both desktop apps:
-  - The first write to the keyboard (when the `keychron-backups` folder is empty) saves an `auto_initial` firmware backup. Later single writes do **not** take a new backup, so take a manual backup in Keychron Studio before a larger change. Restoring a backup first saves a `pre_restore` backup of the current firmware.
+  - Backups live in `~/.config/keysight/keychron-backups` (with agent exports) and are listed newest first. The first write to the keyboard in each app session saves a `pre_write` firmware backup, and so does the next write once that backup is more than 15 minutes old; writes within those 15 minutes share it, so take a manual backup in Keychron Studio before a larger change. If the keyboard cannot be read completely or the backup cannot be saved, the write is refused. Restoring a backup first saves a `pre_restore` backup of the current firmware.
   - A single key write (the only kind of write the agent API makes, besides knob bindings) is read back from the keyboard and reported as failed on a mismatch. A knob write is compared when the keyboard answers the read request; if it does not answer, the write is not compared.
   - Macro writes and backup restores are not compared byte by byte: the app re-reads the full firmware afterwards and shows the result.
   - A firmware read that misses any keymap, knob or macro chunk (after one retry) fails as a whole instead of filling the gap with zeros, so a backup never holds `KC_NO` for keys it could not read.
@@ -62,7 +62,7 @@ This file describes what the code enforces today. Where a protection has a limit
 
 - **The token protects against other users and sandboxed apps, not against software running as you.** Such software can read `agent_token`, use the keyboard's VIA interface, and edit `config.json` (including `agent_allow_hardware_flash`).
 - **`agent_remote_token` is stored in plain text** in `config.json` (no Keychain, DPAPI or libsecret yet).
-- **Keychron backups are not taken before every write** and macro writes and restores are not read back and compared (see above).
+- **Keychron backups are not taken before every write** (one per session, then at most every 15 minutes) and macro writes and restores are not read back and compared (see above).
 - **`-Elevated` on Windows is not a boundary** against software running as you (see above).
 - **Prompt injection through third-party text is limited, not ruled out**; MCP clients should confirm write-tool calls.
 - **Builds are not reproducible and Windows binaries are not code-signed** by this repository; build from source or verify the source of a binary you download.

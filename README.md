@@ -50,7 +50,7 @@ Licensed under the [MIT License](LICENSE).
   - **Ambient Overlays:** Spatial X-Ray glowing keycap badges floated directly over active window controls, Mouse-to-Shortcut Coach (detects menu clicks that have faster hotkeys), Keystroke Echo pill, Live Modifier-Hold Chord Ribbon, and click-through Always-On Pinned Practice Strip.
 
 - **Keychron Q12 HE USB Raw HID (VIA v12) Firmware Studio:**
-  - Direct native USB Raw HID read/write (IOKit on macOS, Win32 SetupAPI/HidD on Windows; `VID 0x3434 / PID 0x0BC0`, Usage Page `0xFF60 / 0x0061`) with 8-layer visual matrix, rotary encoder CW/CCW programming, raw hex flashing, hardware macros `M0–M15`, an automatic firmware backup before the first write and before every restore, readback verification of key and knob writes, and cross-OS interchangeable backup JSON (macOS camelCase ↔ Windows PascalCase).
+  - Direct native USB Raw HID read/write (IOKit on macOS, Win32 SetupAPI/HidD on Windows; `VID 0x3434 / PID 0x0BC0`, Usage Page `0xFF60 / 0x0061`) with 8-layer visual matrix, rotary encoder CW/CCW programming, raw hex flashing, hardware macros `M0–M15`, an automatic firmware backup before the first write of each session (again after 15 minutes) and before every restore, restore checks against the connected keyboard with rollback on a failed write, readback verification of key and knob writes, and cross-OS interchangeable backup JSON (macOS camelCase ↔ Windows PascalCase).
 
 ---
 
@@ -261,6 +261,7 @@ Both desktop apps and `mcp/keysight_mcp.py` share a clean, portable configuratio
 - `custom_shortcuts.json` — Portable custom user shortcuts. Both desktop apps write every add, edit and delete made in their UI to this file, and `keysight_reload` and the next launch read it back. Deleted ids are kept in its `deleted_ids` list so a stale copy cannot bring them back.
 - `trainer_stats.json` — Portable SM-2 spaced-repetition mastery & review deck state.
 - `keychron_profiles.json` — Saved Keychron Q12 HE / QMK/VIA layer & rotary encoder studio profiles.
+- `keychron-backups/` — Keychron Studio firmware backups (`q12he_<yyyy-MM-dd_HH-mm-ss>_<label>.json`, labels `manual`, `pre_write`, `pre_restore`) and agent `export_profile` files, listed newest first. Backups that older versions saved in `~/Library/Application Support/KeySight/keychron-backups` (macOS) or `%LOCALAPPDATA%\KeySightWin\keychron-backups` (Windows) are still listed and restorable but are not moved.
 
 ---
 

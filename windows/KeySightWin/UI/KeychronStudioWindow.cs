@@ -754,7 +754,7 @@ public sealed class KeychronStudioWindow : Window
         if (!string.IsNullOrEmpty(_statusMessage))
             sp.Children.Add(BuildStatusBanner());
 
-        sp.Children.Add(new TextBlock { Text = "SAVED Q12 HE FIRMWARE SNAPSHOTS (CROSS-OS MAC/WIN JSON · AUTO-BACKUP BEFORE WRITE)", FontSize = 10.5, FontWeight = FontWeights.ExtraBold, Foreground = UiTheme.Brush("#8BB8FF"), Margin = new Thickness(0, 0, 0, 8) });
+        sp.Children.Add(new TextBlock { Text = "SAVED Q12 HE FIRMWARE SNAPSHOTS, NEWEST FIRST (CROSS-OS MAC/WIN JSON · PRE-WRITE BACKUP EACH SESSION, THEN EVERY 15 MIN)", FontSize = 10.5, FontWeight = FontWeights.ExtraBold, Foreground = UiTheme.Brush("#8BB8FF"), Margin = new Thickness(0, 0, 0, 8) });
 
         var backups = _ctrl.KeychronEngine.ListBackups();
         if (backups.Count == 0)

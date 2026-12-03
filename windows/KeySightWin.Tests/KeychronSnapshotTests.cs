@@ -186,6 +186,51 @@ public class KeychronSnapshotTests
     }
 
     [Fact]
+    public void Backups_AreSavedInTheSharedFolderAndListedNewestFirst()
+    {
+        using var cfg = new TempConfigDir();
+        string legacy = TempDir.Create("keysight-legacy-backups");
+        try
+        {
+            string shared = Path.Combine(cfg.Path, "keychron-backups");
+            Directory.CreateDirectory(shared);
+            File.WriteAllText(Path.Combine(shared, "q12he_2020-03-01_10-00-00_manual.json"), "{}");
+            File.WriteAllText(Path.Combine(shared, "keychron_profile_2020-04-01_09-00-00.json"), "{}");
+            File.WriteAllText(Path.Combine(shared, "notes.json"), "{}"); // not a backup
+            File.WriteAllText(Path.Combine(legacy, "q12he_pre_restore_2019-12-31_23-59-59.json"), "{}"); // old naming
+            File.WriteAllText(Path.Combine(legacy, "q12he_auto_initial_2020-03-02_08-00-00.json"), "{}");
+
+            var engine = new KeychronHidEngine();
+            Assert.Equal(shared, engine.BackupsDirectory);
+            string? saved = engine.SaveBackup(KeychronHidEngine.ReadSnapshot(new FakeViaKeyboard())!, "pre_write");
+            Assert.NotNull(saved);
+            Assert.Equal(shared, Path.GetDirectoryName(saved));
+            Assert.Matches(@"^q12he_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_pre_write\.json$", Path.GetFileName(saved));
+
+            var names = KeychronHidEngine.SortedBackups(shared, legacy, shared).Select(Path.GetFileName).ToList();
+            Assert.Equal(new[]
+            {
+                Path.GetFileName(saved)!,
+                "keychron_profile_2020-04-01_09-00-00.json",
+                "q12he_auto_initial_2020-03-02_08-00-00.json",
+                "q12he_2020-03-01_10-00-00_manual.json",
+                "q12he_pre_restore_2019-12-31_23-59-59.json",
+            }, names);
+        }
+        finally
+        {
+            TempDir.Delete(legacy);
+        }
+    }
+
+    [Fact]
+    public void BackupSortKey_FallsBackToTheModificationTime()
+    {
+        Assert.Equal("2026-01-02_03-04-05", KeychronHidEngine.BackupSortKey("q12he_manual_2026-01-02_03-04-05.json", DateTime.MinValue));
+        Assert.Equal("2026-05-06_07-08-09", KeychronHidEngine.BackupSortKey("q12he_copy.json", new DateTime(2026, 5, 6, 7, 8, 9)));
+    }
+
+    [Fact]
     public void RestoreWithRollback_SaysSoWhenTheRollbackFailsToo()
     {
         var kb = new FakeViaKeyboard { FailWhen = p => p[0] == 0x15 };

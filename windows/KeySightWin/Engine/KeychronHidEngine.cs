@@ -76,7 +76,18 @@ public sealed class KeychronHidEngine : IDisposable
 
     public event Action<KeychronFirmwareSnapshot?, bool>? SnapshotUpdated;
 
-    public string BackupsDirectory => Path.Combine(PersistenceStore.DataDir, "keychron-backups");
+    /// <summary>
+    /// One folder for Keychron Studio backups and agent export_profile files: ~/.config/keysight/keychron-backups
+    /// (or KEYSIGHT_CONFIG_DIR), the same on Windows, macOS and the Python server.
+    /// </summary>
+    public string BackupsDirectory => Services.KeySightSharedConfig.KeychronBackupsDir;
+
+    /// <summary>Where Keychron Studio saved backups before; still listed (never written) so they stay restorable.</summary>
+    public string LegacyBackupsDirectory => Path.Combine(PersistenceStore.DataDir, "keychron-backups");
+
+    /// <summary>How long a pre-write backup covers further writes in the same app session.</summary>
+    internal static readonly TimeSpan PreWriteBackupInterval = TimeSpan.FromMinutes(15);
+    private DateTime? _lastPreWriteBackupUtc;
 
     public void StartOneShotSync() => _ = RefreshAsync(notifyIfUnchanged: true);
 
@@ -221,7 +232,7 @@ public sealed class KeychronHidEngine : IDisposable
         {
             return await Task.Run(() =>
             {
-                EnsureInitialBackupIfNeeded();
+                if (!EnsurePreWriteBackup()) return (false, PreWriteBackupFailed, (KeychronFirmwareSnapshot?)null);
                 using var sess = OpenRawHidSession();
                 if (sess == null) return (false, "Keychron Q12 HE not detected on USB Raw HID.", (KeychronFirmwareSnapshot?)null);
 
@@ -261,7 +272,7 @@ public sealed class KeychronHidEngine : IDisposable
         {
             return await Task.Run(() =>
             {
-                EnsureInitialBackupIfNeeded();
+                if (!EnsurePreWriteBackup()) return (false, PreWriteBackupFailed, (KeychronFirmwareSnapshot?)null);
                 using var sess = OpenRawHidSession();
                 if (sess == null) return (false, "Keychron Q12 HE not detected on USB Raw HID.", (KeychronFirmwareSnapshot?)null);
 
@@ -305,7 +316,7 @@ public sealed class KeychronHidEngine : IDisposable
         {
             return await Task.Run(() =>
             {
-                EnsureInitialBackupIfNeeded();
+                if (!EnsurePreWriteBackup()) return (false, PreWriteBackupFailed, (KeychronFirmwareSnapshot?)null);
                 using var sess = OpenRawHidSession();
                 if (sess == null) return (false, "Keychron Q12 HE not detected on USB Raw HID.", (KeychronFirmwareSnapshot?)null);
 
@@ -374,7 +385,8 @@ public sealed class KeychronHidEngine : IDisposable
         try
         {
             Directory.CreateDirectory(BackupsDirectory);
-            string path = Path.Combine(BackupsDirectory, $"q12he_{label}_{DateTime.Now:yyyy-MM-dd_HH-mm-ss}.json");
+            string stamp = DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss", System.Globalization.CultureInfo.InvariantCulture);
+            string path = Path.Combine(BackupsDirectory, $"q12he_{stamp}_{label}.json");
             SafeFile.WriteAllTextAtomic(path, SerializeBackup(snap, BackupIncludesMacros()));
             Services.KeySightSharedConfig.RestrictFileToCurrentUser(path);
             return path;
@@ -395,12 +407,47 @@ public sealed class KeychronHidEngine : IDisposable
         return node.ToJsonString(opts);
     }
 
-    public List<string> ListBackups()
+    /// <summary>
+    /// Firmware backups (q12he_*.json) and agent exports (keychron_profile_*.json) from BackupsDirectory and the
+    /// legacy folder, newest first.
+    /// </summary>
+    public List<string> ListBackups() => SortedBackups(BackupsDirectory, LegacyBackupsDirectory);
+
+    internal static List<string> SortedBackups(params string[] folders)
     {
-        if (!Directory.Exists(BackupsDirectory)) return new();
-        return Directory.GetFiles(BackupsDirectory, "*.json")
-            .OrderByDescending(f => f, StringComparer.OrdinalIgnoreCase)
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var found = new List<(string Path, string Key)>();
+        foreach (var folder in folders)
+        {
+            if (!Directory.Exists(folder)) continue;
+            foreach (var f in Directory.GetFiles(folder, "*.json"))
+            {
+                string name = Path.GetFileName(f);
+                if (!name.StartsWith("q12he_", StringComparison.OrdinalIgnoreCase) &&
+                    !name.StartsWith("keychron_profile_", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!seen.Add(Path.GetFullPath(f))) continue;
+                found.Add((f, BackupSortKey(name, File.GetLastWriteTime(f))));
+            }
+        }
+        return found
+            .OrderByDescending(x => x.Key, StringComparer.Ordinal)
+            .ThenByDescending(x => Path.GetFileName(x.Path), StringComparer.OrdinalIgnoreCase)
+            .Select(x => x.Path)
             .ToList();
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex BackupStamp =
+        new(@"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// The yyyy-MM-dd_HH-mm-ss stamp in a backup's name wherever it sits (q12he_&lt;stamp&gt;_&lt;label&gt;, the older
+    /// q12he_&lt;label&gt;_&lt;stamp&gt;, keychron_profile_&lt;stamp&gt;), else the file's modification time in that format,
+    /// so backups sort by when they were taken rather than by label.
+    /// </summary>
+    internal static string BackupSortKey(string fileName, DateTime modified)
+    {
+        var m = BackupStamp.Match(fileName);
+        return m.Success ? m.Value : modified.ToString("yyyy-MM-dd_HH-mm-ss", System.Globalization.CultureInfo.InvariantCulture);
     }
 
     /// <summary>
@@ -574,13 +621,21 @@ public sealed class KeychronHidEngine : IDisposable
             : (RestoreOutcome.FailedRollbackFailed, step);
     }
 
-    private void EnsureInitialBackupIfNeeded()
+    private const string PreWriteBackupFailed =
+        "Could not read the keyboard completely or save the pre-write firmware backup, so nothing was written.";
+
+    /// <summary>
+    /// Saves a pre_write backup before the first write of each app session and again once the last one is older
+    /// than PreWriteBackupInterval. Returns false (and the write must not happen) when the keyboard could not be
+    /// read completely or the backup could not be saved. Runs under _ioLock.
+    /// </summary>
+    private bool EnsurePreWriteBackup()
     {
-        if (ListBackups().Count == 0)
-        {
-            var snap = ReadFullSnapshotSync();
-            if (snap != null) SaveBackup(snap, "auto_initial");
-        }
+        if (_lastPreWriteBackupUtc is DateTime last && DateTime.UtcNow - last < PreWriteBackupInterval) return true;
+        var snap = ReadFullSnapshotSync();
+        if (snap == null || SaveBackup(snap, "pre_write") == null) return false;
+        _lastPreWriteBackupUtc = DateTime.UtcNow;
+        return true;
     }
 
     public static List<ShortcutItem> BuildFirmwareShortcuts(KeychronFirmwareSnapshot snap)

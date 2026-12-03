@@ -681,7 +681,7 @@ public struct KeychronStudioView: View {
                         vm.statusMessage = "✓ Saved firmware backup: \(url.lastPathComponent)"
                     } else {
                         vm.isErrorStatus = true
-                        vm.statusMessage = "✗ Could not write backup file to Application Support/KeySight/keychron-backups."
+                        vm.statusMessage = "✗ Could not write backup file to \((controller.keychronEngine.backupsDirectory.path as NSString).abbreviatingWithTildeInPath)."
                     }
                 }
                 .buttonStyle(.borderedProminent)

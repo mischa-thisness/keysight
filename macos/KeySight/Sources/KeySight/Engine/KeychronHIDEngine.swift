@@ -259,8 +259,11 @@ public final class KeychronHIDEngine: @unchecked Sendable {
         hidQueue.async { [weak self] in
             guard let self else { return }
 
-            // Auto-save initial backup before any write if none exists yet
-            self.ensureInitialBackupIfNeeded()
+            // Safety backup before writing (first write of the session, then at most every 15 minutes)
+            guard self.ensurePreWriteBackup() else {
+                DispatchQueue.main.async { completion(.failure(HIDError.backupFailed)) }
+                return
+            }
 
             guard let session = self.openRawHIDSession() else {
                 DispatchQueue.main.async { completion(.failure(HIDError.deviceNotConnected)) }
@@ -305,7 +308,11 @@ public final class KeychronHIDEngine: @unchecked Sendable {
         hidQueue.async { [weak self] in
             guard let self else { return }
 
-            self.ensureInitialBackupIfNeeded()
+            // Safety backup before writing (first write of the session, then at most every 15 minutes)
+            guard self.ensurePreWriteBackup() else {
+                DispatchQueue.main.async { completion(.failure(HIDError.backupFailed)) }
+                return
+            }
 
             guard let session = self.openRawHIDSession() else {
                 DispatchQueue.main.async { completion(.failure(HIDError.deviceNotConnected)) }
@@ -351,7 +358,11 @@ public final class KeychronHIDEngine: @unchecked Sendable {
         hidQueue.async { [weak self] in
             guard let self else { return }
 
-            self.ensureInitialBackupIfNeeded()
+            // Safety backup before writing (first write of the session, then at most every 15 minutes)
+            guard self.ensurePreWriteBackup() else {
+                DispatchQueue.main.async { completion(.failure(HIDError.backupFailed)) }
+                return
+            }
 
             guard let session = self.openRawHIDSession() else {
                 DispatchQueue.main.async { completion(.failure(HIDError.deviceNotConnected)) }
@@ -410,22 +421,28 @@ public final class KeychronHIDEngine: @unchecked Sendable {
 
     // MARK: - Backup & Restore Full Firmware Snapshot
 
-    public var backupsDirectory: URL {
+    /// One folder for Keychron Studio backups and agent `export_profile` files: `~/.config/keysight/keychron-backups`
+    /// (or `KEYSIGHT_CONFIG_DIR`), the same on macOS, Windows and the Python server.
+    public var backupsDirectory: URL { KeySightSharedConfig.keychronBackupsDir }
+
+    /// Where Keychron Studio saved backups before they moved to `backupsDirectory`. Still listed (never written)
+    /// so older backups stay restorable.
+    public var legacyBackupsDirectory: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/KeySight/keychron-backups")
     }
 
     /// Writes a firmware backup readable only by the user (folder 0700, file 0600), because macros often hold
     /// typed secrets. With `keychron_backup_macros: false` in config.json the macro text is left out; restoring
-    /// such a backup then keeps the macros already on the keyboard.
+    /// such a backup then keeps the macros already on the keyboard. Named `q12he_<timestamp>_<label>.json`.
     @discardableResult
     public func saveBackup(_ snapshot: KeychronFirmwareSnapshot, label: String = "manual") -> URL? {
         let fm = FileManager.default
-        try? fm.createDirectory(at: backupsDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: backupsDirectory.path)
+        KeySightSharedConfig.ensurePrivateDirectory(backupsDirectory)
         let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
         fmt.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-        let url = backupsDirectory.appendingPathComponent("q12he_\(label)_\(fmt.string(from: Date())).json")
+        let url = backupsDirectory.appendingPathComponent("q12he_\(fmt.string(from: Date()))_\(label).json")
         var toSave = snapshot
         if !Self.backupIncludesMacros() { toSave.macros = [] }
         let enc = JSONEncoder()
@@ -589,17 +606,54 @@ public final class KeychronHIDEngine: @unchecked Sendable {
         return rollbackFailure == nil ? .failedRolledBack(step) : .failedRollbackFailed(step)
     }
 
+    /// Firmware backups (`q12he_*.json`) and agent exports (`keychron_profile_*.json`) from `backupsDirectory`
+    /// and the legacy folder, newest first.
     public func listBackups() -> [URL] {
-        guard let urls = try? FileManager.default.contentsOfDirectory(at: backupsDirectory, includingPropertiesForKeys: [.creationDateKey]) else {
-            return []
-        }
-        return urls.filter { $0.pathExtension == "json" }.sorted { $0.lastPathComponent > $1.lastPathComponent }
+        Self.sortedBackups(in: [backupsDirectory, legacyBackupsDirectory])
     }
 
-    private func ensureInitialBackupIfNeeded() {
-        if listBackups().isEmpty, let snap = readFullSnapshotSync() {
-            _ = saveBackup(snap, label: "auto_initial")
+    static func sortedBackups(in folders: [URL]) -> [URL] {
+        let fm = FileManager.default
+        var seen = Set<String>()
+        var found: [(url: URL, key: String)] = []
+        for folder in folders {
+            guard let urls = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey]) else { continue }
+            for url in urls where url.pathExtension.lowercased() == "json" {
+                let name = url.lastPathComponent
+                guard name.hasPrefix("q12he_") || name.hasPrefix("keychron_profile_") else { continue }
+                guard seen.insert(url.standardizedFileURL.path).inserted else { continue }
+                let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+                found.append((url: url, key: backupSortKey(fileName: name, modified: modified)))
+            }
         }
+        return found.sorted { $0.key != $1.key ? $0.key > $1.key : $0.url.lastPathComponent > $1.url.lastPathComponent }.map { $0.url }
+    }
+
+    /// The `yyyy-MM-dd_HH-mm-ss` stamp in a backup's name wherever it sits (`q12he_<stamp>_<label>`, the older
+    /// `q12he_<label>_<stamp>`, `keychron_profile_<stamp>`), else the file's modification time in that format,
+    /// so backups sort by when they were taken rather than by label.
+    static func backupSortKey(fileName: String, modified: Date) -> String {
+        if let r = fileName.range(of: #"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}"#, options: .regularExpression) {
+            return String(fileName[r])
+        }
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+        return fmt.string(from: modified)
+    }
+
+    /// How long a pre-write backup covers further writes in the same app session.
+    static let preWriteBackupInterval: TimeInterval = 15 * 60
+    private var lastPreWriteBackupAt: Date?
+
+    /// Saves a `pre_write` backup before the first write of each app session and again once the last one is
+    /// older than `preWriteBackupInterval`. Returns false (and the write must not happen) when the keyboard
+    /// could not be read completely or the backup could not be saved. Runs on hidQueue.
+    private func ensurePreWriteBackup() -> Bool {
+        if let last = lastPreWriteBackupAt, Date().timeIntervalSince(last) < Self.preWriteBackupInterval { return true }
+        guard let snap = readFullSnapshotSync(), saveBackup(snap, label: "pre_write") != nil else { return false }
+        lastPreWriteBackupAt = Date()
+        return true
     }
 
     // MARK: - Generate Live KeySight ShortcutItems from Hardware Firmware
@@ -886,6 +940,7 @@ public final class KeychronHIDEngine: @unchecked Sendable {
         case invalidBackupFile
         case restoreRefused(String)
         case restoreFailed(String)
+        case backupFailed
 
         public var errorDescription: String? {
             switch self {
@@ -903,6 +958,8 @@ public final class KeychronHIDEngine: @unchecked Sendable {
                 return "Backup JSON could not be parsed."
             case .restoreRefused(let reason), .restoreFailed(let reason):
                 return reason
+            case .backupFailed:
+                return "Could not read the keyboard completely or save the pre-write firmware backup, so nothing was written."
             }
         }
     }

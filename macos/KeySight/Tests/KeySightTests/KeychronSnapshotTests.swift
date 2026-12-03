@@ -169,3 +169,41 @@ final class KeychronSnapshotTests: XCTestCase {
         XCTAssertEqual(KeychronHIDEngine.restoreWithRollback(target: current, current: current, open: { nil }), .notConnected)
     }
 }
+
+/// Backups go to the shared config folder with a timestamp-first name and are listed newest first.
+final class KeychronBackupListTests: IsolatedConfigTestCase {
+    func testBackupsAreSavedInTheSharedFolderAndListedNewestFirst() throws {
+        let legacy = TempFolder("keysight-legacy-backups")
+        defer { legacy.cleanup() }
+        let shared = configFolder.url.appendingPathComponent("keychron-backups", isDirectory: true)
+        configFolder.write("keychron-backups/q12he_2020-03-01_10-00-00_manual.json", "{}")
+        configFolder.write("keychron-backups/keychron_profile_2020-04-01_09-00-00.json", "{}")
+        configFolder.write("keychron-backups/notes.json", "{}") // not a backup
+        legacy.write("q12he_pre_restore_2019-12-31_23-59-59.json", "{}") // old naming
+        legacy.write("q12he_auto_initial_2020-03-02_08-00-00.json", "{}")
+
+        let engine = KeychronHIDEngine()
+        XCTAssertEqual(engine.backupsDirectory.standardizedFileURL.path, shared.standardizedFileURL.path)
+        let snap = try XCTUnwrap(KeychronHIDEngine.readSnapshot(from: FakeViaKeyboard()))
+        let saved = try XCTUnwrap(engine.saveBackup(snap, label: "pre_write"))
+        XCTAssertEqual(saved.deletingLastPathComponent().standardizedFileURL.path, shared.standardizedFileURL.path)
+        XCTAssertNotNil(saved.lastPathComponent.range(of: #"^q12he_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_pre_write\.json$"#, options: .regularExpression))
+
+        let names = KeychronHIDEngine.sortedBackups(in: [shared, legacy.url, shared]).map { $0.lastPathComponent }
+        XCTAssertEqual(names, [
+            saved.lastPathComponent,
+            "keychron_profile_2020-04-01_09-00-00.json",
+            "q12he_auto_initial_2020-03-02_08-00-00.json",
+            "q12he_2020-03-01_10-00-00_manual.json",
+            "q12he_pre_restore_2019-12-31_23-59-59.json",
+        ])
+    }
+
+    func testSortKeyFallsBackToTheModificationTime() throws {
+        XCTAssertEqual(KeychronHIDEngine.backupSortKey(fileName: "q12he_manual_2026-01-02_03-04-05.json", modified: .distantPast), "2026-01-02_03-04-05")
+        var parts = DateComponents()
+        parts.year = 2026; parts.month = 5; parts.day = 6; parts.hour = 7; parts.minute = 8; parts.second = 9
+        let date = try XCTUnwrap(Calendar(identifier: .gregorian).date(from: parts))
+        XCTAssertEqual(KeychronHIDEngine.backupSortKey(fileName: "q12he_copy.json", modified: date), "2026-05-06_07-08-09")
+    }
+}
