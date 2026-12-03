@@ -14,10 +14,12 @@ enum KeyboardLayoutMap {
 
     /// True when an Option chord (no ⌘ or ⌃) produced a printable character: that is text, not a shortcut.
     /// Arrow, function and navigation keys report private-use characters (U+F700–U+F8FF) and stay shortcuts,
-    /// as do Tab, Return, Esc and Delete (control characters).
+    /// as do Tab, Return, Esc and Delete (control characters). An Option dead key (US ⌥E, ⌥U, ⌥N for accents)
+    /// reports an empty string and is typing too.
     nonisolated static func isOptionCharacterTyping(modifiers: KeyModifiers, characters: String?) -> Bool {
         guard modifiers.contains(.option), modifiers.intersection([.command, .control]).isEmpty else { return false }
-        guard let scalar = characters?.unicodeScalars.first else { return false }
+        guard let characters else { return false }
+        guard let scalar = characters.unicodeScalars.first else { return true }
         if (0xF700...0xF8FF).contains(scalar.value) { return false }
         if scalar.properties.generalCategory == .control { return false }
         return true

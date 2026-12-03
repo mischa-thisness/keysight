@@ -8,6 +8,12 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertTrue(KeyboardLayoutMap.isOptionCharacterTyping(modifiers: [.option, .shift], characters: "\u{20AC}"))
     }
 
+    func testOptionDeadKeyIsTyping() {
+        // US ⌥E starts an accent: the key-down reports no characters, but it is still text, not a shortcut.
+        XCTAssertTrue(KeyboardLayoutMap.isOptionCharacterTyping(modifiers: [.option], characters: ""))
+        XCTAssertFalse(KeyboardLayoutMap.isOptionCharacterTyping(modifiers: [.option, .command], characters: ""))
+    }
+
     func testCommandOrControlChordsAreNotTyping() {
         XCTAssertFalse(KeyboardLayoutMap.isOptionCharacterTyping(modifiers: [.option, .command], characters: "l"))
         XCTAssertFalse(KeyboardLayoutMap.isOptionCharacterTyping(modifiers: [.option, .control], characters: "l"))
