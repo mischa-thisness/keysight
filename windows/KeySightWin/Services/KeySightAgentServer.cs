@@ -610,7 +610,7 @@ public static class KeySightSharedConfig
         };
     }
 
-    public static void SaveTrainerStatsFromState(PersistedState st, int sessionRight, int sessionTotal, int sessionStreak)
+    public static bool SaveTrainerStatsFromState(PersistedState st, int sessionRight, int sessionTotal, int sessionStreak)
     {
         var cardsObj = new JsonObject();
         foreach (var kv in st.Cards)
@@ -647,7 +647,7 @@ public static class KeySightSharedConfig
             ["session_streak"] = sessionStreak,
             ["updated_utc"] = DateTime.UtcNow.ToString("O")
         };
-        SaveJsonObject(TrainerStatsPath, root);
+        return SaveJsonObject(TrainerStatsPath, root);
     }
 
     public static JsonObject LoadKeychronProfiles()
@@ -686,15 +686,17 @@ public static class KeySightSharedConfig
         };
     }
 
-    public static void SaveJsonObject(string path, JsonObject obj)
+    /// <summary>Atomic JSON write (unique temp file, then rename). Returns false when the write failed.</summary>
+    public static bool SaveJsonObject(string path, JsonObject obj)
     {
         lock (FileLock)
         {
             try
             {
                 SafeFile.WriteAllTextAtomic(path, obj.ToJsonString(PrettyOpts) + Environment.NewLine, new UTF8Encoding(false));
+                return true;
             }
-            catch { }
+            catch { return false; }
         }
     }
 }
@@ -2280,10 +2282,11 @@ public sealed class KeySightAgentServer : IDisposable
             return KeySightSharedConfig.LoadCustomShortcuts();
         }
 
-        async Task PersistListAsync(List<ShortcutItem> updated, IEnumerable<string>? deletedIds = null)
+        // Writes custom_shortcuts.json first; the app's list changes only when that write succeeded.
+        async Task<bool> PersistListAsync(List<ShortcutItem> updated, IEnumerable<string>? deletedIds = null)
         {
             // Deleted ids go into deleted_ids, so the next launch does not re-add them from a stale state.json.
-            KeySightSharedConfig.SaveCustomShortcuts(updated, deletedIds);
+            if (!KeySightSharedConfig.SaveCustomShortcuts(updated, deletedIds)) return false;
             if (_ctrl != null)
             {
                 await RunOnUiAsync(() =>
@@ -2298,7 +2301,10 @@ public sealed class KeySightAgentServer : IDisposable
             {
                 _standaloneCatalog = null;
             }
+            return true;
         }
+
+        var writeFailed = new { ok = false, error = "custom_shortcuts_write_failed", hint = "~/.config/keysight/custom_shortcuts.json could not be written (locked, read-only or disk full); nothing was changed." };
 
         switch (action)
         {
@@ -2358,7 +2364,7 @@ public sealed class KeySightAgentServer : IDisposable
                 if (created) list.Add(item);
                 else list[idx] = item;
 
-                await PersistListAsync(list).ConfigureAwait(false);
+                if (!await PersistListAsync(list).ConfigureAwait(false)) return (false, writeFailed);
                 BroadcastSseEvent("custom_shortcuts", JsonSerializer.Serialize(new { action = "upsert", id, count = list.Count }, CompactJson));
                 return (true, new { ok = true, created, shortcut = SerializeShortcut(item), total_custom = list.Count });
             }
@@ -2373,7 +2379,7 @@ public sealed class KeySightAgentServer : IDisposable
                 if (removedIds.Count == 0)
                     return (false, new { ok = false, error = "not_found", id });
                 list.RemoveAll(x => x.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
-                await PersistListAsync(list, removedIds).ConfigureAwait(false);
+                if (!await PersistListAsync(list, removedIds).ConfigureAwait(false)) return (false, writeFailed);
                 BroadcastSseEvent("custom_shortcuts", JsonSerializer.Serialize(new { action = "delete", id, count = list.Count }, CompactJson));
                 return (true, new { ok = true, deleted = id, remaining_custom = list.Count });
             }
@@ -2415,7 +2421,7 @@ public sealed class KeySightAgentServer : IDisposable
                     if (idx < 0) list.Add(item); else list[idx] = item;
                     imported++;
                 }
-                await PersistListAsync(list, replacedIds).ConfigureAwait(false);
+                if (!await PersistListAsync(list, replacedIds).ConfigureAwait(false)) return (false, writeFailed);
                 return (true, new { ok = true, imported, total_custom = list.Count, merge });
             }
 
@@ -2447,8 +2453,9 @@ public sealed class KeySightAgentServer : IDisposable
         {
             return await RunOnUiAsync(() => ExecuteTrainerOnState(_ctrl.State, pool, action, appFilter, args, saveAndSync: () =>
             {
+                // state.json is the app's own store; trainer_stats.json is the copy agents and the CLI read.
                 _ctrl.SaveState();
-                KeySightSharedConfig.SaveTrainerStatsFromState(_ctrl.State, _ctrl.ArenaSessionRight, _ctrl.ArenaSessionTotal, _ctrl.ArenaSessionStreak);
+                return KeySightSharedConfig.SaveTrainerStatsFromState(_ctrl.State, _ctrl.ArenaSessionRight, _ctrl.ArenaSessionTotal, _ctrl.ArenaSessionStreak);
             })).ConfigureAwait(false);
         }
 
@@ -2457,6 +2464,13 @@ public sealed class KeySightAgentServer : IDisposable
         return ExecuteTrainerOnState(st, pool, action, appFilter, args, saveAndSync: () =>
             KeySightSharedConfig.SaveTrainerStatsFromState(st, 0, 0, 0));
     }
+
+    private static readonly object TrainerStatsWriteFailed = new
+    {
+        ok = false,
+        error = "trainer_stats_write_failed",
+        hint = "~/.config/keysight/trainer_stats.json could not be written (locked, read-only or disk full); the result was not saved there."
+    };
 
     private static PersistedState LoadStandalonePersistedState()
     {
@@ -2499,7 +2513,7 @@ public sealed class KeySightAgentServer : IDisposable
         string action,
         string? appFilter,
         JsonObject args,
-        Action saveAndSync)
+        Func<bool> saveAndSync)
     {
         switch (action)
         {
@@ -2630,7 +2644,7 @@ public sealed class KeySightAgentServer : IDisposable
                     st.MasteredIds.Add(target.Id);
                     newlyMastered = true;
                 }
-                saveAndSync();
+                if (!saveAndSync()) return (false, TrainerStatsWriteFailed);
                 return (true, new
                 {
                     ok = true,
@@ -2668,7 +2682,7 @@ public sealed class KeySightAgentServer : IDisposable
                     st.Cards.Clear();
                     st.MasteredIds.Clear();
                 }
-                saveAndSync();
+                if (!saveAndSync()) return (false, TrainerStatsWriteFailed);
                 return (true, new { ok = true, action = "reset_deck", scope = string.IsNullOrWhiteSpace(appFilter) ? "all" : appFilter, remaining_cards = st.Cards.Count, mastered_count = st.MasteredIds.Count });
             }
 
@@ -2860,7 +2874,8 @@ public sealed class KeySightAgentServer : IDisposable
                     layerObj["bindings"] = bindings;
                 }
                 profile["updated_utc"] = DateTime.UtcNow.ToString("O");
-                KeySightSharedConfig.SaveJsonObject(KeySightSharedConfig.KeychronProfilesPath, profile);
+                if (!KeySightSharedConfig.SaveJsonObject(KeySightSharedConfig.KeychronProfilesPath, profile))
+                    return (false, new { ok = false, error = "profile_write_failed", hint = "keychron_profiles.json could not be written; nothing was saved or flashed." });
 
                 bool flashed = false;
                 string flashMsg = "Saved to keychron_profiles.json (EEPROM flashing needs flash_eeprom=true, the user-set agent_allow_hardware_flash opt-in and an on-screen confirmation).";

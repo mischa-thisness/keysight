@@ -351,6 +351,23 @@ public class AgentRoutingTests
     }
 
     [Fact]
+    public async Task FailedSharedFileWrites_AreReportedNotOk()
+    {
+        using var cfg = new TempConfigDir();
+        using var srv = new KeySightAgentServer(null, null, 18999);
+        // A directory where the file should go makes the final rename fail.
+        Directory.CreateDirectory(KeySightSharedConfig.CustomShortcutsPath);
+        var (ok, res) = await srv.ExecuteToolAsync("keysight_custom_shortcuts", new JsonObject { ["action"] = "upsert", ["title"] = "T", ["tokens"] = "Ctrl+T" });
+        Assert.False(ok);
+        Assert.Contains("custom_shortcuts_write_failed", System.Text.Json.JsonSerializer.Serialize(res));
+        Directory.CreateDirectory(KeySightSharedConfig.TrainerStatsPath);
+        var (ok2, res2) = await srv.ExecuteToolAsync("keysight_trainer", new JsonObject { ["action"] = "reset_deck", ["confirm"] = true });
+        Assert.False(ok2);
+        Assert.Contains("trainer_stats_write_failed", System.Text.Json.JsonSerializer.Serialize(res2));
+        Assert.Empty(Directory.GetFiles(KeySightSharedConfig.ConfigDir, "*.tmp"));
+    }
+
+    [Fact]
     public async Task Trainer_UnknownAppAndUnconfirmedFullResetAreRefused()
     {
         using var cfg = new TempConfigDir();

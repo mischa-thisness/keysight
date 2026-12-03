@@ -101,10 +101,12 @@ public enum KeySightSharedConfig {
         return writeJSONObjectLocked(out, to: configURL)
     }
 
-    public static func saveJSONObject(_ obj: Any, to url: URL) {
+    /// Atomic JSON write (unique temp file, then replace). Returns false when the write failed.
+    @discardableResult
+    public static func saveJSONObject(_ obj: Any, to url: URL) -> Bool {
         fileLock.lock()
         defer { fileLock.unlock() }
-        writeJSONObjectLocked(obj, to: url)
+        return writeJSONObjectLocked(obj, to: url)
     }
 
     /// Creates `dir` owner-only (0700), and tightens it when an older version left it readable by others.
@@ -444,7 +446,8 @@ public enum KeySightSharedConfig {
         return writeCustomShortcutsLocked(entries, deleted: old.deleted + [id], iso: iso)
     }
 
-    public static func saveTrainerStats(from state: PersistedState, sessionRight: Int, sessionTotal: Int, sessionStreak: Int) {
+    @discardableResult
+    public static func saveTrainerStats(from state: PersistedState, sessionRight: Int, sessionTotal: Int, sessionStreak: Int) -> Bool {
         let isoFmt = ISO8601DateFormatter()
         var cardsDict: [String: Any] = [:]
         for (id, card) in state.cards {
@@ -473,7 +476,7 @@ public enum KeySightSharedConfig {
             "session_streak": sessionStreak,
             "updated_utc": isoFmt.string(from: Date())
         ]
-        saveJSONObject(payload, to: trainerStatsURL)
+        return saveJSONObject(payload, to: trainerStatsURL)
     }
 
     public static func loadKeychronProfiles() -> [String: Any] {
@@ -1705,32 +1708,41 @@ public final class KeySightAgentServer: @unchecked Sendable {
             let kws = (args["keywords"] as? [String]) ?? [title.lowercased(), appName.lowercased(), "custom"]
 
             let item = ShortcutItem(id: id, appID: appID, appName: appName, category: cat, title: title, description: desc, tokens: tokens, source: .custom, essential: false, isGlobal: isGlobal, keywords: kws, isCustom: true)
-            let (created, total) = runOnMain { ctrl -> (Bool, Int) in
+            // custom_shortcuts.json is written first; the app's list changes only when that write succeeded.
+            let (created, total, written) = runOnMain { ctrl -> (Bool, Int, Bool) in
+                var list = ctrl.state.customShortcuts
                 var isNew = true
-                if let idx = ctrl.state.customShortcuts.firstIndex(where: { $0.id.caseInsensitiveCompare(id) == .orderedSame }) {
-                    ctrl.state.customShortcuts[idx] = item
+                if let idx = list.firstIndex(where: { $0.id.caseInsensitiveCompare(id) == .orderedSame }) {
+                    list[idx] = item
                     isNew = false
                 } else {
-                    ctrl.state.customShortcuts.append(item)
+                    list.append(item)
                 }
+                guard KeySightSharedConfig.saveCustomShortcuts(list) else { return (isNew, ctrl.state.customShortcuts.count, false) }
+                ctrl.state.customShortcuts = list
                 ctrl.rebuildCatalog()
                 ctrl.saveState()
-                KeySightSharedConfig.saveCustomShortcuts(ctrl.state.customShortcuts)
-                return (isNew, ctrl.state.customShortcuts.count)
-            } ?? (true, 1)
+                return (isNew, list.count, true)
+            } ?? (true, 1, false)
+            guard written else { return (false, Self.customShortcutsWriteFailed) }
             broadcastSSE(event: "custom_shortcuts", payload: ["action": "upsert", "id": id, "count": total])
             return (true, ["ok": true, "created": created, "shortcut": serializeShortcut(item), "total_custom": total])
 
         case "delete":
             let id = ((args["id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !id.isEmpty else { return (false, ["ok": false, "error": "missing_id"]) }
-            let result = runOnMain { ctrl -> (Bool, Int) in
+            let result = runOnMain { ctrl -> (Bool, Int, Bool) in
                 let before = ctrl.state.customShortcuts.count
-                // Matches ids case-insensitively, like upsert; the controller also updates custom_shortcuts.json.
+                // Matches ids case-insensitively, like upsert. custom_shortcuts.json is written first, and the
+                // app's list changes only when that write succeeded (the controller then writes it again).
                 let matches = ctrl.state.customShortcuts.filter { $0.id.caseInsensitiveCompare(id) == .orderedSame }.map(\.id)
+                guard !matches.isEmpty else { return (false, before, true) }
+                let remaining = ctrl.state.customShortcuts.filter { $0.id.caseInsensitiveCompare(id) != .orderedSame }
+                guard KeySightSharedConfig.saveCustomShortcuts(remaining, deletedIDs: matches) else { return (false, before, false) }
                 for match in matches { ctrl.deleteCustomShortcut(match) }
-                return (ctrl.state.customShortcuts.count < before, ctrl.state.customShortcuts.count)
-            } ?? (false, 0)
+                return (ctrl.state.customShortcuts.count < before, ctrl.state.customShortcuts.count, true)
+            } ?? (false, 0, true)
+            guard result.2 else { return (false, Self.customShortcutsWriteFailed) }
             guard result.0 else { return (false, ["ok": false, "error": "not_found", "id": id]) }
             broadcastSSE(event: "custom_shortcuts", payload: ["action": "delete", "id": id, "count": result.1])
             return (true, ["ok": true, "deleted": id, "remaining_custom": result.1])
@@ -1740,8 +1752,9 @@ public final class KeySightAgentServer: @unchecked Sendable {
                 return (false, ["ok": false, "error": "missing_shortcuts_array"])
             }
             let merge = (args["merge"] as? Bool) ?? true
-            let res = runOnMain { ctrl -> (Int, Int) in
-                let previousIDs = ctrl.state.customShortcuts.map(\.id)
+            let res = runOnMain { ctrl -> (Int, Int, Bool) in
+                let previous = ctrl.state.customShortcuts
+                let previousIDs = previous.map(\.id)
                 if !merge { ctrl.state.customShortcuts.removeAll() }
                 var count = 0
                 for dict in arr {
@@ -1765,17 +1778,32 @@ public final class KeySightAgentServer: @unchecked Sendable {
                     }
                     count += 1
                 }
+                // A replacing import (merge: false) deletes the old entries; record them so they stay deleted.
+                // When custom_shortcuts.json cannot be written, the app's list is put back as it was.
+                guard KeySightSharedConfig.saveCustomShortcuts(ctrl.state.customShortcuts, deletedIDs: merge ? [] : previousIDs) else {
+                    ctrl.state.customShortcuts = previous
+                    return (0, previous.count, false)
+                }
                 ctrl.rebuildCatalog()
                 ctrl.saveState()
-                // A replacing import (merge: false) deletes the old entries; record them so they stay deleted.
-                KeySightSharedConfig.saveCustomShortcuts(ctrl.state.customShortcuts, deletedIDs: merge ? [] : previousIDs)
-                return (count, ctrl.state.customShortcuts.count)
-            } ?? (0, 0)
+                return (count, ctrl.state.customShortcuts.count, true)
+            } ?? (0, 0, false)
+            guard res.2 else { return (false, Self.customShortcutsWriteFailed) }
             return (true, ["ok": true, "imported": res.0, "total_custom": res.1, "merge": merge])
 
         default:
             return (false, ["ok": false, "error": "invalid_action", "action": action])
         }
+    }
+
+    static var customShortcutsWriteFailed: [String: Any] {
+        ["ok": false, "error": "custom_shortcuts_write_failed",
+         "hint": "~/.config/keysight/custom_shortcuts.json could not be written (locked, read-only or disk full); nothing was changed."]
+    }
+
+    static var trainerStatsWriteFailed: [String: Any] {
+        ["ok": false, "error": "trainer_stats_write_failed",
+         "hint": "~/.config/keysight/trainer_stats.json could not be written (locked, read-only or disk full); the result was not saved there."]
     }
 
     private func executeTrainer(_ args: [String: Any]) -> (Bool, [String: Any]) {
@@ -1869,7 +1897,10 @@ public final class KeySightAgentServer: @unchecked Sendable {
                     newlyMastered = true
                 }
                 ctrl.saveState()
-                KeySightSharedConfig.saveTrainerStats(from: ctrl.state, sessionRight: ctrl.arenaSessionRight, sessionTotal: ctrl.arenaSessionTotal, sessionStreak: ctrl.arenaSessionStreak)
+                // state.json is the app's own store; trainer_stats.json is the copy agents and the CLI read.
+                guard KeySightSharedConfig.saveTrainerStats(from: ctrl.state, sessionRight: ctrl.arenaSessionRight, sessionTotal: ctrl.arenaSessionTotal, sessionStreak: ctrl.arenaSessionStreak) else {
+                    return (false, Self.trainerStatsWriteFailed)
+                }
                 return (true, [
                     "ok": true, "action": "submit_answer", "shortcut_id": target.id, "correct": isCorrect,
                     "quality": quality, "expected_tokens": target.tokens, "expected_key_string": target.keyString,
@@ -1896,7 +1927,9 @@ public final class KeySightAgentServer: @unchecked Sendable {
                     ctrl.state.masteredIDs.removeAll()
                 }
                 ctrl.saveState()
-                KeySightSharedConfig.saveTrainerStats(from: ctrl.state, sessionRight: 0, sessionTotal: 0, sessionStreak: 0)
+                guard KeySightSharedConfig.saveTrainerStats(from: ctrl.state, sessionRight: 0, sessionTotal: 0, sessionStreak: 0) else {
+                    return (false, Self.trainerStatsWriteFailed)
+                }
                 return (true, ["ok": true, "action": "reset_deck", "scope": appFilter.isEmpty ? "all" : appFilter, "remaining_cards": ctrl.state.cards.count])
 
             default:
@@ -2044,7 +2077,9 @@ public final class KeySightAgentServer: @unchecked Sendable {
             layersArr[layer] = layerObj
             profile["layers"] = layersArr
             profile["updated_utc"] = ISO8601DateFormatter().string(from: Date())
-            KeySightSharedConfig.saveJSONObject(profile, to: KeySightSharedConfig.keychronProfilesURL)
+            guard KeySightSharedConfig.saveJSONObject(profile, to: KeySightSharedConfig.keychronProfilesURL) else {
+                return (false, ["ok": false, "error": "profile_write_failed", "hint": "keychron_profiles.json could not be written; nothing was saved or flashed."])
+            }
 
             var flashed = false
             var msg = "Saved to keychron_profiles.json (EEPROM flashing needs flash_eeprom=true, the user-set agent_allow_hardware_flash opt-in and an on-screen confirmation)."
@@ -2085,7 +2120,9 @@ public final class KeySightAgentServer: @unchecked Sendable {
             // encoders and macro count only. Full backups stay in Keychron Studio.
             // (Any spelling of the key, as in the Python and C# servers: keychron_profiles.json is shared.)
             let exported = profile.filter { $0.key.lowercased() != "macros" }
-            KeySightSharedConfig.saveJSONObject(exported, to: outURL)
+            guard KeySightSharedConfig.saveJSONObject(exported, to: outURL) else {
+                return (false, ["ok": false, "error": "export_write_failed", "hint": "The export file could not be written to keychron-backups."])
+            }
             return (true, ["ok": true, "source": liveSnap != nil ? "live_eeprom" : "saved_profile", "export_path": outURL.path,
                            "macros_omitted": true, "profile": exported])
 

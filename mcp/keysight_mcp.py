@@ -775,16 +775,23 @@ class KeySightStore:
         return None
 
     def _write_json(self, path: Path, data: Any) -> None:
-        """Atomic write into an owner-only folder; the file is created 0600 on POSIX."""
+        """Atomic write into an owner-only folder; the file is created 0600 on POSIX. The temp file name is
+        unique per write, so other processes writing the same file (a desktop app, a second server) never
+        share it. Raises OSError when the write fails; the target is then left as it was."""
         with self._lock:
             ensure_private_dir(path.parent)
-            tmp = path.with_suffix(path.suffix + ".tmp")
-            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            if os.name == "posix":
-                os.fchmod(fd, 0o600)  # a stale .tmp from an older version may still be 0644
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
-            os.replace(tmp, path)
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
+                os.replace(tmp, path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
 
     def _read_config_file(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         """(contents, None) for a readable config.json, (None, None) when there is none, and
@@ -1298,6 +1305,15 @@ class KeySightMcpEngine:
         return out
 
     def execute_tool(self, name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+        try:
+            return self._execute_tool(name, args)
+        except OSError as e:
+            # A file under ~/.config/keysight could not be written (locked, read-only, disk full): report it
+            # as a failed call instead of an internal error, and never as success.
+            return False, {"ok": False, "error": "write_failed", "tool": name, "detail": e.strerror or str(e),
+                           "hint": "A file in ~/.config/keysight could not be written; the change was not saved."}
+
+    def _execute_tool(self, name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
         if name == "keysight_status":
             return True, self.status_payload(bool(args.get("include_sources", True)))
 

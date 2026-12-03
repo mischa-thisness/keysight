@@ -448,7 +448,15 @@ class FilePermissionTests(IsolatedConfigTestCase):
         path = self.tmpdir / "nested" / "data.json"
         self.store._write_json(path, {"b": 1, "a": "x"})
         self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"a": "x", "b": 1})
-        self.assertFalse(path.with_suffix(".json.tmp").exists())
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir()), ["data.json"])
+
+    def test_failed_write_is_reported_and_leaves_no_temp_file(self) -> None:
+        # A directory where the file should go makes the final rename fail on every OS.
+        self.store.custom_shortcuts_path.mkdir(parents=True)
+        ok, out = self.engine.execute_tool("keysight_custom_shortcuts", {"action": "upsert", "title": "T", "tokens": ["Ctrl", "T"]})
+        self.assertFalse(ok)
+        self.assertEqual(out["error"], "write_failed")
+        self.assertEqual([p.name for p in self.tmpdir.iterdir() if p.name.endswith(".tmp")], [])
 
     @unittest.skipUnless(os.name == "posix", "POSIX permission bits")
     def test_config_folder_and_files_are_owner_only(self) -> None:
