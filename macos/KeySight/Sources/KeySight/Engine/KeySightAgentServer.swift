@@ -2471,10 +2471,16 @@ public final class KeySightAgentServer: @unchecked Sendable {
         return UInt16(s, radix: 10)
     }
 
-    private static func intArg(_ args: [String: Any], _ key: String) -> Int? {
-        if let i = args[key] as? Int { return i }
-        if let d = args[key] as? Double { return Int(d.rounded()) }
-        if let s = args[key] as? String { return Int(s) }
+    /// Integer tool argument. JSON numbers arrive as NSNumber; huge or non-finite values (1e300)
+    /// would trap in Int(Double), so anything outside +-1e15 is treated as missing.
+    static func intArg(_ args: [String: Any], _ key: String) -> Int? {
+        if let n = args[key] as? NSNumber {
+            guard CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+            let d = n.doubleValue
+            guard d.isFinite, abs(d) <= 1e15 else { return nil }
+            return Int(d.rounded())
+        }
+        if let s = args[key] as? String { return Int(s.trimmingCharacters(in: .whitespaces)) }
         return nil
     }
 
