@@ -255,7 +255,7 @@ enum KeySightSpecJSON {
       "annotations": {
         "title": "Manage Custom User Shortcuts",
         "readOnlyHint": false,
-        "destructiveHint": false,
+        "destructiveHint": true,
         "idempotentHint": false,
         "openWorldHint": false
       }
@@ -304,7 +304,7 @@ enum KeySightSpecJSON {
       "annotations": {
         "title": "Interactive SM-2 Spaced-Repetition Trainer",
         "readOnlyHint": false,
-        "destructiveHint": false,
+        "destructiveHint": true,
         "idempotentHint": false,
         "openWorldHint": false
       }
@@ -364,7 +364,7 @@ enum KeySightSpecJSON {
       "annotations": {
         "title": "Keychron Q12 HE / QMK/VIA Layer Studio",
         "readOnlyHint": false,
-        "destructiveHint": false,
+        "destructiveHint": true,
         "idempotentHint": false,
         "openWorldHint": false
       }
@@ -394,8 +394,8 @@ enum KeySightSpecJSON {
       "annotations": {
         "title": "Get or Update KeySight Configuration",
         "readOnlyHint": false,
-        "destructiveHint": false,
-        "idempotentHint": true,
+        "destructiveHint": true,
+        "idempotentHint": false,
         "openWorldHint": false
       }
     },

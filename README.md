@@ -87,18 +87,20 @@ Every HTTP route requires the per-install token from `~/.config/keysight/agent_t
 
 ### MCP Tools, Resources & Prompts
 
-| Tool | Read-Only | Controls |
-|---|---|---|
-| `keysight_status` | Yes | Active app/window, overlay visibility, catalog stats, live parsers, trainer summary, Keychron & MCP status |
-| `keysight_search_shortcuts` | Yes | Search shortcuts across apps, categories, chord/key combos, or natural-language action queries |
-| `keysight_list_apps` | Yes | List all indexed application profiles, global layers, running status & shortcut counts |
-| `keysight_audit_conflicts` | Yes | Detect duplicate/conflicting global & per-app bindings, shadowed combos & ergonomic defaults |
-| `keysight_overlay` | No | `show`, `hide`, `toggle`, `filter` live HUD overlay for any target app/scope/query, plus `xray` & `strip` |
-| `keysight_custom_shortcuts` | No | `list`, `upsert`, `delete`, `import`, `export` custom shortcuts in `~/.config/keysight/custom_shortcuts.json` |
-| `keysight_trainer` | No | Active-recall SM-2 spaced-repetition trainer (`stats`, `next_card`, `submit_answer`, `reset_deck`) |
-| `keysight_keychron` | No | Keychron Q12 HE / QMK/VIA layer studio (`status`, `list_layers`, `set_layer_binding`, `export_profile`) |
-| `keysight_config` | No | `get` (secrets redacted) and `set` preferences (`hotkey_toggle_hud`, `theme`, `overlay_opacity`, `agent_mcp_enabled`) |
-| `keysight_reload` | No | Immediately reload live config parsers, custom shortcuts, Keychron EEPROM & active app UI menus |
+| Tool | Read-Only | Destructive | Controls |
+|---|---|---|---|
+| `keysight_status` | Yes | No | Active app/window, overlay visibility, catalog stats, live parsers, trainer summary, Keychron & MCP status |
+| `keysight_search_shortcuts` | Yes | No | Search shortcuts across apps, categories, chord/key combos, or natural-language action queries |
+| `keysight_list_apps` | Yes | No | List all indexed application profiles, global layers, running status & shortcut counts |
+| `keysight_audit_conflicts` | Yes | No | Detect duplicate/conflicting global & per-app bindings, shadowed combos & ergonomic defaults |
+| `keysight_overlay` | No | No | `show`, `hide`, `toggle`, `filter` live HUD overlay for any target app/scope/query, plus `xray` & `strip` |
+| `keysight_custom_shortcuts` | No | Yes | `list`, `upsert`, `delete`, `import`, `export` custom shortcuts in `~/.config/keysight/custom_shortcuts.json` |
+| `keysight_trainer` | No | Yes | Active-recall SM-2 spaced-repetition trainer (`stats`, `next_card`, `submit_answer`, `reset_deck`) |
+| `keysight_keychron` | No | Yes | Keychron Q12 HE / QMK/VIA layer studio (`status`, `list_layers`, `set_layer_binding`, `export_profile`) |
+| `keysight_config` | No | Yes | `get` (secrets redacted) and `set` preferences (`hotkey_toggle_hud`, `theme`, `overlay_opacity`, ...); `agent_*` keys are user-only |
+| `keysight_reload` | No | No | Immediately reload live config parsers, custom shortcuts, Keychron EEPROM & active app UI menus |
+
+Destructive tools carry `destructiveHint: true` and `idempotentHint: false` (they can delete custom shortcuts or SM-2 progress, write keyboard EEPROM or change settings), so MCP clients that auto-approve by annotation still ask before calling them.
 
 - **4 Live Resources (`resources/read`):** `keysight://status`, `keysight://shortcuts`, `keysight://conflicts`, `keysight://config` *(secret tokens automatically redacted)*.
 - **3 Built-In Prompts (`prompts/get`):** `audit-my-shortcuts`, `learn-app-shortcuts`, `design-ergonomic-keymap`.

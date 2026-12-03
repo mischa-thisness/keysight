@@ -28,6 +28,17 @@ class ProtocolTests(IsolatedConfigTestCase):
         self.assertEqual(len(tools), 10)
         self.assertTrue(all("annotations" in t for t in tools))
 
+    def test_tools_that_delete_flash_or_reconfigure_are_marked_destructive(self) -> None:
+        ann = {t["name"]: t["annotations"] for t in self.rpc("tools/list")["result"]["tools"]}
+        for name in ("keysight_custom_shortcuts", "keysight_trainer", "keysight_keychron", "keysight_config"):
+            with self.subTest(tool=name):
+                self.assertIs(ann[name]["destructiveHint"], True)
+                self.assertIs(ann[name]["idempotentHint"], False)
+                self.assertIs(ann[name]["readOnlyHint"], False)
+        for name, a in ann.items():
+            if a["readOnlyHint"]:
+                self.assertIs(a["destructiveHint"], False, name)
+
     def test_every_resource_reads(self) -> None:
         uris = [r["uri"] for r in self.rpc("resources/list")["result"]["resources"]]
         self.assertEqual(len(uris), 4, uris)
