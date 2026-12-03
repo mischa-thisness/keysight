@@ -795,7 +795,13 @@ public sealed class KeySightAgentServer : IDisposable
             var stateIds = new HashSet<string>(_ctrl.State.CustomShortcuts.Select(c => c.Id.ToLowerInvariant()), StringComparer.Ordinal);
             var fileIds = new HashSet<string>(sharedCustom.Select(c => c.Id.ToLowerInvariant()), StringComparer.Ordinal);
             if (!stateIds.SetEquals(fileIds) && (fileReadable || fileMissing))
-                KeySightSharedConfig.SaveCustomShortcuts(_ctrl.State.CustomShortcuts);
+            {
+                // For ids the file already has, its entry is written back, not the state.json copy: the file
+                // may hold an edit another server made while this app was closed.
+                var fileById = new Dictionary<string, ShortcutItem>(StringComparer.OrdinalIgnoreCase);
+                foreach (var sc in sharedCustom) fileById.TryAdd(sc.Id, sc);
+                KeySightSharedConfig.SaveCustomShortcuts(_ctrl.State.CustomShortcuts.Select(c => fileById.TryGetValue(c.Id, out var f) ? f : c).ToList());
+            }
         }
         catch { }
     }

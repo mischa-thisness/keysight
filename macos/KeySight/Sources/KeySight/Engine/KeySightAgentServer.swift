@@ -556,7 +556,11 @@ public final class KeySightAgentServer: @unchecked Sendable {
             let stateIDs = Set(ctrl.state.customShortcuts.map { $0.id.lowercased() })
             let fileIDs = Set(shared.map { $0.id.lowercased() })
             if stateIDs != fileIDs && (fileReadable || fileMissing) {
-                KeySightSharedConfig.saveCustomShortcuts(ctrl.state.customShortcuts)
+                // For ids the file already has, its entry is written back, not the state.json copy: the file
+                // may hold an edit another server made while this app was closed.
+                var fileByID: [String: ShortcutItem] = [:]
+                for sc in shared where fileByID[sc.id.lowercased()] == nil { fileByID[sc.id.lowercased()] = sc }
+                KeySightSharedConfig.saveCustomShortcuts(ctrl.state.customShortcuts.map { fileByID[$0.id.lowercased()] ?? $0 })
             }
         }
     }
