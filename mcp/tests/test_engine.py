@@ -222,6 +222,16 @@ class KeychronGuardrailTests(IsolatedConfigTestCase):
         self.assertTrue(Path(out["export_path"]).exists())
         self.assertTrue(Path(out["export_path"]).resolve().is_relative_to(self.tmpdir.resolve()))
 
+    def test_export_profile_never_contains_macro_text(self) -> None:
+        prof = self.store.load_keychron_profiles()
+        prof["macros"] = ["example-macro-text-1234"]
+        self.store.save_keychron_profiles(prof)
+        ok, out = self.engine.execute_tool("keysight_keychron", {"action": "export_profile"})
+        self.assertTrue(ok)
+        self.assertIs(out["macros_omitted"], True)
+        self.assertNotIn("macros", out["profile"])
+        self.assertNotIn("example-macro-text-1234", Path(out["export_path"]).read_text(encoding="utf-8"))
+
 
 class ConfigGuardrailTests(IsolatedConfigTestCase):
     GUARD_VALUES = {"agent_allow_hardware_flash": True, "agent_mcp_enabled": False, "agent_mcp_port": 20000,

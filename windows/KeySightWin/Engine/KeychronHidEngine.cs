@@ -331,16 +331,35 @@ public sealed class KeychronHidEngine : IDisposable
         return (true, "");
     }
 
+    /// <summary>
+    /// Writes a firmware backup readable only by the current user (macros often hold typed secrets).
+    /// With keychron_backup_macros=false in config.json the macro text is left out; restoring such a
+    /// backup then keeps the macros already on the keyboard.
+    /// </summary>
     public string? SaveBackup(KeychronFirmwareSnapshot snap, string label = "manual")
     {
         try
         {
             Directory.CreateDirectory(BackupsDirectory);
             string path = Path.Combine(BackupsDirectory, $"q12he_{label}_{DateTime.Now:yyyy-MM-dd_HH-mm-ss}.json");
-            SafeFile.WriteAllTextAtomic(path, JsonSerializer.Serialize(snap, new JsonSerializerOptions { WriteIndented = true }));
+            SafeFile.WriteAllTextAtomic(path, SerializeBackup(snap, BackupIncludesMacros()));
+            Services.KeySightSharedConfig.RestrictFileToCurrentUser(path);
             return path;
         }
         catch { return null; }
+    }
+
+    /// <summary>keychron_backup_macros from config.json (default true). Any value but a literal true leaves macros out.</summary>
+    public static bool BackupIncludesMacros() =>
+        Services.KeySightSharedConfig.StrictBool(Services.KeySightSharedConfig.LoadConfig()["keychron_backup_macros"]) == true;
+
+    public static string SerializeBackup(KeychronFirmwareSnapshot snap, bool includeMacros)
+    {
+        var opts = new JsonSerializerOptions { WriteIndented = true };
+        if (includeMacros) return JsonSerializer.Serialize(snap, opts);
+        var node = JsonSerializer.SerializeToNode(snap, opts)!.AsObject();
+        node[nameof(KeychronFirmwareSnapshot.Macros)] = new System.Text.Json.Nodes.JsonArray();
+        return node.ToJsonString(opts);
     }
 
     public List<string> ListBackups()
@@ -584,10 +603,11 @@ public sealed class KeychronHidEngine : IDisposable
             }
         }
 
+        // Macro text often holds typed secrets (passwords, PINs), so the catalog (and every API that
+        // serves or searches it) only says that a macro exists and how long it is, never what it types.
         for (int i = 0; i < snap.Macros.Count; i++)
         {
             if (string.IsNullOrEmpty(snap.Macros[i])) continue;
-            string preview = snap.Macros[i].Length > 80 ? snap.Macros[i][..80] + "…" : snap.Macros[i];
             outList.Add(new ShortcutItem
             {
                 Id = $"kc.live.macro.m{i}",
@@ -595,16 +615,20 @@ public sealed class KeychronHidEngine : IDisposable
                 AppName = snap.ProductName,
                 Category = "Hardware Macros (EEPROM)",
                 Title = $"Firmware Macro M{i}",
-                Description = $"Stored in {snap.ProductName} EEPROM: \"{preview}\"",
+                Description = MacroSummary(snap.ProductName, i, snap.Macros[i]),
                 Tokens = new() { $"M{i}" },
                 Source = ShortcutSource.Keychron,
                 IsGlobal = true,
-                Keywords = new() { "keychron", "macro", $"m{i}", snap.Macros[i].ToLowerInvariant() }
+                Keywords = new() { "keychron", "macro", $"m{i}" }
             });
         }
 
         return outList;
     }
+
+    /// <summary>Catalog text for a firmware macro: its slot and length, never its contents.</summary>
+    public static string MacroSummary(string productName, int index, string macro) =>
+        $"Macro M{index} stored in {productName} EEPROM ({macro.Length} characters; contents hidden).";
 
     private static List<string> DecodeMacroBuffer(byte[] raw, int count)
     {

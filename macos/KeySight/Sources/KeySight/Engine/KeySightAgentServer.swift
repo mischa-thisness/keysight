@@ -1744,8 +1744,13 @@ public final class KeySightAgentServer: @unchecked Sendable {
             try? FileManager.default.createDirectory(at: KeySightSharedConfig.keychronBackupsDir, withIntermediateDirectories: true)
             let df = DateFormatter(); df.dateFormat = "yyyy-MM-dd_HH-mm-ss"
             let outURL = KeySightSharedConfig.keychronBackupsDir.appendingPathComponent("keychron_profile_\(df.string(from: Date())).json")
-            KeySightSharedConfig.saveJSONObject(profile, to: outURL)
-            return (true, ["ok": true, "source": liveSnap != nil ? "live_eeprom" : "saved_profile", "export_path": outURL.path, "profile": profile])
+            // Macro text (often typed secrets) never leaves through the agent API: the export keeps the layers,
+            // encoders and macro count only. Full backups stay in Keychron Studio.
+            var exported = profile
+            exported.removeValue(forKey: "macros")
+            KeySightSharedConfig.saveJSONObject(exported, to: outURL)
+            return (true, ["ok": true, "source": liveSnap != nil ? "live_eeprom" : "saved_profile", "export_path": outURL.path,
+                           "macros_omitted": true, "profile": exported])
 
         default:
             return (false, ["ok": false, "error": "invalid_action", "action": action])

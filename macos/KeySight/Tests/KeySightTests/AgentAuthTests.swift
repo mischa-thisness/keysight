@@ -144,6 +144,21 @@ final class SharedConfigTests: IsolatedConfigTestCase {
         XCTAssertEqual(KeySightSharedConfig.redactConfig(["agent_remote_token": ""])["agent_remote_token"] as? String, "")
     }
 
+    func testBackupMacrosSettingIsOnOnlyForLiteralTrue() {
+        XCTAssertTrue(KeychronHIDEngine.backupIncludesMacros())
+        configFolder.write("config.json", "{\"keychron_backup_macros\": \"true\"}")
+        XCTAssertFalse(KeychronHIDEngine.backupIncludesMacros())
+        configFolder.write("config.json", "{\"keychron_backup_macros\": false}")
+        XCTAssertFalse(KeychronHIDEngine.backupIncludesMacros())
+    }
+
+    func testMacroSummaryNeverContainsTheMacroText() {
+        let text = KeychronHIDEngine.macroSummary(productName: "Keychron Q12 HE", index: 3, macro: "example-macro-text-1234")
+        XCTAssertFalse(text.contains("example-macro-text-1234"))
+        XCTAssertTrue(text.contains("M3"))
+        XCTAssertTrue(text.contains("23 characters"))
+    }
+
     func testFixedConfigIsUsedAgainAndErrorKeyIsNeverWritten() {
         configFolder.write("config.json", "{ not json")
         XCTAssertFalse(KeySightSharedConfig.isMcpEnabled(cfg: KeySightSharedConfig.loadConfig()))

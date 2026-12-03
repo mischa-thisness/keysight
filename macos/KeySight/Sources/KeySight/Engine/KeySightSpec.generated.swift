@@ -608,6 +608,11 @@ enum KeySightSpecJSON {
       "default": 5,
       "description": "Live uses after which a shortcut counts as mastered."
     },
+    "keychron_backup_macros": {
+      "type": "boolean",
+      "default": true,
+      "description": "Keep keyboard macro text in the desktop apps' Keychron firmware backups (owner-only files). Set false to leave macros out; restoring such a backup keeps the macros already on the keyboard."
+    },
     "agent_mcp_enabled": {
       "type": "boolean",
       "default": true,

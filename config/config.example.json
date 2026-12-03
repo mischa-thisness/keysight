@@ -19,6 +19,7 @@
   "hide_mastered_in_hud": false,
   "only_essentials_in_peek": false,
   "auto_master_after_uses": 5,
+  "keychron_backup_macros": true,
   "agent_mcp_enabled": true,
   "agent_mcp_port": 18430,
   "agent_allow_remote": false,

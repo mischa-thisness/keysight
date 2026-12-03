@@ -1500,8 +1500,11 @@ class KeySightMcpEngine:
                 self.store.keychron_backups_dir.mkdir(parents=True, exist_ok=True)
                 stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d_%H-%M-%S")
                 export_path = self.store.keychron_backups_dir / f"keychron_profile_{stamp}.json"
-                self.store._write_json(export_path, prof)
-                return True, {"ok": True, "source": "saved_profile", "export_path": str(export_path), "profile": prof}
+                # Macro text (often typed secrets) never leaves through the agent API: the export keeps the
+                # layers, encoders and macro count only. Full backups stay in Keychron Studio.
+                exported = {k: v for k, v in prof.items() if k.lower() != "macros"}
+                self.store._write_json(export_path, exported)
+                return True, {"ok": True, "source": "saved_profile", "export_path": str(export_path), "macros_omitted": True, "profile": exported}
 
             return False, {"ok": False, "error": "invalid_action", "action": action}
 

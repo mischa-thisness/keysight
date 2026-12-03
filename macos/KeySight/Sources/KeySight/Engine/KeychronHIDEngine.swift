@@ -394,20 +394,35 @@ public final class KeychronHIDEngine: @unchecked Sendable {
             .appendingPathComponent("Library/Application Support/KeySight/keychron-backups")
     }
 
+    /// Writes a firmware backup readable only by the user (folder 0700, file 0600), because macros often hold
+    /// typed secrets. With `keychron_backup_macros: false` in config.json the macro text is left out; restoring
+    /// such a backup then keeps the macros already on the keyboard.
     @discardableResult
     public func saveBackup(_ snapshot: KeychronFirmwareSnapshot, label: String = "manual") -> URL? {
-        try? FileManager.default.createDirectory(at: backupsDirectory, withIntermediateDirectories: true)
+        let fm = FileManager.default
+        try? fm.createDirectory(at: backupsDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: backupsDirectory.path)
         let fmt = DateFormatter()
         fmt.dateFormat = "yyyy-MM-dd_HH-mm-ss"
         let url = backupsDirectory.appendingPathComponent("q12he_\(label)_\(fmt.string(from: Date())).json")
+        var toSave = snapshot
+        if !Self.backupIncludesMacros() { toSave.macros = [] }
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         enc.dateEncodingStrategy = .iso8601
-        if let data = try? enc.encode(snapshot) {
-            try? data.write(to: url, options: .atomic)
-            return url
+        guard let data = try? enc.encode(toSave) else { return nil }
+        do {
+            try data.write(to: url, options: .atomic)
+        } catch {
+            return nil
         }
-        return nil
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        return url
+    }
+
+    /// `keychron_backup_macros` from config.json (default true). Any value but a literal true leaves macros out.
+    public static func backupIncludesMacros() -> Bool {
+        KeySightSharedConfig.strictBool(KeySightSharedConfig.loadConfig()["keychron_backup_macros"]) == true
     }
 
     public func restoreBackup(from url: URL, completion: @escaping (Result<KeychronFirmwareSnapshot, Error>) -> Void) {
@@ -614,7 +629,8 @@ public final class KeychronHIDEngine: @unchecked Sendable {
             }
         }
 
-        // 3. Active Macros (M0..M15)
+        // 3. Active Macros (M0..M15). Macro text often holds typed secrets (passwords, PINs), so the catalog (and
+        // every API that serves or searches it) only says that a macro exists and how long it is.
         for (idx, text) in snap.macros.enumerated() where !text.isEmpty {
             out.append(ShortcutItem(
                 id: "kc.live.macro.m\(idx)",
@@ -622,11 +638,11 @@ public final class KeychronHIDEngine: @unchecked Sendable {
                 appName: snap.productName,
                 category: "Hardware Macros (EEPROM)",
                 title: "Firmware Macro M\(idx)",
-                description: "Stored in \(snap.productName) EEPROM: “\(text.prefix(80))”",
+                description: Self.macroSummary(productName: snap.productName, index: idx, macro: text),
                 tokens: ["M\(idx)"],
                 source: .keychron,
                 isGlobal: true,
-                keywords: ["keychron", "macro", "m\(idx)", text.lowercased()]
+                keywords: ["keychron", "macro", "m\(idx)"]
             ))
         }
 
@@ -744,6 +760,11 @@ public final class KeychronHIDEngine: @unchecked Sendable {
         }
         IOHIDManagerClose(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
         return nil
+    }
+
+    /// Catalog text for a firmware macro: its slot and length, never its contents.
+    public static func macroSummary(productName: String, index: Int, macro: String) -> String {
+        "Macro M\(index) stored in \(productName) EEPROM (\(macro.count) characters; contents hidden)."
     }
 
     private func decodeMacroBuffer(_ raw: [UInt8], count: Int) -> [String] {

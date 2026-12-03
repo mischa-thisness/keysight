@@ -2519,13 +2519,16 @@ public sealed class KeySightAgentServer : IDisposable
                 Directory.CreateDirectory(KeySightSharedConfig.KeychronBackupsDir);
                 string fileName = $"keychron_profile_{DateTime.UtcNow:yyyy-MM-dd_HH-mm-ss}.json";
                 string exportPath = Path.Combine(KeySightSharedConfig.KeychronBackupsDir, fileName);
-                object exportObj = liveSnap != null ? liveSnap : profile;
-                SafeFile.WriteAllTextAtomic(exportPath, JsonSerializer.Serialize(exportObj, PrettyJson) + Environment.NewLine, new UTF8Encoding(false));
+                // Macro text (often typed secrets) never leaves through the agent API: the export keeps the
+                // layers, encoders and macro count only. Full backups stay in Keychron Studio.
+                var exportObj = WithoutMacroText(liveSnap != null ? liveSnap : profile);
+                SafeFile.WriteAllTextAtomic(exportPath, exportObj.ToJsonString(PrettyJson) + Environment.NewLine, new UTF8Encoding(false));
                 return (true, new
                 {
                     ok = true,
                     source = liveSnap != null ? "live_eeprom" : "saved_profile",
                     export_path = exportPath,
+                    macros_omitted = true,
                     profile = exportObj
                 });
             }
@@ -2533,6 +2536,15 @@ public sealed class KeySightAgentServer : IDisposable
             default:
                 return (false, new { ok = false, error = "invalid_action", action, supported = new[] { "status", "list_layers", "set_layer_binding", "export_profile" } });
         }
+    }
+
+    /// <summary>A JSON copy of a firmware snapshot or saved profile with every "macros" property removed.</summary>
+    internal static JsonObject WithoutMacroText(object profile)
+    {
+        var node = profile is JsonObject jo ? (JsonObject)jo.DeepClone() : JsonSerializer.SerializeToNode(profile, PrettyJson)!.AsObject();
+        foreach (var key in node.Select(kv => kv.Key).Where(k => k.Equals("macros", StringComparison.OrdinalIgnoreCase)).ToList())
+            node.Remove(key);
+        return node;
     }
 
     /// <summary>
