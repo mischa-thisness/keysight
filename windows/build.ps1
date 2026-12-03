@@ -22,8 +22,21 @@ Write-Host "==> Publishing KeySightWin to $stageDir ..."
     -o $stageDir
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
 
+. (Join-Path $PSScriptRoot 'install-helpers.ps1')
+$publishedExe = Join-Path $publishDir 'KeySightWin.exe'
+
+# A running KeySightWin.exe cannot be overwritten. Without -RestartTray, stop here with a clear message instead of
+# failing half-way through the copy (the new build stays in publish_stage until the next run).
+if (-not $RestartTray) {
+    $runningFromPublish = Get-Process KeySightWin -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -and (Test-SameDir $_.Path $publishedExe) }
+    if ($runningFromPublish) {
+        throw "KeySightWin is running from $publishDir (pid $(@($runningFromPublish.Id) -join ', ')). Quit it from the tray menu, or re-run with -RestartTray to stop and restart it."
+    }
+}
+
+$task = $null
 if ($RestartTray) {
-    . (Join-Path $PSScriptRoot 'install-helpers.ps1')
     $task = Get-KeySightTask
     $taskExe = Get-KeySightTaskExe $task
     if ($taskExe -and -not (Test-SameDir $taskExe (Join-Path $publishDir 'KeySightWin.exe'))) {
@@ -32,21 +45,37 @@ if ($RestartTray) {
     elseif ($task -and $task.Principal.RunLevel -eq 'Highest') {
         Write-Warning "\KeySightWin-Tray runs elevated from the repository's publish folder, which any program running as you can modify. Re-install with .\windows\install.ps1 -Elevated from an elevated PowerShell."
     }
-    Write-Host "==> Stopping \KeySightWin-Tray ..."
-    schtasks /End /TN "\KeySightWin-Tray" 2>$null | Out-Null
+    # The ScheduledTasks cmdlets instead of schtasks.exe: a native command writing to stderr under
+    # $ErrorActionPreference = 'Stop' aborts Windows PowerShell 5.1 when the task does not exist.
+    if ($task) {
+        Write-Host "==> Stopping \KeySightWin-Tray ..."
+        $task | Stop-ScheduledTask -ErrorAction SilentlyContinue
+    }
     Get-Process KeySightWin -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 400
 }
 
 New-Item -ItemType Directory -Force -Path $publishDir | Out-Null
-Copy-Item -Path (Join-Path $stageDir '*') -Destination $publishDir -Recurse -Force
+try {
+    Copy-Item -Path (Join-Path $stageDir '*') -Destination $publishDir -Recurse -Force
+}
+catch {
+    throw "Could not copy the new build into $publishDir ($($_.Exception.Message)). Is KeySightWin.exe still running from there? It is kept in $stageDir."
+}
 Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
 
 Write-Host "==> Published: $(Join-Path $publishDir 'KeySightWin.exe')"
 
 if ($RestartTray) {
-    Write-Host "==> Restarting \KeySightWin-Tray ..."
-    schtasks /Run /TN "\KeySightWin-Tray" | Out-Null
+    if ($task) {
+        Write-Host "==> Restarting \KeySightWin-Tray ..."
+        $task | Start-ScheduledTask -ErrorAction SilentlyContinue
+    }
+    else {
+        # No logon task (windows/install.ps1 registers one): start this build in the tray instead.
+        Write-Host "==> No \KeySightWin-Tray task; starting $publishedExe --tray ..."
+        Start-Process -FilePath $publishedExe -ArgumentList '--tray'
+    }
     Start-Sleep -Milliseconds 900
     Get-Process KeySightWin -ErrorAction SilentlyContinue | Select-Object Name, Id, Path
 }
