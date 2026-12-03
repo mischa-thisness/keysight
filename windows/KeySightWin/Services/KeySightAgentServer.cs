@@ -1816,6 +1816,18 @@ public sealed class KeySightAgentServer : IDisposable
         : CuratedIds.Value.Contains(s.Id) ? ProvenanceCurated
         : ProvenanceThirdParty;
 
+    /// <summary>Each curated shortcut's own description: live parsers may replace it with text built from other apps' config files.</summary>
+    private static readonly Lazy<Dictionary<string, string>> CuratedDescriptions = new(() =>
+    {
+        var d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var s in CuratedCatalog.AllShortcuts) d.TryAdd(s.Id, s.Description ?? "");
+        return d;
+    });
+
+    /// <summary>True when the description is the curated catalog's own text (not a live-config override).</summary>
+    private static bool HasCuratedDescription(ShortcutItem s) =>
+        CuratedDescriptions.Value.TryGetValue(s.Id, out var curated) && string.Equals(curated, s.Description ?? "", StringComparison.Ordinal);
+
     /// <summary>
     /// Control, format (zero-width, bidi, tag) and line/paragraph-separator characters become spaces, runs of
     /// whitespace collapse to one space, and the result is cut to maxLen code points (ending in an ellipsis).
@@ -1838,10 +1850,12 @@ public sealed class KeySightAgentServer : IDisposable
         return string.Concat(runes.Take(Math.Max(0, maxLen - 1))).TrimEnd() + "…";
     }
 
-    private static object SerializeShortcut(ShortcutItem s)
+    internal static object SerializeShortcut(ShortcutItem s)
     {
         string provenance = Provenance(s);
         bool foreign = provenance != ProvenanceCurated;
+        // A curated shortcut can still carry a description that a live parser built from another app's config file.
+        bool foreignDescription = foreign || !HasCuratedDescription(s);
         return new
         {
             id = s.Id,
@@ -1849,7 +1863,7 @@ public sealed class KeySightAgentServer : IDisposable
             app_name = foreign ? UntrustedText(s.AppName, UntrustedNameMax) : s.AppName,
             category = foreign ? UntrustedText(s.Category, UntrustedNameMax) : s.Category,
             title = foreign ? UntrustedText(s.Title, UntrustedTitleMax) : s.Title,
-            description = foreign ? UntrustedText(s.Description, UntrustedTextMax) : s.Description,
+            description = foreignDescription ? UntrustedText(s.Description, UntrustedTextMax) : s.Description,
             tokens = s.Tokens,
             key_string = s.KeyString,
             source = s.Source.ToString(),
@@ -1916,11 +1930,12 @@ public sealed class KeySightAgentServer : IDisposable
             if (coveredIds.Contains(kv.Key)) continue;
             if (runningOnly) continue;
             var first = kv.Value[0];
+            string appName = UntrustedText(first.AppName, UntrustedNameMax); // custom or live-synced: not curated text
             apps.Add(new
             {
                 id = kv.Key,
-                display_name = first.AppName,
-                short_name = first.AppName,
+                display_name = appName,
+                short_name = appName,
                 is_global_layer = kv.Value.All(x => x.IsGlobal),
                 running = false,
                 shortcut_count = kv.Value.Count,

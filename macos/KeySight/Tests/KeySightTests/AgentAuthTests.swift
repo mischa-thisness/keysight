@@ -290,4 +290,12 @@ final class AgentUntrustedTextTests: IsolatedConfigTestCase {
                                 category: "Menu", title: "T", description: "", tokens: [], source: .liveMenu)
         XCTAssertEqual(KeySightAgentServer.provenance(menu), KeySightAgentServer.provenanceThirdParty)
     }
+
+    func testLiveDescriptionOverrideOfCuratedItemIsNotCuratedText() throws {
+        var item = try XCTUnwrap(CuratedCatalog.allShortcuts.first { $0.source == .curated })
+        XCTAssertTrue(KeySightAgentServer.hasCuratedDescription(item))
+        // Live parsers replace some curated descriptions with text built from other apps' config files.
+        item.description = raw
+        XCTAssertFalse(KeySightAgentServer.hasCuratedDescription(item))
+    }
 }

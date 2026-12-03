@@ -1256,6 +1256,15 @@ public final class KeySightAgentServer: @unchecked Sendable {
         return curatedIDs.contains(s.id.lowercased()) ? provenanceCurated : provenanceThirdParty
     }
 
+    /// Each curated shortcut's own description: live parsers may replace it with text built from other apps' config files.
+    private static let curatedDescriptions: [String: String] = Dictionary(
+        CuratedCatalog.allShortcuts.map { ($0.id.lowercased(), $0.description) }, uniquingKeysWith: { first, _ in first })
+
+    /// True when the description is the curated catalog's own text (not a live-config override).
+    static func hasCuratedDescription(_ s: ShortcutItem) -> Bool {
+        curatedDescriptions[s.id.lowercased()] == s.description
+    }
+
     /// Control, format (zero-width, bidi, tag) and line/paragraph-separator characters become spaces, runs of
     /// whitespace collapse to one space, and the result is cut to `maxLen` code points (ending in an ellipsis).
     public static func untrustedText(_ value: String?, maxLen: Int) -> String {
@@ -1286,13 +1295,15 @@ public final class KeySightAgentServer: @unchecked Sendable {
     private func serializeShortcut(_ s: ShortcutItem) -> [String: Any] {
         let prov = Self.provenance(s)
         let foreign = prov != Self.provenanceCurated
+        // A curated shortcut can still carry a description that a live parser built from another app's config file.
+        let foreignDescription = foreign || !Self.hasCuratedDescription(s)
         var d: [String: Any] = [
             "id": s.id,
             "app_id": s.appID,
             "app_name": foreign ? Self.untrustedText(s.appName, maxLen: Self.untrustedNameMax) : s.appName,
             "category": foreign ? Self.untrustedText(s.category, maxLen: Self.untrustedNameMax) : s.category,
             "title": foreign ? Self.untrustedText(s.title, maxLen: Self.untrustedTitleMax) : s.title,
-            "description": foreign ? Self.untrustedText(s.description, maxLen: Self.untrustedTextMax) : s.description,
+            "description": foreignDescription ? Self.untrustedText(s.description, maxLen: Self.untrustedTextMax) : s.description,
             "tokens": s.tokens,
             "key_string": s.keyString,
             "source": s.source.rawValue,
@@ -1410,10 +1421,11 @@ public final class KeySightAgentServer: @unchecked Sendable {
         }
         for (aid, lst) in byApp where !covered.contains(aid) && !runningOnly {
             let first = lst[0]
+            let appName = Self.untrustedText(first.appName, maxLen: Self.untrustedNameMax) // custom or live-synced: not curated text
             apps.append([
                 "id": aid,
-                "display_name": first.appName,
-                "short_name": first.appName,
+                "display_name": appName,
+                "short_name": appName,
                 "is_global_layer": lst.allSatisfy(\.isGlobal),
                 "running": false,
                 "shortcut_count": lst.count,

@@ -35,4 +35,19 @@ public class AgentUntrustedTextTests
         Assert.Equal(KeySightAgentServer.ProvenanceThirdParty,
             KeySightAgentServer.Provenance(new ShortcutItem { Id = "menu.notepad.123", Source = ShortcutSource.LiveMenu }));
     }
+
+    [Fact]
+    public void SerializeShortcut_SanitizesLiveDescriptionOverrideOfCuratedItem()
+    {
+        var curated = CuratedCatalog.AllShortcuts.First(s => s.Source == ShortcutSource.Curated);
+        var untouched = System.Text.Json.JsonSerializer.SerializeToNode(KeySightAgentServer.SerializeShortcut(curated.Clone()))!;
+        Assert.Equal(curated.Description, untouched["description"]!.GetValue<string>());
+
+        // Live parsers replace some curated descriptions with text built from other apps' config files.
+        var overridden = curated.Clone();
+        overridden.Description = Raw;
+        var node = System.Text.Json.JsonSerializer.SerializeToNode(KeySightAgentServer.SerializeShortcut(overridden))!;
+        Assert.Equal(Clean, node["description"]!.GetValue<string>());
+        Assert.Equal(KeySightAgentServer.ProvenanceCurated, node["provenance"]!.GetValue<string>());
+    }
 }
