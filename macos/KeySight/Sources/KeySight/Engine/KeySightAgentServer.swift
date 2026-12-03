@@ -1964,8 +1964,8 @@ public final class KeySightAgentServer: @unchecked Sendable {
             let outURL = KeySightSharedConfig.keychronBackupsDir.appendingPathComponent("keychron_profile_\(df.string(from: Date())).json")
             // Macro text (often typed secrets) never leaves through the agent API: the export keeps the layers,
             // encoders and macro count only. Full backups stay in Keychron Studio.
-            var exported = profile
-            exported.removeValue(forKey: "macros")
+            // (Any spelling of the key, as in the Python and C# servers: keychron_profiles.json is shared.)
+            let exported = profile.filter { $0.key.lowercased() != "macros" }
             KeySightSharedConfig.saveJSONObject(exported, to: outURL)
             return (true, ["ok": true, "source": liveSnap != nil ? "live_eeprom" : "saved_profile", "export_path": outURL.path,
                            "macros_omitted": true, "profile": exported])

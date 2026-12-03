@@ -97,7 +97,8 @@ func resolveAgentClientToken() -> String {
         return t
     }
     if let existing = readToken() { return existing }
-    try? FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
+    try? FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true,
+                                             attributes: [.posixPermissions: NSNumber(value: 0o700)])
     let fd = Darwin.open(tokenPath, O_WRONLY | O_CREAT | O_EXCL, 0o600)
     guard fd >= 0 else { return readToken() ?? "" }
     var rng = SystemRandomNumberGenerator()
