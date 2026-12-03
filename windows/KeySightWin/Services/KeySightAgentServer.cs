@@ -2821,8 +2821,14 @@ public sealed class KeySightAgentServer : IDisposable
 
             case "set_layer_binding":
             {
+                // Default layer: this host's base layer (L2 Win Base here, L0 Mac Base on macOS), as spec/ says.
                 int layer = Math.Clamp(GetInt(args, "layer") ?? 2, 0, 7);
-                string? encDir = GetString(args, "encoder_direction")?.ToLowerInvariant();
+                // encoder_direction is "cw", "ccw" or absent; anything else (a typo, a number) is refused
+                // before anything is written instead of silently binding the ccw slot.
+                string? encDir = GetString(args, "encoder_direction")?.Trim().ToLowerInvariant();
+                if (args["encoder_direction"] != null && encDir is not ("" or "cw" or "ccw"))
+                    return (false, new { ok = false, error = "invalid_encoder_direction", hint = "encoder_direction must be 'cw' or 'ccw'; omit it to bind a key (row/col or key)." });
+                if (encDir == "") encDir = null;
                 string? rawKeycode = GetString(args, "keycode") ?? args["keycode"]?.ToString();
                 if (string.IsNullOrWhiteSpace(rawKeycode))
                     return (false, new { ok = false, error = "missing_keycode", hint = "Provide hex QMK keycode (e.g. '0x0D38') or chord string (e.g. 'Ctrl+Alt+Win+/')." });

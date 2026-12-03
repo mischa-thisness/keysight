@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using KeySightWin.Services;
 using Xunit;
@@ -448,5 +449,20 @@ public class AgentRoutingTests
         // Disk and permission errors are the server's: 500.
         Assert.False(KeySightAgentServer.IsArgumentError(new System.IO.IOException("disk full")));
         Assert.False(KeySightAgentServer.IsArgumentError(new UnauthorizedAccessException()));
+    }
+
+    [Theory]
+    [InlineData("\"up\"")]
+    [InlineData("1")]
+    [InlineData("true")]
+    public async Task Keychron_InvalidEncoderDirection_IsRefusedBeforeWriting(string dirJson)
+    {
+        using var cfg = new TempConfigDir();
+        using var srv = new KeySightAgentServer(null, null, 18999);
+        var args = JsonNode.Parse($"{{\"action\":\"set_layer_binding\",\"layer\":0,\"keycode\":\"0x0004\",\"encoder_direction\":{dirJson}}}")!.AsObject();
+        var (ok, payload) = await srv.ExecuteToolAsync("keysight_keychron", args);
+        Assert.False(ok);
+        Assert.Equal("invalid_encoder_direction", JsonSerializer.SerializeToNode(payload)!["error"]!.GetValue<string>());
+        Assert.False(File.Exists(KeySightSharedConfig.KeychronProfilesPath));
     }
 }

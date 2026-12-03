@@ -1758,8 +1758,15 @@ class KeySightMcpEngine:
                 return True, {"ok": True, "connected": False, "layers": layers_out}
 
             if action == "set_layer_binding":
-                layer = max(0, min(7, int(args.get("layer", 2))))
-                enc_dir = str(args.get("encoder_direction", "") or "").lower()
+                # Default layer: the host's base layer (L0 Mac Base on macOS, L2 Win Base elsewhere), as spec/ says.
+                layer = max(0, min(7, int(args.get("layer", 0 if sys.platform == "darwin" else 2))))
+                # encoder_direction is "cw", "ccw" or absent; anything else is refused before anything is written
+                # (the native servers did the same; it used to fall through to a key binding here).
+                raw_dir = args.get("encoder_direction")
+                enc_dir = raw_dir.strip().lower() if isinstance(raw_dir, str) else ("" if raw_dir is None else None)
+                if enc_dir not in ("", "cw", "ccw"):
+                    return False, {"ok": False, "error": "invalid_encoder_direction",
+                                   "hint": "encoder_direction must be 'cw' or 'ccw'; omit it to bind a key (row/col or key)."}
                 raw_kc = args.get("keycode")
                 code = encode_qmk_keycode(raw_kc)
                 if code is None:

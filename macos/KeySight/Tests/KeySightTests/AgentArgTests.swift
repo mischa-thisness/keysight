@@ -33,4 +33,16 @@ final class AgentArgTests: XCTestCase {
         XCTAssertEqual(q["keys"], "ctrl+shift+p")
         XCTAssertEqual(q["x"], "a b")
     }
+
+    func testLiveSnapshotExportCarriesLayersAndCanDropMacros() {
+        let snap = KeychronFirmwareSnapshot(
+            productName: "Keychron Q12 HE", vendorID: 0x3434, productID: 0x0BC0, viaProtocolVersion: 12,
+            layerCount: 1, macroCount: 1, macroBufferSize: 16, layers: [[[0x0004, 0x0005]]],
+            encodersCW: [0x00A9], encodersCCW: [0x00AA], macros: ["placeholder"], syncedAt: Date())
+        guard let obj = KeySightAgentServer.snapshotJSONObject(snap) else { return XCTFail("snapshot did not encode") }
+        XCTAssertEqual(obj["productName"] as? String, "Keychron Q12 HE")
+        XCTAssertNotNil(obj["layers"])
+        XCTAssertNotNil(obj["macros"])
+        XCTAssertNil(obj.filter { $0.key.lowercased() != "macros" }["macros"])
+    }
 }

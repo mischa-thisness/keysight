@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import sys
 import unittest
 from pathlib import Path
 
@@ -261,6 +262,28 @@ class KeychronGuardrailTests(IsolatedConfigTestCase):
             self.bind(4, "F14", code)
         saved = self.store.load_keychron_profiles()["layers"][4]["bindings"].get("r0c2")
         self.assertEqual(saved, f"0x{ks.encode_qmk_keycode('Ctrl+Alt+K'):04X}")
+
+    def test_invalid_encoder_direction_is_refused_and_nothing_saved(self) -> None:
+        self.assertFalse(self.store.keychron_profiles_path.exists())
+        for bad in ("up", "CW2", 1, True, ["cw"]):
+            with self.subTest(encoder_direction=bad):
+                ok, out = self.engine.execute_tool("keysight_keychron", {
+                    "action": "set_layer_binding", "layer": 1, "keycode": "0x0004", "encoder_direction": bad})
+                self.assertFalse(ok)
+                self.assertEqual(out.get("error"), "invalid_encoder_direction")
+        self.assertFalse(self.store.keychron_profiles_path.exists())
+
+    def test_encoder_direction_cw_and_ccw_bind_the_encoder(self) -> None:
+        for d in ("cw", " CCW "):
+            ok, out = self.engine.execute_tool("keysight_keychron", {
+                "action": "set_layer_binding", "layer": 1, "keycode": "0x0004", "encoder_direction": d})
+            self.assertTrue(ok)
+            self.assertEqual(out["slot"], f"encoder_{d.strip().lower()}")
+
+    def test_default_layer_is_the_host_base_layer(self) -> None:
+        ok, out = self.engine.execute_tool("keysight_keychron", {"action": "set_layer_binding", "key": "F13", "keycode": "0x0D38"})
+        self.assertTrue(ok)
+        self.assertEqual(out["layer"], 0 if sys.platform == "darwin" else 2)
 
     def test_export_profile_writes_file(self) -> None:
         ok, out = self.engine.execute_tool("keysight_keychron", {"action": "export_profile"})

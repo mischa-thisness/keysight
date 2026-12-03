@@ -2006,8 +2006,18 @@ public final class KeySightAgentServer: @unchecked Sendable {
             return (true, ["ok": true, "connected": liveSnap != nil, "layers": layersOut])
 
         case "set_layer_binding":
+            // Default layer: this host's base layer (L0 Mac Base here, L2 Win Base on Windows), as spec/ says.
             let layer = max(0, min(7, Self.intArg(args, "layer") ?? 0))
-            let encDir = (args["encoder_direction"] as? String)?.lowercased()
+            // encoder_direction is "cw", "ccw" or absent; anything else is refused before anything is written.
+            var encDir: String? = nil
+            if let rawDir = args["encoder_direction"], !(rawDir is NSNull) {
+                let d = (rawDir as? String)?.trimmingCharacters(in: .whitespaces).lowercased() ?? "?"
+                guard d.isEmpty || d == "cw" || d == "ccw" else {
+                    return (false, ["ok": false, "error": "invalid_encoder_direction",
+                                    "hint": "encoder_direction must be 'cw' or 'ccw'; omit it to bind a key (row/col or key)."])
+                }
+                encDir = d.isEmpty ? nil : d
+            }
             let rawKc = (args["keycode"] as? String) ?? (Self.intArg(args, "keycode").map { String($0) } ?? "")
             guard !rawKc.isEmpty else { return (false, ["ok": false, "error": "missing_keycode"]) }
 
@@ -2128,11 +2138,14 @@ public final class KeySightAgentServer: @unchecked Sendable {
             // Macro text (often typed secrets) never leaves through the agent API: the export keeps the layers,
             // encoders and macro count only. Full backups stay in Keychron Studio.
             // (Any spelling of the key, as in the Python and C# servers: keychron_profiles.json is shared.)
-            let exported = profile.filter { $0.key.lowercased() != "macros" }
+            // Like Windows: a connected keyboard exports its live firmware snapshot, otherwise the saved profile.
+            let liveObj = liveSnap.flatMap { Self.snapshotJSONObject($0) }
+            let source = liveObj != nil ? "live_eeprom" : "saved_profile"
+            let exported = (liveObj ?? profile).filter { $0.key.lowercased() != "macros" }
             guard KeySightSharedConfig.saveJSONObject(exported, to: outURL) else {
                 return (false, ["ok": false, "error": "export_write_failed", "hint": "The export file could not be written to keychron-backups."])
             }
-            return (true, ["ok": true, "source": liveSnap != nil ? "live_eeprom" : "saved_profile", "export_path": outURL.path,
+            return (true, ["ok": true, "source": source, "export_path": outURL.path,
                            "macros_omitted": true, "profile": exported])
 
         default:
@@ -2472,6 +2485,14 @@ public final class KeySightAgentServer: @unchecked Sendable {
         if let arr = val as? [String] { return arr.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } }
         if let s = val as? String { return parseChordString(s) }
         return []
+    }
+
+    /// A firmware snapshot as a JSON object (camelCase keys, ISO-8601 sync time), for export_profile.
+    static func snapshotJSONObject(_ snap: KeychronFirmwareSnapshot) -> [String: Any]? {
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        guard let data = try? enc.encode(snap) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
 
     private static func parseHexKeycode(_ raw: String) -> UInt16? {

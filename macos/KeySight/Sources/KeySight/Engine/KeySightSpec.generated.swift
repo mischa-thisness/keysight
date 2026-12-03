@@ -332,7 +332,8 @@ enum KeySightSpecJSON {
           "layer": {
             "type": "integer",
             "minimum": 0,
-            "maximum": 7
+            "maximum": 7,
+            "description": "Layer for set_layer_binding. Defaults to the host's base layer: 0 (Mac Base) on macOS, 2 (Win Base) on Windows and other systems."
           },
           "row": {
             "type": "integer",
@@ -352,6 +353,7 @@ enum KeySightSpecJSON {
           },
           "encoder_direction": {
             "type": "string",
+            "description": "Bind the rotary encoder instead of a key. Any value other than cw or ccw is refused.",
             "enum": [
               "cw",
               "ccw"

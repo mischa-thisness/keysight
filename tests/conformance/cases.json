@@ -127,6 +127,22 @@
         "result.structuredContent.applied": {"$has_keys": "config.writableKeys"},
         "result.structuredContent.rejected": []
       }
+    },
+    {
+      "name": "keysight_keychron refuses an invalid encoder_direction before writing",
+      "request": {"method": "tools/call", "params": {"name": "keysight_keychron", "arguments": {"action": "set_layer_binding", "layer": 0, "keycode": "0x0004", "encoder_direction": "up"}}},
+      "expect": {
+        "result.isError": true,
+        "result.structuredContent.error": "invalid_encoder_direction"
+      }
+    },
+    {
+      "name": "keysight_keychron refuses a non-string encoder_direction",
+      "request": {"method": "tools/call", "params": {"name": "keysight_keychron", "arguments": {"action": "set_layer_binding", "layer": 0, "keycode": "0x0004", "encoder_direction": 1}}},
+      "expect": {
+        "result.isError": true,
+        "result.structuredContent.error": "invalid_encoder_direction"
+      }
     }
   ]
 }
