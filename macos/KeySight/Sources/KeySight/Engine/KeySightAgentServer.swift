@@ -2152,7 +2152,7 @@ public final class KeySightAgentServer: @unchecked Sendable {
 
         case "export_profile":
             KeySightSharedConfig.ensurePrivateDirectory(KeySightSharedConfig.keychronBackupsDir)
-            let df = DateFormatter(); df.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+            let df = DateFormatter(); df.locale = Locale(identifier: "en_US_POSIX"); df.dateFormat = "yyyy-MM-dd_HH-mm-ss"
             let outURL = KeySightSharedConfig.keychronBackupsDir.appendingPathComponent("keychron_profile_\(df.string(from: Date())).json")
             // Macro text (often typed secrets) never leaves through the agent API: the export keeps the layers,
             // encoders and macro count only. Full backups stay in Keychron Studio.

@@ -1977,7 +1977,8 @@ class KeySightMcpEngine:
 
             if action == "export_profile":
                 ensure_private_dir(self.store.keychron_backups_dir)
-                stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d_%H-%M-%S")
+                # Local time, like the desktop apps' Studio backups in the same folder, so it lists by time.
+                stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
                 export_path = self.store.keychron_backups_dir / f"keychron_profile_{stamp}.json"
                 # Macro text (often typed secrets) never leaves through the agent API: the export keeps the
                 # layers, encoders and macro count only. Full backups stay in Keychron Studio.

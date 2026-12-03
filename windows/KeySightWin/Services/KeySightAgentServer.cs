@@ -2983,7 +2983,8 @@ public sealed class KeySightAgentServer : IDisposable
             case "export_profile":
             {
                 Directory.CreateDirectory(KeySightSharedConfig.KeychronBackupsDir);
-                string fileName = $"keychron_profile_{DateTime.UtcNow:yyyy-MM-dd_HH-mm-ss}.json";
+                // Local time, like Studio backups in the same folder, so the folder lists by when files were made.
+                string fileName = "keychron_profile_" + DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss", System.Globalization.CultureInfo.InvariantCulture) + ".json";
                 string exportPath = Path.Combine(KeySightSharedConfig.KeychronBackupsDir, fileName);
                 // Macro text (often typed secrets) never leaves through the agent API: the export keeps the
                 // layers, encoders and macro count only. Full backups stay in Keychron Studio.
