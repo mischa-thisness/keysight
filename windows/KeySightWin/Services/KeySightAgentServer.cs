@@ -1794,24 +1794,74 @@ public sealed class KeySightAgentServer : IDisposable
         return score;
     }
 
-    private static object SerializeShortcut(ShortcutItem s) => new
+    // -----------------------------------------------------------------------
+    // Untrusted text: everything not from KeySight's own curated catalog was written by someone else (other
+    // apps' menus and configs, extensions, scripts, or whoever saved a custom shortcut). It reaches agents as
+    // data: tagged with its provenance, stripped of control and invisible formatting characters, and
+    // length-limited. The same rules apply in the Python and Swift servers.
+    // -----------------------------------------------------------------------
+
+    public const string ProvenanceCurated = "curated";
+    public const string ProvenanceUser = "user";
+    public const string ProvenanceThirdParty = "third_party_untrusted";
+    public const int UntrustedTitleMax = 160;
+    public const int UntrustedTextMax = 400;
+    public const int UntrustedNameMax = 80;
+
+    private static readonly Lazy<HashSet<string>> CuratedIds = new(() =>
+        new HashSet<string>(CuratedCatalog.AllShortcuts.Select(s => s.Id), StringComparer.OrdinalIgnoreCase));
+
+    public static string Provenance(ShortcutItem s) =>
+        s.Source is ShortcutSource.Custom or ShortcutSource.UserOverride || s.IsCustom ? ProvenanceUser
+        : CuratedIds.Value.Contains(s.Id) ? ProvenanceCurated
+        : ProvenanceThirdParty;
+
+    /// <summary>
+    /// Control, format (zero-width, bidi, tag) and line/paragraph-separator characters become spaces, runs of
+    /// whitespace collapse to one space, and the result is cut to maxLen code points (ending in an ellipsis).
+    /// </summary>
+    public static string UntrustedText(string? value, int maxLen)
     {
-        id = s.Id,
-        app_id = s.AppId,
-        app_name = s.AppName,
-        category = s.Category,
-        title = s.Title,
-        description = s.Description,
-        tokens = s.Tokens,
-        key_string = s.KeyString,
-        source = s.Source.ToString(),
-        essential = s.Essential,
-        is_global = s.IsGlobal,
-        is_custom = s.IsCustom,
-        is_overridden = s.IsOverridden,
-        is_disabled = s.IsDisabledOnSystem,
-        conflict_note = s.ConflictNote
-    };
+        if (string.IsNullOrEmpty(value)) return "";
+        var runes = new List<Rune>(value.Length);
+        bool pendingSpace = false;
+        foreach (var rune in value.EnumerateRunes())
+        {
+            var cat = Rune.GetUnicodeCategory(rune);
+            bool blank = Rune.IsWhiteSpace(rune) || cat is UnicodeCategory.Control or UnicodeCategory.Format
+                or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator;
+            if (blank) { pendingSpace = runes.Count > 0; continue; }
+            if (pendingSpace) { runes.Add(new Rune(' ')); pendingSpace = false; }
+            runes.Add(rune);
+        }
+        if (runes.Count <= maxLen) return string.Concat(runes);
+        return string.Concat(runes.Take(Math.Max(0, maxLen - 1))).TrimEnd() + "…";
+    }
+
+    private static object SerializeShortcut(ShortcutItem s)
+    {
+        string provenance = Provenance(s);
+        bool foreign = provenance != ProvenanceCurated;
+        return new
+        {
+            id = s.Id,
+            app_id = s.AppId,
+            app_name = foreign ? UntrustedText(s.AppName, UntrustedNameMax) : s.AppName,
+            category = foreign ? UntrustedText(s.Category, UntrustedNameMax) : s.Category,
+            title = foreign ? UntrustedText(s.Title, UntrustedTitleMax) : s.Title,
+            description = foreign ? UntrustedText(s.Description, UntrustedTextMax) : s.Description,
+            tokens = s.Tokens,
+            key_string = s.KeyString,
+            source = s.Source.ToString(),
+            provenance,
+            essential = s.Essential,
+            is_global = s.IsGlobal,
+            is_custom = s.IsCustom,
+            is_overridden = s.IsOverridden,
+            is_disabled = s.IsDisabledOnSystem,
+            conflict_note = s.ConflictNote == null ? null : UntrustedText(s.ConflictNote, UntrustedTextMax)
+        };
+    }
 
     private async Task<(bool, object)> ExecuteListAppsAsync(JsonObject args)
     {
@@ -1989,10 +2039,10 @@ public sealed class KeySightAgentServer : IDisposable
             entries = combined.Select(e => new
             {
                 chord = e.Chord,
-                owner = e.Owner,
+                owner = UntrustedText(e.Owner, UntrustedTextMax),
                 status = e.Status,
-                scope = e.Scope,
-                notes = e.Notes,
+                scope = UntrustedText(e.Scope, UntrustedTitleMax),
+                notes = UntrustedText(e.Notes, UntrustedTextMax),
                 is_conflict = e.IsConflict
             }).ToList(),
             ergonomic_suggestions = ergonomicSuggestions
@@ -2375,10 +2425,11 @@ public sealed class KeySightAgentServer : IDisposable
                     {
                         shortcut_id = chosen.Id,
                         app_id = chosen.AppId,
-                        app_name = chosen.AppName,
-                        category = chosen.Category,
-                        title = chosen.Title,
-                        description = chosen.Description,
+                        app_name = UntrustedText(chosen.AppName, UntrustedNameMax),
+                        category = UntrustedText(chosen.Category, UntrustedNameMax),
+                        title = UntrustedText(chosen.Title, UntrustedTitleMax),
+                        description = UntrustedText(chosen.Description, UntrustedTextMax),
+                        provenance = Provenance(chosen),
                         essential = chosen.Essential,
                         repetitions = curCard?.Repetitions ?? 0,
                         streak = curCard?.Streak ?? 0,

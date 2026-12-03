@@ -40,6 +40,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -365,8 +366,33 @@ CURATED_PROFILES: List[Dict[str, Any]] = [
 ]
 
 
+# Where a catalog entry's text comes from. Anything that is not KeySight's own curated catalog was written by
+# someone else (other apps' menus and configs, extensions, scripts, or whoever saved a custom shortcut), so it
+# reaches agents as data: tagged with its provenance, stripped of control and invisible formatting characters,
+# and length-limited. The same rules apply in the Swift and C# servers.
+PROVENANCE_CURATED = "curated"
+PROVENANCE_USER = "user"
+PROVENANCE_THIRD_PARTY = "third_party_untrusted"
+UNTRUSTED_TITLE_MAX = 160
+UNTRUSTED_TEXT_MAX = 400
+UNTRUSTED_NAME_MAX = 80
+
+
+def untrusted_text(value: Any, max_len: int) -> str:
+    """Control, format (zero-width, bidi, tag) and line/paragraph-separator characters become spaces, runs of
+    whitespace collapse to one space, and the result is cut to max_len code points (ending in an ellipsis)."""
+    s = "".join(" " if unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") else c for c in str(value or ""))
+    s = " ".join(s.split())
+    return s if len(s) <= max_len else s[: max_len - 1].rstrip() + "…"
+
+
 def _s(sid: str, app_id: str, app_name: str, cat: str, title: str, desc: str, tokens: List[str],
        source: str = "Curated", essential: bool = False, is_global: bool = False, keywords: Optional[List[str]] = None) -> Dict[str, Any]:
+    if source != "Curated":
+        app_name = untrusted_text(app_name, UNTRUSTED_NAME_MAX)
+        cat = untrusted_text(cat, UNTRUSTED_NAME_MAX)
+        title = untrusted_text(title, UNTRUSTED_TITLE_MAX)
+        desc = untrusted_text(desc, UNTRUSTED_TEXT_MAX)
     return {
         "id": sid,
         "app_id": app_id,
@@ -377,6 +403,7 @@ def _s(sid: str, app_id: str, app_name: str, cat: str, title: str, desc: str, to
         "tokens": tokens,
         "key_string": " ".join(tokens),
         "source": source,
+        "provenance": PROVENANCE_CURATED if source == "Curated" else PROVENANCE_USER if source == "Custom" else PROVENANCE_THIRD_PARTY,
         "essential": essential,
         "is_global": is_global,
         "is_custom": source == "Custom",
@@ -787,21 +814,22 @@ class KeySightStore:
             if not isinstance(it, dict):
                 continue
             toks = parse_tokens(it.get("tokens") or it.get("keys") or [])
-            title = str(it.get("title", "")).strip()
+            title = untrusted_text(it.get("title", ""), UNTRUSTED_TITLE_MAX)
             if not title or not toks:
                 continue
             app_id = str(it.get("app_id", "layer.custom")).strip() or "layer.custom"
-            app_name = str(it.get("app_name", app_id)).strip() or app_id
+            app_name = untrusted_text(it.get("app_name", app_id), UNTRUSTED_NAME_MAX) or app_id
             out.append({
                 "id": str(it.get("id") or f"custom.{uuid.uuid4().hex[:8]}"),
                 "app_id": app_id,
                 "app_name": app_name,
-                "category": str(it.get("category", "Custom")),
+                "category": untrusted_text(it.get("category", "Custom"), UNTRUSTED_NAME_MAX),
                 "title": title,
-                "description": str(it.get("description", "Custom user shortcut.")),
+                "description": untrusted_text(it.get("description", "Custom user shortcut."), UNTRUSTED_TEXT_MAX),
                 "tokens": toks,
                 "key_string": " ".join(toks),
                 "source": "Custom",
+                "provenance": PROVENANCE_USER,
                 "essential": bool(it.get("essential", False)),
                 "is_global": bool(it.get("is_global", app_id.startswith("layer."))),
                 "is_custom": True,
@@ -1429,6 +1457,7 @@ class KeySightMcpEngine:
                         "category": chosen["category"],
                         "title": chosen["title"],
                         "description": chosen["description"],
+                        "provenance": chosen.get("provenance", PROVENANCE_THIRD_PARTY),
                         "essential": chosen["essential"],
                         "repetitions": int(cur.get("repetitions", 0)),
                         "streak": int(cur.get("streak", 0)),

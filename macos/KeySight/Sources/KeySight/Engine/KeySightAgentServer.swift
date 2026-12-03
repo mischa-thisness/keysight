@@ -1221,24 +1221,74 @@ public final class KeySightAgentServer: @unchecked Sendable {
         } ?? ["ok": false, "error": "controller_unavailable"]
     }
 
+    // MARK: - Untrusted Text
+    // Everything not from KeySight's own curated catalog was written by someone else (other apps' menus and
+    // configs, extensions, scripts, or whoever saved a custom shortcut). It reaches agents as data: tagged with
+    // its provenance, stripped of control and invisible formatting characters, and length-limited. The same
+    // rules apply in the Python and C# servers.
+
+    public static let provenanceCurated = "curated"
+    public static let provenanceUser = "user"
+    public static let provenanceThirdParty = "third_party_untrusted"
+    public static let untrustedTitleMax = 160
+    public static let untrustedTextMax = 400
+    public static let untrustedNameMax = 80
+
+    private static let curatedIDs: Set<String> = Set(CuratedCatalog.allShortcuts.map { $0.id.lowercased() })
+
+    public static func provenance(_ s: ShortcutItem) -> String {
+        if s.source == .custom || s.source == .userOverride || s.isCustom { return provenanceUser }
+        return curatedIDs.contains(s.id.lowercased()) ? provenanceCurated : provenanceThirdParty
+    }
+
+    /// Control, format (zero-width, bidi, tag) and line/paragraph-separator characters become spaces, runs of
+    /// whitespace collapse to one space, and the result is cut to `maxLen` code points (ending in an ellipsis).
+    public static func untrustedText(_ value: String?, maxLen: Int) -> String {
+        guard let value, !value.isEmpty else { return "" }
+        var scalars: [Unicode.Scalar] = []
+        scalars.reserveCapacity(value.unicodeScalars.count)
+        var pendingSpace = false
+        for sc in value.unicodeScalars {
+            let blank: Bool
+            switch sc.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator: blank = true
+            default: blank = sc.properties.isWhitespace
+            }
+            if blank { pendingSpace = !scalars.isEmpty; continue }
+            if pendingSpace { scalars.append(" "); pendingSpace = false }
+            scalars.append(sc)
+        }
+        func string(_ part: ArraySlice<Unicode.Scalar>) -> String {
+            var view = String.UnicodeScalarView()
+            view.append(contentsOf: part)
+            return String(view)
+        }
+        if scalars.count <= maxLen { return string(scalars[...]) }
+        let head = string(scalars.prefix(max(0, maxLen - 1)))
+        return head.replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression) + "\u{2026}"
+    }
+
     private func serializeShortcut(_ s: ShortcutItem) -> [String: Any] {
+        let prov = Self.provenance(s)
+        let foreign = prov != Self.provenanceCurated
         var d: [String: Any] = [
             "id": s.id,
             "app_id": s.appID,
-            "app_name": s.appName,
-            "category": s.category,
-            "title": s.title,
-            "description": s.description,
+            "app_name": foreign ? Self.untrustedText(s.appName, maxLen: Self.untrustedNameMax) : s.appName,
+            "category": foreign ? Self.untrustedText(s.category, maxLen: Self.untrustedNameMax) : s.category,
+            "title": foreign ? Self.untrustedText(s.title, maxLen: Self.untrustedTitleMax) : s.title,
+            "description": foreign ? Self.untrustedText(s.description, maxLen: Self.untrustedTextMax) : s.description,
             "tokens": s.tokens,
             "key_string": s.keyString,
             "source": s.source.rawValue,
+            "provenance": prov,
             "essential": s.essential,
             "is_global": s.isGlobal,
             "is_custom": s.isCustom,
             "is_overridden": s.isOverridden,
             "is_disabled": s.isDisabledOnSystem
         ]
-        if let cn = s.conflictNote { d["conflict_note"] = cn }
+        if let cn = s.conflictNote { d["conflict_note"] = Self.untrustedText(cn, maxLen: Self.untrustedTextMax) }
         return d
     }
 
@@ -1436,7 +1486,9 @@ public final class KeySightAgentServer: @unchecked Sendable {
         }
 
         let entriesOut: [[String: Any]] = combined.map { e in
-            ["chord": e.chord, "owner": e.owner, "status": e.status, "scope": e.scope, "notes": e.notes, "is_conflict": e.isConflict]
+            ["chord": e.chord, "owner": Self.untrustedText(e.owner, maxLen: Self.untrustedTextMax), "status": e.status,
+             "scope": Self.untrustedText(e.scope, maxLen: Self.untrustedTitleMax),
+             "notes": Self.untrustedText(e.notes, maxLen: Self.untrustedTextMax), "is_conflict": e.isConflict]
         }
         return (true, [
             "ok": true,
@@ -1647,8 +1699,12 @@ public final class KeySightAgentServer: @unchecked Sendable {
                 return (true, [
                     "ok": true, "action": "next_card",
                     "card": [
-                        "shortcut_id": chosen.id, "app_id": chosen.appID, "app_name": chosen.appName,
-                        "category": chosen.category, "title": chosen.title, "description": chosen.description,
+                        "shortcut_id": chosen.id, "app_id": chosen.appID,
+                        "app_name": Self.untrustedText(chosen.appName, maxLen: Self.untrustedNameMax),
+                        "category": Self.untrustedText(chosen.category, maxLen: Self.untrustedNameMax),
+                        "title": Self.untrustedText(chosen.title, maxLen: Self.untrustedTitleMax),
+                        "description": Self.untrustedText(chosen.description, maxLen: Self.untrustedTextMax),
+                        "provenance": Self.provenance(chosen),
                         "essential": chosen.essential, "repetitions": card.repetitions, "streak": card.streak,
                         "ease_factor": (card.easeFactor * 100).rounded() / 100
                     ],
