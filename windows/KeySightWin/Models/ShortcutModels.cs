@@ -235,6 +235,12 @@ public sealed class ShortcutItem
     public bool IsGlobal { get; set; }
     public List<string>? MenuPath { get; set; }
     public string? UiaAutomationId { get; set; }
+    /// <summary>
+    /// Where a rebind writer finds this item's entry in the owning app's config file (for Windows Terminal:
+    /// <c>id:&lt;action id&gt;</c> or <c>command:&lt;command JSON&gt;</c>). Set by the live config parser; not persisted.
+    /// </summary>
+    [JsonIgnore]
+    public string? RebindTarget { get; set; }
     public List<string> Keywords { get; set; } = new();
     public bool IsDisabledOnSystem { get; set; }
     public bool IsOverridden { get; set; }
@@ -293,6 +299,7 @@ public sealed class ShortcutItem
         IsGlobal = IsGlobal,
         MenuPath = MenuPath != null ? new List<string>(MenuPath) : null,
         UiaAutomationId = UiaAutomationId,
+        RebindTarget = RebindTarget,
         Keywords = new List<string>(Keywords),
         IsDisabledOnSystem = IsDisabledOnSystem,
         IsOverridden = IsOverridden,

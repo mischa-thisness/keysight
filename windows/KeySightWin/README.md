@@ -28,6 +28,8 @@ KeySightWin merges **271 curated shortcuts across 29 app & system profiles** plu
 - **Keychron Q12 HE USB Raw HID EEPROM** (`VID 0x3434`, `PID 0x0BC0`, VIA v12 — one-shot sync, zero idle USB polling)
 - **Live Win32 `RegisterHotKey` Occupancy & Cross-Layer Conflict Audit** (`Audit & Conflicts` HUD scope + `keysight audit`)
 
+Rebinding a Windows Terminal, VS Code / Antigravity or Antigravity CLI shortcut from the editor edits that app's settings file in place: KeySight reads it as JSONC (comments and trailing commas are fine), changes only the binding's `keys` value or adds one entry, and leaves every comment, blank line and the rest of the formatting as it was. A file that cannot be parsed is never written. Before every write (these files, Hex and PowerToys `settings.json`, SpaceWin `config.toml` and the Start Menu `.lnk`), KeySight copies the file to `<name>.keysight.<timestamp>.bak` in the same folder and keeps the newest five; the new contents go to a temporary file that then replaces the original, so an interrupted write never leaves a truncated file.
+
 ## Embedded AI Agent / MCP Server (`:18430` + Native `--mcp` Stdio)
 
 When `KeySightWin.exe` is running, it automatically serves:

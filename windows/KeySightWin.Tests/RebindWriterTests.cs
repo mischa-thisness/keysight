@@ -73,7 +73,8 @@ public sealed class RebindWriterTests : IDisposable
         Assert.Equal(2, arr.Count);
         Assert.Contains(arr, n => n!["command"]!.GetValue<string>() == "workbench.action.terminal.new" && n["key"]!.GetValue<string>() == "ctrl+shift+t");
         Assert.Contains(arr, n => n!["command"]!.GetValue<string>() == "workbench.action.quickOpen" && n["key"]!.GetValue<string>() == "ctrl+alt+k");
-        Assert.Equal(original, File.ReadAllText(VsCodePath + ".keysight.bak"));
+        var bak = Assert.Single(RebindFiles.ListBackups(VsCodePath));
+        Assert.Equal(original, File.ReadAllText(bak));
     }
 
     [Fact]
@@ -106,6 +107,7 @@ public sealed class RebindWriterTests : IDisposable
         var (ok, _) = _engine.ApplyRealRebind(Item("ide.live.x", "Code", "my.command"), Tokens("Ctrl", "K"));
         Assert.False(ok);
         Assert.Equal(broken, File.ReadAllText(VsCodePath));
+        Assert.Empty(RebindFiles.ListBackups(VsCodePath));
     }
 
     [Fact]
@@ -127,6 +129,84 @@ public sealed class RebindWriterTests : IDisposable
         Assert.Equal("[ broken", File.ReadAllText(VsCodePath));
     }
 
+    [Fact]
+    public void VsCode_EditKeepsCommentsAndFormattingByteForByte()
+    {
+        const string original = "// Place your key bindings in this file to override the defaults\r\n[\r\n    {\r\n        \"key\": \"ctrl+p\", // old\r\n        \"command\": \"workbench.action.quickOpen\"\r\n    },\r\n    /* keep */ { \"key\": \"ctrl+t\", \"command\": \"other\" }\r\n]\r\n";
+        Write(VsCodePath, original);
+        var (ok, msg) = _engine.ApplyRealRebind(Item("ide.live.q", "Code", "workbench.action.quickOpen"), Tokens("Ctrl", "Shift", "K"));
+        Assert.True(ok, msg);
+        Assert.Equal(original.Replace("\"ctrl+p\"", "\"ctrl+shift+k\""), File.ReadAllText(VsCodePath));
+    }
+
+    [Fact]
+    public void VsCode_AppendKeepsCommentsAndIndentation()
+    {
+        const string original = "// header\n[\n    { \"key\": \"ctrl+t\", \"command\": \"other\" } // note\n]\n";
+        Write(VsCodePath, original);
+        Assert.True(_engine.ApplyRealRebind(Item("ide.live.x", "Code", "my.command"), Tokens("Ctrl", "Alt", "J")).Ok);
+        Assert.Equal("// header\n[\n    { \"key\": \"ctrl+t\", \"command\": \"other\" }, // note\n    { \"key\": \"ctrl+alt+j\", \"command\": \"my.command\" }\n]\n",
+            File.ReadAllText(VsCodePath));
+    }
+
+    [Fact]
+    public void VsCode_CommentOnlyFileCountsAsEmpty()
+    {
+        Write(VsCodePath, "// Place your key bindings in this file\n");
+        Assert.True(_engine.ApplyRealRebind(Item("ide.live.x", "Code", "my.command"), Tokens("Ctrl", "K")).Ok);
+        string text = File.ReadAllText(VsCodePath);
+        Assert.StartsWith("// Place your key bindings in this file\n", text);
+        var entry = Assert.Single(ParseJsonc(text).AsArray());
+        Assert.Equal("my.command", entry!["command"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void VsCode_ResetKeepsComments()
+    {
+        Write(VsCodePath, "[\n    // mine\n    { \"key\": \"ctrl+k\", \"command\": \"mine\" },\n    { \"key\": \"ctrl+j\", \"command\": \"other\" } // other\n]\n");
+        Assert.True(_engine.ResetRealRebind(Item("ide.live.x", "Code", "mine")).Ok);
+        Assert.Equal("[\n    // mine\n    { \"key\": \"ctrl+j\", \"command\": \"other\" } // other\n]\n", File.ReadAllText(VsCodePath));
+    }
+
+    [Fact]
+    public void VsCode_KeepsUtf8ByteOrderMark()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(VsCodePath)!);
+        File.WriteAllText(VsCodePath, "[ { \"key\": \"ctrl+k\", \"command\": \"mine\" } ]", new System.Text.UTF8Encoding(true));
+        Assert.True(_engine.ApplyRealRebind(Item("ide.live.x", "Code", "mine"), Tokens("Ctrl", "J")).Ok);
+        var bytes = File.ReadAllBytes(VsCodePath);
+        Assert.Equal(new byte[] { 0xEF, 0xBB, 0xBF }, bytes.Take(3).ToArray());
+        Assert.Contains("ctrl+j", File.ReadAllText(VsCodePath));
+    }
+
+    [Fact]
+    public void Backups_AreTimestampedAndOnlyTheNewestFiveAreKept()
+    {
+        Write(VsCodePath, "[]");
+        for (int i = 0; i < 8; i++)
+            Assert.True(_engine.ApplyRealRebind(Item("ide.live.x", "Code", "my.command"), Tokens("Ctrl", ((char)('A' + i)).ToString())).Ok);
+        var baks = RebindFiles.ListBackups(VsCodePath);
+        Assert.Equal(RebindFiles.BackupsKept, baks.Count);
+        Assert.All(baks, b => Assert.Matches(@"keybindings\.json\.keysight\.\d{8}-\d{6}-\d{3}(-\d+)?\.bak$", b));
+        // The newest backup holds the state just before the last edit (ctrl+g), not the original.
+        Assert.Contains("ctrl+g", File.ReadAllText(baks[^1]));
+        Assert.Contains("ctrl+h", File.ReadAllText(VsCodePath));
+        Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(VsCodePath)!, "*.tmp"));
+    }
+
+    [Fact]
+    public void Backup_SameMillisecondDoesNotOverwrite()
+    {
+        string path = Write(Path.Combine(_root, "same", "f.json"), "1");
+        var now = new DateTime(2026, 1, 2, 3, 4, 5, 6);
+        string a = RebindFiles.Backup(path, now: now);
+        File.WriteAllText(path, "2");
+        string b = RebindFiles.Backup(path, now: now);
+        Assert.NotEqual(a, b);
+        Assert.Equal("1", File.ReadAllText(a));
+        Assert.Equal("2", File.ReadAllText(b));
+    }
+
     // ---- SpaceWin config.toml ----
 
     private string SpaceWinPath => Path.Combine(_roots.UserProfile, ".config", "spacewin", "config.toml");
@@ -146,7 +226,7 @@ public sealed class RebindWriterTests : IDisposable
         Assert.Contains("[other]", text);
         // The new lines stay inside [hotkeys.bindings], before [other].
         Assert.True(text.IndexOf("\"ctrl+alt+h\"", StringComparison.Ordinal) < text.IndexOf("[other]", StringComparison.Ordinal));
-        Assert.True(File.Exists(SpaceWinPath + ".keysight.bak"));
+        Assert.Single(RebindFiles.ListBackups(SpaceWinPath));
 
         var (rok, _) = _engine.ResetRealRebind(Item("sw.focus_left"));
         Assert.True(rok);
@@ -206,11 +286,77 @@ public sealed class RebindWriterTests : IDisposable
             """);
         var (ok, msg) = _engine.ApplyRealRebind(Item("wt.live.find", "WindowsTerminal", "FindText"), Tokens("Ctrl", "Alt", "F"));
         Assert.True(ok, msg);
-        var root = JsonNode.Parse(File.ReadAllText(path))!;
+        string text = File.ReadAllText(path);
+        Assert.Contains("// comment", text);
+        var root = ParseJsonc(text);
         var actions = root["actions"]!.AsArray();
         Assert.Equal("ctrl+alt+f", actions.First(a => a!["id"]!.GetValue<string>() == "Terminal.FindText")!["keys"]!.GetValue<string>());
         Assert.Equal("ctrl+v", actions.First(a => a!["id"]!.GetValue<string>() == "Terminal.PasteFromClipboard")!["keys"]!.GetValue<string>());
         Assert.NotNull(root["profiles"]);
+    }
+
+    private string WtPath => Path.Combine(_roots.LocalAppData, "Packages", "Microsoft.WindowsTerminal_test", "LocalState", "settings.json");
+
+    private static ShortcutItem WtItem(string title, string target) =>
+        new() { Id = "wt.live." + title.ToLowerInvariant(), AppId = "WindowsTerminal", AppName = "Windows Terminal", Title = title, RebindTarget = target };
+
+    [Fact]
+    public void WindowsTerminal_ObjectCommandIsUpdatedInPlaceWithCommentsKept()
+    {
+        const string original = """
+            {
+                // Windows Terminal ships this file with comments
+                "actions": [
+                    // split
+                    { "command": { "action": "splitPane", "split": "auto", "splitMode": "duplicate" }, "keys": "alt+shift+d" },
+                    { "command": "paste", "keys": "ctrl+v" }
+                ]
+            }
+            """;
+        Write(WtPath, original);
+        var (ok, msg) = _engine.ApplyRealRebind(
+            WtItem("splitPane (split: auto, splitMode: duplicate)", "command:{ \"action\": \"splitPane\", \"split\": \"auto\", \"splitMode\": \"duplicate\" }"),
+            Tokens("Ctrl", "Alt", "D"));
+        Assert.True(ok, msg);
+        Assert.Equal(original.Replace("\"alt+shift+d\"", "\"ctrl+alt+d\""), File.ReadAllText(WtPath));
+    }
+
+    [Fact]
+    public void WindowsTerminal_ModernIdUpdatesOnlyTheKeybindingEntry()
+    {
+        const string original = """
+            {
+                "actions": [ { "command": { "action": "copy", "singleLine": false }, "id": "User.copy.644BA8F2" } ],
+                "keybindings": [ { "id": "User.copy.644BA8F2", "keys": "ctrl+c" } ]
+            }
+            """;
+        Write(WtPath, original);
+        Assert.True(_engine.ApplyRealRebind(WtItem("User.copy.644BA8F2", "id:User.copy.644BA8F2"), Tokens("Ctrl", "Shift", "C")).Ok);
+        Assert.Equal(original.Replace("\"ctrl+c\"", "\"ctrl+shift+c\""), File.ReadAllText(WtPath));
+    }
+
+    [Fact]
+    public void WindowsTerminal_MissingBindingIsAppendedToKeybindings()
+    {
+        Write(WtPath, "{\n    // c\n    \"keybindings\": []\n}\n");
+        Assert.True(_engine.ApplyRealRebind(WtItem("User.find", "id:User.find"), Tokens("Ctrl", "Alt", "F")).Ok);
+        Assert.Equal("{\n    // c\n    \"keybindings\": [\n        { \"id\": \"User.find\", \"keys\": \"ctrl+alt+f\" }\n    ]\n}\n", File.ReadAllText(WtPath));
+    }
+
+    [Fact]
+    public void WindowsTerminal_UnparseableSettingsAreLeftUntouched()
+    {
+        Write(WtPath, "{ \"actions\": [ ");
+        Assert.False(_engine.ApplyRealRebind(WtItem("User.find", "id:User.find"), Tokens("Ctrl", "Alt", "F")).Ok);
+        Assert.Equal("{ \"actions\": [ ", File.ReadAllText(WtPath));
+        Assert.Empty(RebindFiles.ListBackups(WtPath));
+    }
+
+    [Fact]
+    public void WindowsTerminal_ParserTitlesObjectCommandsReadably()
+    {
+        using var doc = System.Text.Json.JsonDocument.Parse("""{ "action": "splitPane", "split": "auto", "size": 0.5 }""");
+        Assert.Equal("splitPane (split: auto, size: 0.5)", LiveConfigParser.DescribeWindowsTerminalCommand(doc.RootElement));
     }
 
     [Fact]
@@ -238,6 +384,16 @@ public sealed class RebindWriterTests : IDisposable
         Assert.True(props["frame-enabled"]!["value"]!.GetValue<bool>());
     }
 
+    [Fact]
+    public void Hex_DoesNotEscapePlusOrNonAscii()
+    {
+        string path = Write(Path.Combine(_roots.RoamingAppData, "hex", "settings.json"), """{ "note": "ctrl+k → é" }""");
+        Assert.True(_engine.ApplyRealRebind(Item("hex.paste_last"), Tokens("Ctrl", "Shift", "V")).Ok);
+        string text = File.ReadAllText(path);
+        Assert.Contains("ctrl+k → é", text);
+        Assert.DoesNotContain("\\u002B", text);
+    }
+
     // ---- Antigravity CLI keybindings.json ----
 
     [Fact]
@@ -254,6 +410,17 @@ public sealed class RebindWriterTests : IDisposable
         root = JsonNode.Parse(File.ReadAllText(path))!;
         Assert.Null(root["prompt.cancel"]);
         Assert.NotNull(root["other.command"]);
+    }
+
+    [Fact]
+    public void AntigravityCli_KeepsCommentsOnWriteAndReset()
+    {
+        string path = Write(Path.Combine(_roots.UserProfile, ".gemini", "antigravity-cli", "keybindings.json"),
+            "{\n    // mine\n    \"other.command\": [\"ctrl+o\"]\n}\n");
+        Assert.True(_engine.ApplyRealRebind(Item("cli.cancel"), Tokens("Ctrl", "Q")).Ok);
+        Assert.Equal("{\n    // mine\n    \"other.command\": [\"ctrl+o\"],\n    \"prompt.cancel\": [\"ctrl+q\"]\n}\n", File.ReadAllText(path));
+        Assert.True(_engine.ResetRealRebind(Item("cli.cancel")).Ok);
+        Assert.Equal("{\n    // mine\n    \"other.command\": [\"ctrl+o\"]\n}\n", File.ReadAllText(path));
     }
 
     [Fact]
@@ -284,7 +451,7 @@ public sealed class RebindWriterTests : IDisposable
         Assert.Equal(0x02 | 0x04, after[0x41]);    // HOTKEYF_CONTROL | HOTKEYF_ALT
         for (int i = 0; i < data.Length; i++)
             if (i is not (0x40 or 0x41)) Assert.Equal(data[i], after[i]);
-        Assert.Equal(data, File.ReadAllBytes(LnkPath + ".keysight.bak"));
+        Assert.Equal(data, File.ReadAllBytes(Assert.Single(RebindFiles.ListBackups(LnkPath))));
     }
 
     [Fact]
@@ -314,7 +481,7 @@ public sealed class RebindWriterTests : IDisposable
         var (ok, _) = _engine.ApplyRealRebind(Item("ide.live.x", "Code", "my.command"), Tokens("Ctrl", "Alt"));
         Assert.False(ok);
         Assert.Equal("[]", File.ReadAllText(VsCodePath));
-        Assert.False(File.Exists(VsCodePath + ".keysight.bak"));
+        Assert.Empty(RebindFiles.ListBackups(VsCodePath));
     }
 
     [Fact]

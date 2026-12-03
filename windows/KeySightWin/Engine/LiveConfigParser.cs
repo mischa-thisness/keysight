@@ -667,13 +667,20 @@ public sealed class LiveConfigParser
                         var toks = KeyCodeMap.ParseStringChordToTokens(keys);
                         if (toks.Count == 0) continue;
                         string cleanTitle = cmd.Replace("Terminal.", "");
+                        // The writer finds the entry again by its action id, or (legacy entries without one) by its command.
+                        string rebindTarget = !string.IsNullOrEmpty(id) ? "id:" + id
+                            : entry.TryGetProperty("command", out var rawCmd) ? "command:" + rawCmd.GetRawText() : "";
+                        string title = entry.TryGetProperty("command", out var cmdEl) && cmdEl.ValueKind == JsonValueKind.Object
+                            ? DescribeWindowsTerminalCommand(cmdEl)
+                            : cleanTitle;
                         res.ExtraShortcuts.Add(new ShortcutItem
                         {
                             Id = $"wt.live.{cleanTitle.ToLowerInvariant()}",
                             AppId = "WindowsTerminal",
                             AppName = "Windows Terminal",
                             Category = "Live User Keybindings",
-                            Title = cleanTitle,
+                            Title = title,
+                            RebindTarget = string.IsNullOrEmpty(rebindTarget) ? null : rebindTarget,
                             Description = $"Live custom binding from Windows Terminal settings.json (`{cmd}` = `{keys}`).",
                             Tokens = toks,
                             DefaultTokens = new List<string>(toks),
@@ -686,6 +693,21 @@ public sealed class LiveConfigParser
             }
             catch { }
         }
+    }
+
+    /// <summary>"splitPane (split: auto)" for <c>{"action":"splitPane","split":"auto"}</c>.</summary>
+    internal static string DescribeWindowsTerminalCommand(JsonElement cmd)
+    {
+        string action = cmd.TryGetProperty("action", out var a) && a.ValueKind == JsonValueKind.String ? a.GetString() ?? "" : "";
+        var args = new List<string>();
+        foreach (var p in cmd.EnumerateObject())
+        {
+            if (p.NameEquals("action")) continue;
+            string v = p.Value.ValueKind == JsonValueKind.String ? p.Value.GetString() ?? "" : p.Value.GetRawText();
+            args.Add($"{p.Name}: {v}");
+        }
+        if (action.Length == 0) return cmd.GetRawText();
+        return args.Count == 0 ? action : $"{action} ({string.Join(", ", args)})";
     }
 
     private static void ParseVsCodeAndAntigravity(LiveParseResult res)

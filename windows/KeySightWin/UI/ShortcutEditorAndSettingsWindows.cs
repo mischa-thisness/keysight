@@ -185,7 +185,7 @@ public sealed class ShortcutEditorWindow : Window
 
         _applyRealCb = new System.Windows.Controls.CheckBox
         {
-            Content = "Apply directly to underlying Windows app config (with .keysight.bak backup)",
+            Content = "Apply directly to underlying Windows app config (with a timestamped backup)",
             IsChecked = backend?.IsRealSystemWrite == true,
             IsEnabled = backend?.IsRealSystemWrite == true,
             Foreground = UiTheme.Brush("#DCFFFFFF"),

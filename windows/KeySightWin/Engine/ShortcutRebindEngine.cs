@@ -102,7 +102,7 @@ public sealed class ShortcutRebindEngine
             return new(RebindBackendKind.HexSettingsJson, hexKey, $"Writes real Hex hotkey ({hexKey}) into %APPDATA%\\hex\\settings.json", true);
 
         if (item.AppId == "WindowsTerminal" && item.Id.StartsWith("wt.live.", StringComparison.OrdinalIgnoreCase))
-            return new(RebindBackendKind.WindowsTerminalJson, item.Title, $"Updates real Windows Terminal keybinding for {item.Title} in settings.json", true);
+            return new(RebindBackendKind.WindowsTerminalJson, item.RebindTarget ?? item.Title, $"Updates real Windows Terminal keybinding for {item.Title} in settings.json", true);
 
         var ptMap = new Dictionary<string, (string Dir, string Prop)>(StringComparer.OrdinalIgnoreCase)
         {
@@ -173,8 +173,7 @@ public sealed class ShortcutRebindEngine
         if (!File.Exists(path)) return (false, $"SpaceWin config not found: {path}");
         try
         {
-            string orig = File.ReadAllText(path);
-            SafeFile.WriteAllText(path + ".keysight.bak", orig);
+            string orig = RebindFiles.ReadText(path, out bool bom);
 
             string newChord = FormatPlusChord(chord);
             var lines = orig.Replace("\r\n", "\n").Split('\n').ToList();
@@ -220,7 +219,8 @@ public sealed class ShortcutRebindEngine
             }
             lines.Insert(secEnd, $"\"{newChord}\" = \"{cmd}\"");
 
-            SafeFile.WriteAllText(path, string.Join(Environment.NewLine, lines));
+            RebindFiles.Backup(path);
+            RebindFiles.WriteText(path, string.Join(Environment.NewLine, lines), bom);
             return (true, $"Updated SpaceWin {cmd} → {newChord} in config.toml (backup saved; SpaceWin hot-reloads automatically).");
         }
         catch (Exception ex) { return (false, ex.Message); }
@@ -235,7 +235,7 @@ public sealed class ShortcutRebindEngine
         if (!File.Exists(path)) return (true, "No SpaceWin config override to remove.");
         try
         {
-            var lines = File.ReadAllText(path).Replace("\r\n", "\n").Split('\n').ToList();
+            var lines = RebindFiles.ReadText(path, out bool bom).Replace("\r\n", "\n").Split('\n').ToList();
             int secIdx = lines.FindIndex(l => l.Trim().Equals("[hotkeys.bindings]", StringComparison.OrdinalIgnoreCase));
             if (secIdx < 0) return (true, "No SpaceWin [hotkeys.bindings] override to remove.");
             int secEnd = lines.Count;
@@ -257,7 +257,8 @@ public sealed class ShortcutRebindEngine
                     lines.RemoveAt(i);
                 }
             }
-            SafeFile.WriteAllText(path, string.Join(Environment.NewLine, lines));
+            RebindFiles.Backup(path);
+            RebindFiles.WriteText(path, string.Join(Environment.NewLine, lines), bom);
             return (true, $"Restored default SpaceWin binding for {cmd}.");
         }
         catch (Exception ex) { return (false, ex.Message); }
@@ -269,8 +270,7 @@ public sealed class ShortcutRebindEngine
         if (!File.Exists(path)) return (false, $"File not found: {path}");
         try
         {
-            string orig = File.ReadAllText(path);
-            SafeFile.WriteAllText(path + ".keysight.bak", orig);
+            string orig = RebindFiles.ReadText(path, out bool bom);
             var root = JsonNode.Parse(orig)!.AsObject();
 
             var keys = new JsonArray();
@@ -289,13 +289,14 @@ public sealed class ShortcutRebindEngine
             }
             else root[jsonKey] = obj;
 
-            SafeFile.WriteAllText(path, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            RebindFiles.Backup(path);
+            RebindFiles.WriteText(path, root.ToJsonString(PlainJson), bom);
             return (true, $"Updated Hex {jsonKey} → {chord.DisplayString} (backup saved).");
         }
         catch (Exception ex) { return (false, ex.Message); }
     }
 
-    private static (bool, string) WriteWindowsTerminal(RebindRoots roots, string actionId, KeyChord chord)
+    private static (bool, string) WriteWindowsTerminal(RebindRoots roots, string target, KeyChord chord)
     {
         string pkgs = Path.Combine(roots.LocalAppData, "Packages");
         var cfg = Directory.Exists(pkgs)
@@ -304,41 +305,110 @@ public sealed class ShortcutRebindEngine
         if (cfg == null) return (false, "Windows Terminal settings.json not found.");
         try
         {
-            string orig = File.ReadAllText(cfg);
-            SafeFile.WriteAllText(cfg + ".keysight.bak", orig);
-            var root = JsonNode.Parse(orig, documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true })!.AsObject();
+            string text = RebindFiles.ReadText(cfg, out bool bom);
+            if (!JsoncText.TryParse(text, out var root) || root!.Kind != JsoncKind.Object)
+                return (false, "Windows Terminal settings.json could not be parsed, so it was left untouched.");
             string wtChord = FormatPlusChord(chord);
-            string fullId = actionId.StartsWith("Terminal.", StringComparison.Ordinal) ? actionId : $"Terminal.{actionId}";
-            bool updated = false;
 
-            foreach (var arrName in new[] { "keybindings", "actions" })
+            // Which entries belong to this item: by action id, by command (legacy entries without an id), or,
+            // for items without a recorded target, by the title the parser derived from the id or command.
+            string? wantId = null;
+            JsonNode? wantCommand = null;
+            string legacy = target;
+            if (target.StartsWith("id:", StringComparison.Ordinal)) wantId = target[3..];
+            else if (target.StartsWith("command:", StringComparison.Ordinal)) wantCommand = JsonNode.Parse(target["command:".Length..]);
+            string fullId = legacy.StartsWith("Terminal.", StringComparison.Ordinal) ? legacy : $"Terminal.{legacy}";
+
+            // Only entries that carry "keys" are bindings; a modern "actions" entry without keys only defines
+            // the command, and its binding lives in "keybindings".
+            bool Matches(JsoncNode entry)
             {
-                if (root[arrName] is not JsonArray arr) continue;
-                foreach (var n in arr)
+                if (entry.Member("keys") == null) return false;
+                string? idVal = entry.GetString("id");
+                if (wantId != null) return string.Equals(idVal, wantId, StringComparison.Ordinal);
+                if (wantCommand != null)
                 {
-                    if (n is not JsonObject jo) continue;
-                    string? idVal = jo["id"]?.GetValue<string>();
-                    string? cmdVal = jo["command"] is JsonValue cv && cv.TryGetValue<string>(out var cs) ? cs : null;
-                    if (string.Equals(idVal, fullId, StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(idVal, actionId, StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(cmdVal, actionId, StringComparison.OrdinalIgnoreCase))
-                    {
-                        jo["keys"] = wtChord;
-                        updated = true;
-                    }
+                    var c = entry.Get("command");
+                    return c != null && JsonNode.DeepEquals(ToJsonNode(text, c), wantCommand);
                 }
+                string? cmdVal = entry.GetString("command");
+                return string.Equals(idVal, fullId, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(idVal, legacy, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(cmdVal, legacy, StringComparison.OrdinalIgnoreCase);
+            }
+
+            // Edit one entry at a time and re-parse, since every edit shifts the positions after it.
+            bool updated = false;
+            var done = new HashSet<(string, int)>();
+            while (true)
+            {
+                var hit = FindWtEntry(root!, Matches, done);
+                if (hit == null) break;
+                done.Add((hit.Value.Array, hit.Value.Index));
+                text = JsoncText.SetMember(text, hit.Value.Entry, "keys", JsoncText.Quote(wtChord));
+                root = JsoncText.Parse(text);
+                updated = true;
             }
             if (!updated)
             {
-                var kb = root["keybindings"]?.AsArray() ?? new JsonArray();
-                kb.Add(new JsonObject { ["id"] = fullId, ["keys"] = wtChord });
-                root["keybindings"] = kb;
+                string arrName;
+                string entryJson;
+                if (wantCommand != null)
+                {
+                    // A legacy command entry that is gone: add it back with the new keys.
+                    arrName = "actions";
+                    entryJson = $"{{ \"command\": {wantCommand.ToJsonString(PlainCompactJson)}, \"keys\": {JsoncText.Quote(wtChord)} }}";
+                }
+                else
+                {
+                    arrName = "keybindings";
+                    entryJson = $"{{ \"id\": {JsoncText.Quote(wantId ?? fullId)}, \"keys\": {JsoncText.Quote(wtChord)} }}";
+                }
+                var arr = root!.Get(arrName);
+                if (arr != null && arr.Kind != JsoncKind.Array)
+                    return (false, $"Windows Terminal settings.json has a \"{arrName}\" value that is not a list, so it was left untouched.");
+                text = arr != null
+                    ? JsoncText.AppendItem(text, arr, entryJson)
+                    : JsoncText.AppendMember(text, root, arrName, "[ " + entryJson + " ]");
             }
-            SafeFile.WriteAllText(cfg, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
-            return (true, $"Updated Windows Terminal {fullId} → {wtChord}.");
+            JsoncText.Parse(text); // never write something that no longer parses
+            RebindFiles.Backup(cfg);
+            RebindFiles.WriteText(cfg, text, bom);
+            return (true, $"Updated Windows Terminal {wantId ?? (wantCommand != null ? "command" : fullId)} → {wtChord} (backup saved).");
         }
         catch (Exception ex) { return (false, ex.Message); }
     }
+
+    private static (string Array, int Index, JsoncNode Entry)? FindWtEntry(JsoncNode root, Func<JsoncNode, bool> matches, HashSet<(string, int)> done)
+    {
+        foreach (var arrName in new[] { "keybindings", "actions" })
+        {
+            if (root.Get(arrName) is not { Kind: JsoncKind.Array } arr) continue;
+            for (int i = 0; i < arr.Items.Count; i++)
+            {
+                var entry = arr.Items[i];
+                if (entry.Kind == JsoncKind.Object && !done.Contains((arrName, i)) && matches(entry))
+                    return (arrName, i, entry);
+            }
+        }
+        return null;
+    }
+
+    /// <summary>A JSONC value as a JsonNode (comments inside it are skipped), for structural comparison.</summary>
+    private static JsonNode? ToJsonNode(string text, JsoncNode node) =>
+        JsonNode.Parse(JsoncText.Raw(text, node), documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+
+    /// <summary>Indented JSON that keeps '+', non-ASCII and similar characters readable instead of \uXXXX escapes.</summary>
+    private static readonly JsonSerializerOptions PlainJson = new()
+    {
+        WriteIndented = true,
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
+
+    private static readonly JsonSerializerOptions PlainCompactJson = new()
+    {
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
 
     private static (bool, string) WritePowerToys(RebindRoots roots, string target, KeyChord chord)
     {
@@ -348,8 +418,7 @@ public sealed class ShortcutRebindEngine
         if (!File.Exists(path)) return (false, $"PowerToys config not found: {path}");
         try
         {
-            string orig = File.ReadAllText(path);
-            SafeFile.WriteAllText(path + ".keysight.bak", orig);
+            string orig = RebindFiles.ReadText(path, out bool bom);
             var root = JsonNode.Parse(orig)!.AsObject();
             var props = root["properties"]!.AsObject();
             var hkNode = new JsonObject
@@ -366,7 +435,8 @@ public sealed class ShortcutRebindEngine
             else
                 props[parts[1]] = hkNode;
 
-            SafeFile.WriteAllText(path, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            RebindFiles.Backup(path);
+            RebindFiles.WriteText(path, root.ToJsonString(PlainJson), bom);
             return (true, $"Updated PowerToys {parts[0]} ({parts[1]}) → {chord.DisplayString}.");
         }
         catch (Exception ex) { return (false, ex.Message); }
@@ -377,11 +447,24 @@ public sealed class ShortcutRebindEngine
         string path = Path.Combine(roots.UserProfile, ".gemini", "antigravity-cli", "keybindings.json");
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            var root = File.Exists(path) ? JsonNode.Parse(File.ReadAllText(path))!.AsObject() : new JsonObject();
-            root[command] = new JsonArray(FormatPlusChord(chord));
-            SafeFile.WriteAllText(path, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
-            return (true, $"Saved {command} → {FormatPlusChord(chord)} in antigravity-cli/keybindings.json.");
+            string formatted = FormatPlusChord(chord);
+            string value = $"[{JsoncText.Quote(formatted)}]";
+            if (!File.Exists(path))
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                RebindFiles.WriteText(path, $"{{\n    {JsoncText.Quote(command)}: {value}\n}}\n");
+                return (true, $"Saved {command} → {formatted} in antigravity-cli/keybindings.json.");
+            }
+            string text = RebindFiles.ReadText(path, out bool bom);
+            if (JsoncText.IsBlank(text))
+                text += (text.Length > 0 && !text.EndsWith('\n') ? "\n" : "") + "{}\n";
+            if (!JsoncText.TryParse(text, out var root) || root!.Kind != JsoncKind.Object)
+                return (false, "The Antigravity CLI keybindings.json could not be parsed, so it was left untouched.");
+            text = JsoncText.SetMember(text, root, command, value);
+            JsoncText.Parse(text);
+            RebindFiles.Backup(path);
+            RebindFiles.WriteText(path, text, bom);
+            return (true, $"Saved {command} → {formatted} in antigravity-cli/keybindings.json (backup saved).");
         }
         catch (Exception ex) { return (false, ex.Message); }
     }
@@ -392,9 +475,20 @@ public sealed class ShortcutRebindEngine
         if (!File.Exists(path)) return (true, "No CLI override to remove.");
         try
         {
-            var root = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
-            root.Remove(command);
-            SafeFile.WriteAllText(path, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            string text = RebindFiles.ReadText(path, out bool bom);
+            if (JsoncText.IsBlank(text)) return (true, "No CLI override to remove.");
+            if (!JsoncText.TryParse(text, out var root) || root!.Kind != JsoncKind.Object)
+                return (false, "The Antigravity CLI keybindings.json could not be parsed, so it was left untouched.");
+            bool changed = false;
+            while (root!.Members.FindLastIndex(m => m.Name == command) is int idx && idx >= 0)
+            {
+                text = JsoncText.RemoveAt(text, root, idx);
+                root = JsoncText.Parse(text);
+                changed = true;
+            }
+            if (!changed) return (true, "No CLI override to remove.");
+            RebindFiles.Backup(path);
+            RebindFiles.WriteText(path, text, bom);
             return (true, $"Reset Antigravity CLI binding for {command}.");
         }
         catch (Exception ex) { return (false, ex.Message); }
@@ -408,32 +502,29 @@ public sealed class ShortcutRebindEngine
         string path = Path.Combine(roots.RoamingAppData, folder, "User", "keybindings.json");
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            JsonArray arr;
-            if (File.Exists(path))
-            {
-                string orig = File.ReadAllText(path);
-                SafeFile.WriteAllText(path + ".keysight.bak", orig);
-                arr = JsonNode.Parse(orig, documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true })!.AsArray();
-            }
-            else
-            {
-                arr = new JsonArray();
-            }
             string formatted = FormatPlusChord(chord);
-            bool updated = false;
-            foreach (var n in arr)
+            string entry = $"{{ \"key\": {JsoncText.Quote(formatted)}, \"command\": {JsoncText.Quote(command)} }}";
+            if (!File.Exists(path))
             {
-                if (n is JsonObject jo && string.Equals(jo["command"]?.GetValue<string>(), command, StringComparison.OrdinalIgnoreCase))
-                {
-                    jo["key"] = formatted;
-                    updated = true;
-                    break;
-                }
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                RebindFiles.WriteText(path, $"[\n    {entry}\n]\n");
+                return (true, $"Updated {command} → {formatted} in {folder} keybindings.json.");
             }
-            if (!updated)
-                arr.Add(new JsonObject { ["key"] = formatted, ["command"] = command });
-            SafeFile.WriteAllText(path, arr.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            string text = RebindFiles.ReadText(path, out bool bom);
+            // VS Code's own empty file is a comment and "[]"; a comment-only file counts as an empty list.
+            if (JsoncText.IsBlank(text))
+                text += (text.Length > 0 && !text.EndsWith('\n') ? "\n" : "") + "[]\n";
+            if (!JsoncText.TryParse(text, out var arr) || arr!.Kind != JsoncKind.Array)
+                return (false, $"{folder} keybindings.json could not be parsed, so it was left untouched. Fix the file or change this shortcut inside {folder}.");
+
+            var existing = arr.Items.FirstOrDefault(n => n.Kind == JsoncKind.Object
+                && string.Equals(n.GetString("command"), command, StringComparison.OrdinalIgnoreCase));
+            text = existing != null
+                ? JsoncText.SetMember(text, existing, "key", JsoncText.Quote(formatted))
+                : JsoncText.AppendItem(text, arr, entry);
+            JsoncText.Parse(text);
+            RebindFiles.Backup(path);
+            RebindFiles.WriteText(path, text, bom);
             return (true, $"Updated {command} → {formatted} in {folder} keybindings.json (backup saved).");
         }
         catch (Exception ex) { return (false, ex.Message); }
@@ -448,14 +539,22 @@ public sealed class ShortcutRebindEngine
         if (!File.Exists(path)) return (true, $"No {folder} override to remove.");
         try
         {
-            var arr = JsonNode.Parse(File.ReadAllText(path), documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true })!.AsArray();
-            for (int i = arr.Count - 1; i >= 0; i--)
+            string text = RebindFiles.ReadText(path, out bool bom);
+            if (JsoncText.IsBlank(text)) return (true, $"No {folder} override to remove.");
+            if (!JsoncText.TryParse(text, out var arr) || arr!.Kind != JsoncKind.Array)
+                return (false, $"{folder} keybindings.json could not be parsed, so it was left untouched.");
+            bool changed = false;
+            while (arr!.Items.FindLastIndex(n => n.Kind == JsoncKind.Object
+                       && string.Equals(n.GetString("command"), command, StringComparison.OrdinalIgnoreCase)) is int idx && idx >= 0)
             {
-                if (arr[i] is JsonObject jo && string.Equals(jo["command"]?.GetValue<string>(), command, StringComparison.OrdinalIgnoreCase))
-                    arr.RemoveAt(i);
+                text = JsoncText.RemoveAt(text, arr, idx);
+                arr = JsoncText.Parse(text);
+                changed = true;
             }
-            SafeFile.WriteAllText(path, arr.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
-            return (true, $"Removed {command} from {folder} keybindings.json.");
+            if (!changed) return (true, $"No {folder} override for {command} to remove.");
+            RebindFiles.Backup(path);
+            RebindFiles.WriteText(path, text, bom);
+            return (true, $"Removed {command} from {folder} keybindings.json (backup saved).");
         }
         catch (Exception ex) { return (false, ex.Message); }
     }
@@ -470,14 +569,14 @@ public sealed class ShortcutRebindEngine
             byte[] data = File.ReadAllBytes(path);
             if (data.Length < 0x44 || data[0] != 0x4C || data[1] != 0x00 || data[2] != 0x00 || data[3] != 0x00)
                 return (false, $"{lnkName} does not have a valid Windows Shell Link (.lnk) header.");
-            SafeFile.WriteAllBytes(path + ".keysight.bak", data);
+            RebindFiles.Backup(path);
             byte mods = 0;
             if (chord.Modifiers.HasFlag(KeyModifiers.Shift)) mods |= 0x01;
             if (chord.Modifiers.HasFlag(KeyModifiers.Control)) mods |= 0x02;
             if (chord.Modifiers.HasFlag(KeyModifiers.Alt)) mods |= 0x04;
             data[0x40] = (byte)(chord.VirtualKey!.Value & 0xFF);
             data[0x41] = mods;
-            SafeFile.WriteAllBytes(path, data);
+            RebindFiles.WriteBytes(path, data);
             return (true, $"Updated {lnkName} hotkey → {chord.DisplayString} (Explorer reloads automatically).");
         }
         catch (Exception ex) { return (false, ex.Message); }
