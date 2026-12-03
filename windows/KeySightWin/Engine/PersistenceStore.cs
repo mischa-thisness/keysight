@@ -290,27 +290,43 @@ public sealed class PersistenceStore
     }
 
     private readonly object _saveLock = new();
+    // Save ordering: each snapshot takes the next number when it is serialized, and a write is skipped when a
+    // newer snapshot has already reached disk, so a debounced background save never lands over a newer one.
+    private long _nextStateVersion;
+    private long _lastWrittenStateVersion; // guarded by _saveLock
 
     public void Save(PersistedState state)
     {
         try
         {
             string json = JsonSerializer.Serialize(state, JsonOpts);
-            SaveRawJson(json);
+            SaveRawJson(json, ReserveStateVersion());
         }
         catch { }
     }
 
-    public void SaveRawJson(string json)
+    /// <summary>The order number for a snapshot serialized now. Take it on the thread that serialized the
+    /// state, before handing the JSON to another thread.</summary>
+    public long ReserveStateVersion() => Interlocked.Increment(ref _nextStateVersion);
+
+    /// <summary>Writes serialized state. With a <paramref name="version"/> (from <see cref="ReserveStateVersion"/>),
+    /// the write is skipped when a newer snapshot was already written. Returns true when the JSON reached disk.</summary>
+    public bool SaveRawJson(string json, long? version = null)
     {
-        if (_saveBlocked) return;
+        if (_saveBlocked) return false;
         lock (_saveLock)
         {
+            if (version is long v)
+            {
+                if (v <= _lastWrittenStateVersion) return false;
+                _lastWrittenStateVersion = v;
+            }
             try
             {
                 SafeFile.WriteAllTextAtomic(_statePath, json);
+                return true;
             }
-            catch { }
+            catch { return false; }
         }
     }
 

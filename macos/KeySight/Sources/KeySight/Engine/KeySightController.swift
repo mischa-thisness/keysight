@@ -1444,8 +1444,10 @@ public final class KeySightController: ObservableObject {
                 self.applyUsageRetention()
                 guard let data = self.persistence.serializeState(self.state) else { return }
                 let store = self.persistence
+                // Numbered now, on the main thread: if a newer saveState() reaches disk first, this write is skipped.
+                let version = store.reserveStateVersion()
                 DispatchQueue.global(qos: .utility).async {
-                    store.saveRawData(data)
+                    store.saveRawData(data, version: version)
                 }
             }
         }

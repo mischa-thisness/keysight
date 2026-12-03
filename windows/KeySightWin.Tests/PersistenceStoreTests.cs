@@ -181,4 +181,20 @@ public sealed class PersistenceStoreTests : IDisposable
         Assert.Equal(0, loaded.Cards["a"].RealWorldUses);
         Assert.Null(loaded.Cards["a"].LastUsedUtc);
     }
+
+    [Fact]
+    public void OlderSnapshotNeverOverwritesANewerSave()
+    {
+        string path = StateFile("order");
+        var store = new PersistenceStore(path);
+        var state = new PersistedState();
+        state.PinnedIds.Add("old.pin");
+        string staleJson = store.SerializeState(state);
+        long staleVersion = store.ReserveStateVersion();   // debounced save serialized first...
+        state.PinnedIds.Add("new.pin");
+        store.Save(state);                                  // ...a synchronous save lands first
+        Assert.False(store.SaveRawJson(staleJson, staleVersion));
+        Assert.Contains("new.pin", new PersistenceStore(path).Load().PinnedIds);
+        Assert.True(store.SaveRawJson(store.SerializeState(state), store.ReserveStateVersion()));
+    }
 }

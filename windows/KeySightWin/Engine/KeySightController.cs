@@ -1302,7 +1302,9 @@ public sealed class KeySightController : IDisposable
                 _saveDebounceTimer.Stop();
                 PersistenceStore.ApplyUsageRetention(State, DateTime.UtcNow);
                 string json = Persistence.SerializeState(State);
-                _ = Task.Run(() => Persistence.SaveRawJson(json));
+                // Numbered now, on the UI thread: if a newer SaveState() reaches disk first, this write is skipped.
+                long version = Persistence.ReserveStateVersion();
+                _ = Task.Run(() => Persistence.SaveRawJson(json, version));
             };
         }
         _saveDebounceTimer.Stop();

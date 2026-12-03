@@ -10,6 +10,11 @@ public final class PersistenceStore: @unchecked Sendable {
     public let shortcutCoachStateURL: URL
     private let ioLock = NSLock()
     private let isDefaultStore: Bool
+    /// Save ordering: each snapshot takes the next number when it is serialized, and a write is skipped when a
+    /// newer snapshot has already reached disk, so a debounced background save never lands over a newer one.
+    private let versionLock = NSLock()
+    private var nextStateVersion: UInt64 = 0
+    private var lastWrittenStateVersion: UInt64 = 0 // guarded by ioLock
 
     /// State files that were unreadable and could not be moved aside. Nothing is written over them for
     /// the rest of this run. Shared by every store instance (the controller loads through a second one).
@@ -212,21 +217,38 @@ public final class PersistenceStore: @unchecked Sendable {
 
     public func save(_ state: PersistedState) {
         guard let data = serializeState(state) else { return }
-        saveRawData(data)
+        saveRawData(data, version: reserveStateVersion())
     }
 
-    public func saveRawData(_ data: Data) {
-        if isSaveBlocked { return }
+    /// The order number for a snapshot serialized now. Take it on the thread that serialized the state,
+    /// before handing the data to another queue.
+    public func reserveStateVersion() -> UInt64 {
+        versionLock.lock()
+        defer { versionLock.unlock() }
+        nextStateVersion += 1
+        return nextStateVersion
+    }
+
+    /// Writes serialized state. With a `version` (from `reserveStateVersion`), the write is skipped when a newer
+    /// snapshot was already written. Returns true when the data reached disk.
+    @discardableResult
+    public func saveRawData(_ data: Data, version: UInt64? = nil) -> Bool {
+        if isSaveBlocked { return false }
         ioLock.lock()
         defer { ioLock.unlock() }
+        if let version {
+            if version <= lastWrittenStateVersion { return false }
+            lastWrittenStateVersion = version
+        }
         try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
         let tmp = dataDirectory.appendingPathComponent("state.\(UUID().uuidString).tmp")
         do {
             try data.write(to: tmp, options: .atomic)
             _ = try FileManager.default.replaceItemAt(stateURL, withItemAt: tmp)
+            return true
         } catch {
-            try? data.write(to: stateURL, options: .atomic)
             try? FileManager.default.removeItem(at: tmp)
+            return (try? data.write(to: stateURL, options: .atomic)) != nil
         }
     }
 

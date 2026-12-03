@@ -9,6 +9,7 @@ final class KeySightAppDelegate: NSObject, NSApplicationDelegate {
     private var agentServer: KeySightAgentServer!
     private var distObserver: NSObjectProtocol?
     private var commandSocket: KeySightCommandSocket?
+    private var terminateSignalSource: DispatchSourceSignal?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Single-instance check: if another KeySight is running, tell it to open the HUD and exit cleanly
@@ -30,6 +31,15 @@ final class KeySightAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
 
         controller = KeySightController()
+        // kill, launchctl stop and logout send SIGTERM, which by default ends the process without
+        // applicationWillTerminate. Route it through NSApp.terminate so the last debounced state is saved.
+        signal(SIGTERM, SIG_IGN)
+        let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        term.setEventHandler {
+            MainActor.assumeIsolated { NSApp.terminate(nil) }
+        }
+        term.resume()
+        terminateSignalSource = term
         windowManager = OverlayWindowManager(controller: controller)
         controller.attachWindowManager(windowManager)
         menuBar = MenuBarManager(controller: controller)
@@ -408,6 +418,12 @@ func runSelfTest() -> Int32 {
     let savedText = (try? String(contentsOf: oldDir.appendingPathComponent("state.json"), encoding: .utf8)) ?? ""
     let roundTripDataOK: Bool = reloaded.notice == nil && reloaded.state.cards.count == 1 && reloaded.state.pinnedIDs.count == 2
     check("State: round trip writes schemaVersion and keeps the data", roundTripDataOK && savedText.contains("\"schemaVersion\""))
+    // A debounced snapshot numbered before a newer synchronous save must not land over it.
+    let staleVersion = oldStore.reserveStateVersion()
+    oldStore.save(oldResult.state)
+    let staleWritten = oldStore.saveRawData(Data("{}".utf8), version: staleVersion)
+    let afterStale = (try? String(contentsOf: oldDir.appendingPathComponent("state.json"), encoding: .utf8)) ?? ""
+    check("State: an older snapshot never overwrites a newer save", !staleWritten && afterStale.contains("\"schemaVersion\""))
 
     let badText = "{ \"pinnedIDs\": [\"keep.me\"], \"cards\": { truncated"
     try? badText.write(to: badDir.appendingPathComponent("state.json"), atomically: true, encoding: .utf8)
