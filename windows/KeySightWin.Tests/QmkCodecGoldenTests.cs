@@ -142,10 +142,28 @@ public class KeyCodeMapTests
     [InlineData("Ctrl+Shift+P", new[] { "Ctrl", "Shift", "P" })]
     [InlineData("cmd + option + k", new[] { "Win", "Alt", "K" })]
     [InlineData("Ctrl++", new[] { "Ctrl", "+" })]
+    [InlineData("Ctrl + +", new[] { "Ctrl", "+" })]
+    [InlineData("Ctrl + Shift + +", new[] { "Ctrl", "Shift", "+" })]
+    [InlineData("Win +", new[] { "Win", "+" })]
+    [InlineData("+", new[] { "+" })]
+    [InlineData("Ctrl+ K", new[] { "Ctrl", "K" })]
+    [InlineData("Ctrl+KP+", new[] { "Ctrl", "KP+" })]
     [InlineData("", new string[0])]
     public void ParsesChordStrings(string expr, string[] expected)
     {
         Assert.Equal(expected, KeyCodeMap.ParseStringChordToTokens(expr));
+    }
+
+    [Theory]
+    [InlineData("Ctrl", "+")]
+    [InlineData("Ctrl", "Shift", "+")]
+    [InlineData("Ctrl", "Alt", "K")]
+    [InlineData("Ctrl", "KP+")]
+    [InlineData("Ctrl", "K", "then", "Ctrl", "S")]
+    public void EditorTextRoundTrips(params string[] tokens)
+    {
+        // The shortcut editor shows tokens joined with " + " and parses the text back on save.
+        Assert.Equal(tokens, KeyCodeMap.ParseStringChordToTokens(string.Join(" + ", tokens)));
     }
 
     [Theory]

@@ -284,6 +284,47 @@ public enum KeyCodeMap {
         return labelToKeyCode[trimmed] ?? labelToKeyCode[trimmed.uppercased()]
     }
 
+    /// Splits chord text into raw tokens on whitespace and '+', keeping '+' as a key wherever it is one: "⌘++",
+    /// "⌘ +" (the editor's own space join of ["⌘", "+"]), "⌘ + +" and "+" all end in a "+" token. Labels that
+    /// end in '+' ("KP+") stay whole.
+    public static func splitChordText(_ expr: String) -> [String] {
+        var tokens: [String] = []
+        var cur = ""
+        var expectKey = true      // at the start, or right after a '+' separator: a '+' here is the key
+        var danglingPlus = false  // the last thing seen was a '+' separator with nothing after it yet
+        func flush() {
+            guard !cur.isEmpty else { return }
+            tokens.append(cur)
+            cur = ""
+            expectKey = false
+            danglingPlus = false
+        }
+        let chars = Array(expr)
+        for (i, c) in chars.enumerated() {
+            if c.isWhitespace { flush(); continue }
+            if c != "+" { cur.append(c); continue }
+            if !cur.isEmpty {
+                let atTokenEnd = i + 1 >= chars.count || chars[i + 1].isWhitespace || chars[i + 1] == "+"
+                if atTokenEnd && keyCode(forLabel: cur + "+") != nil {
+                    cur.append("+")
+                    flush()
+                    continue
+                }
+                flush()
+            } else if expectKey {
+                tokens.append("+")
+                expectKey = false
+                danglingPlus = false
+                continue
+            }
+            expectKey = true
+            danglingPlus = true
+        }
+        flush()
+        if danglingPlus { tokens.append("+") }
+        return tokens
+    }
+
     /// The modifier a token names, in any spelling or case KeySight's platforms and agents use ("⌘", "Cmd",
     /// "command", "Win", "super", "meta"; "⌃", "ctrl", "Control"; ...), or nil for a key or separator token.
     public static func modifier(forToken raw: String) -> KeyModifiers? {

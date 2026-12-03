@@ -418,14 +418,56 @@ public static class KeyCodeMap
         return ParseStringChordToTokens(expr);
     }
 
+    /// <summary>
+    /// Splits chord text into raw tokens on whitespace and '+', keeping '+' as a key wherever it is one: "Ctrl++",
+    /// "Ctrl + +" (the editor's own " + " join of ["Ctrl", "+"]), "Ctrl +" and "+" all end in a "+" token. Labels
+    /// that end in '+' ("KP+", "Vol+") stay whole.
+    /// </summary>
+    public static List<string> SplitChordText(string expr)
+    {
+        var tokens = new List<string>();
+        var cur = new System.Text.StringBuilder();
+        bool expectKey = true;      // at the start, or right after a '+' separator: a '+' here is the key
+        bool danglingPlus = false;  // the last thing seen was a '+' separator with nothing after it yet
+        void Flush()
+        {
+            if (cur.Length == 0) return;
+            tokens.Add(cur.ToString());
+            cur.Clear();
+            expectKey = false;
+            danglingPlus = false;
+        }
+        for (int i = 0; i < expr.Length; i++)
+        {
+            char c = expr[i];
+            if (char.IsWhiteSpace(c)) { Flush(); continue; }
+            if (c != '+') { cur.Append(c); continue; }
+            if (cur.Length > 0)
+            {
+                bool atTokenEnd = i + 1 >= expr.Length || char.IsWhiteSpace(expr[i + 1]) || expr[i + 1] == '+';
+                if (atTokenEnd && VkForLabel(cur + "+").HasValue) { cur.Append('+'); Flush(); continue; }
+                Flush();
+            }
+            else if (expectKey)
+            {
+                tokens.Add("+");
+                expectKey = false;
+                danglingPlus = false;
+                continue;
+            }
+            expectKey = true;
+            danglingPlus = true;
+        }
+        Flush();
+        if (danglingPlus) tokens.Add("+");
+        return tokens;
+    }
+
     public static List<string> ParseStringChordToTokens(string expr)
     {
         if (string.IsNullOrWhiteSpace(expr)) return new List<string>();
-        // Preserve trailing literal '+' like "Ctrl++"
-        bool endsWithPlusKey = expr.EndsWith("++", StringComparison.Ordinal) || expr.Trim() == "+";
-        var parts = expr.Split(new[] { '+', ' ' }, StringSplitOptions.RemoveEmptyEntries);
         var outTokens = new List<string>();
-        foreach (var raw in parts)
+        foreach (var raw in SplitChordText(expr))
         {
             string t = raw.Trim();
             string l = t.ToLowerInvariant();
@@ -435,8 +477,6 @@ public static class KeyCodeMap
             else if (l is "win" or "super" or "meta" or "cmd" or "command") outTokens.Add("Win");
             else outTokens.Add(NormalizeKeyLabel(t));
         }
-        if (endsWithPlusKey && (outTokens.Count == 0 || outTokens[^1] != "+"))
-            outTokens.Add("+");
         return outTokens;
     }
 }

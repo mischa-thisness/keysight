@@ -28,10 +28,14 @@ public final class ShortcutEditorVM: ObservableObject {
         }
     }
 
+    /// The tokens in `tokensText`. A '+' key survives the round trip from `ex.tokens.joined(separator: " ")`.
     public var parsedTokens: [String] {
-        tokensText
-            .split(whereSeparator: { $0 == " " || $0 == "+" })
-            .map { KeyCodeMap.normalizeKeyLabel(String($0)) }
+        Self.parseTokensText(tokensText)
+    }
+
+    nonisolated static func parseTokensText(_ text: String) -> [String] {
+        KeyCodeMap.splitChordText(text)
+            .map { KeyCodeMap.normalizeKeyLabel($0) }
             .filter { !$0.isEmpty }
     }
 

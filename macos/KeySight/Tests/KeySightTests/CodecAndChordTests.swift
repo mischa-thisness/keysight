@@ -146,6 +146,23 @@ final class KeyCodeMapTests: XCTestCase {
         XCTAssertEqual(KeyCodeMap.normalizedModifierTokens(["control", "Win", "k"]), ["⌃", "⌘", "k"])
     }
 
+    func testChordTextKeepsThePlusKey() {
+        XCTAssertEqual(KeyCodeMap.splitChordText("⌘++"), ["⌘", "+"])
+        XCTAssertEqual(KeyCodeMap.splitChordText("⌘ +"), ["⌘", "+"])
+        XCTAssertEqual(KeyCodeMap.splitChordText("⌘ + +"), ["⌘", "+"])
+        XCTAssertEqual(KeyCodeMap.splitChordText("+"), ["+"])
+        XCTAssertEqual(KeyCodeMap.splitChordText("⌘ + ⇧ + P"), ["⌘", "⇧", "P"])
+        XCTAssertEqual(KeyCodeMap.splitChordText("⌘+KP+"), ["⌘", "KP+"])
+        XCTAssertEqual(KeyCodeMap.splitChordText("⌘+ K"), ["⌘", "K"])
+    }
+
+    func testShortcutEditorTextRoundTrips() {
+        // The editor shows `tokens.joined(separator: " ")` and parses the text back on save.
+        for tokens in [["⌘", "+"], ["⌃", "⇧", "+"], ["⌘", "⇧", "P"], ["⌘", "K", "then", "⌘", "S"], ["⌃", "KP+"]] {
+            XCTAssertEqual(ShortcutEditorVM.parseTokensText(tokens.joined(separator: " ")), tokens)
+        }
+    }
+
     func testAgentTokensArrayIsNormalized() {
         XCTAssertEqual(KeySightAgentServer.parseTokensArg(["control", " shift ", "k"]), ["⌃", "⇧", "k"])
     }
