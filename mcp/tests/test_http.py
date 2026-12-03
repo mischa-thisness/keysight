@@ -147,6 +147,92 @@ class RemoteModeTests(IsolatedConfigTestCase):
         self.assertIn("all interfaces", proc.stderr)
 
 
+class ResourceLimitTests(IsolatedConfigTestCase):
+    """Connection cap, SSE listener cap and the whole-request deadline (with a 1 s deadline for speed)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        saved = ks.REQUEST_DEADLINE
+        ks.REQUEST_DEADLINE = 1.0
+        self.addCleanup(setattr, ks, "REQUEST_DEADLINE", saved)
+        self.srv = ks.make_http_server("127.0.0.1", 0, self.engine)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+        def stop() -> None:
+            self.srv.shutdown()
+            self.srv.server_close()
+
+        self.addCleanup(stop)
+        self.port = self.engine.port
+        self.token = self.store.load_or_create_local_token()
+
+    def _open(self) -> "socket.socket":
+        import socket
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=5.0)
+        self.addCleanup(s.close)
+        return s
+
+    def _read_all(self, s: "socket.socket") -> bytes:
+        out = b""
+        while True:
+            try:
+                chunk = s.recv(4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            out += chunk
+        return out
+
+    @staticmethod
+    def _recv_until(s: "socket.socket", marker: bytes) -> bytes:
+        out = b""
+        while marker not in out:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            out += chunk
+        return out
+
+    def test_slow_request_is_cut_off_at_the_deadline(self) -> None:
+        import time
+        s = self._open()
+        s.sendall(b"GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n" % self.port)  # headers never finish
+        t0 = time.monotonic()
+        self.assertEqual(self._read_all(s), b"")
+        self.assertLess(time.monotonic() - t0, 4.0)
+
+    def test_connection_cap_answers_503(self) -> None:
+        import time
+        idle = [self._open() for _ in range(ks.MAX_HTTP_CONNECTIONS)]
+        time.sleep(0.3)
+        extra = self._open()
+        self.assertIn(b"too_many_connections", self._read_all(extra))
+        for s in idle:
+            s.close()
+        time.sleep(1.5)  # the deadline frees the slots of connections that never sent a request
+        code = urllib.request.urlopen(urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/v1/status", headers={"Authorization": f"Bearer {self.token}"}), timeout=5).status
+        self.assertEqual(code, 200)
+
+    def test_sse_cap_is_enforced_before_any_data(self) -> None:
+        streams = []
+        for _ in range(ks.MAX_SSE_CLIENTS):
+            s = self._open()
+            s.sendall(b"GET /api/v1/events HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nAuthorization: Bearer %s\r\n\r\n" % (self.port, self.token.encode()))
+            self.assertIn(b"event: status", self._recv_until(s, b"event: status"))
+            streams.append(s)
+        extra = self._open()
+        extra.sendall(b"GET /api/v1/events HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nAuthorization: Bearer %s\r\n\r\n" % (self.port, self.token.encode()))
+        reply = self._read_all(extra)
+        self.assertTrue(reply.startswith(b"HTTP/1.1 503"), reply[:40])
+        self.assertIn(b"too_many_sse_clients", reply)
+        self.assertNotIn(b"event: status", reply)
+        # Events still reach the connected listeners through their bounded queues.
+        self.engine.store.emit_sse("status", {"probe": 1})
+        self.assertIn(b'"probe":1', self._recv_until(streams[0], b'"probe":1'))
+
+
 class RoutingTests(HttpServerTestCase):
     def test_manifest_with_no_store(self) -> None:
         code, hdrs, _ = self.http("GET", "/.well-known/agent.json")

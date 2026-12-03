@@ -419,6 +419,9 @@ public final class KeySightAgentServer: @unchecked Sendable {
     public static let flashConfirmTimeout: TimeInterval = 30
     private let flashConfirmLock = NSLock()
     private var sseClients: [Int32] = []
+    /// SSE streams that passed the cap but are still sending their first frame (guarded by sseLock).
+    private var sseReserved = 0
+    private let connectionSlots = DispatchSemaphore(value: KeySightAgentServer.maxConnections)
     public private(set) var port: UInt16
 
     public init(controller: KeySightController) {
@@ -687,11 +690,32 @@ public final class KeySightAgentServer: @unchecked Sendable {
             inet_ntop(AF_INET, &sinAddr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
             let remoteIP = String(cString: ipBuf)
 
+            // At most maxConnections are served at once (SSE streams included); the rest get an immediate 503.
+            guard connectionSlots.wait(timeout: .now()) == .success else {
+                var sendTimeout = timeval(tv_sec: 1, tv_usec: 0)
+                setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, socklen_t(MemoryLayout<timeval>.size))
+                _ = sendAll(fd: cfd, data: Self.tooManyConnectionsResponse)
+                Darwin.close(cfd)
+                continue
+            }
+            let slots = connectionSlots
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                defer { slots.signal() }
                 self?.handleConnection(fd: cfd, remoteIP: remoteIP)
             }
         }
     }
+
+    /// At most this many connections are served at once (SSE streams included).
+    public static let maxConnections = 32
+    /// At most this many of them may be SSE streams; the cap is checked before anything is written.
+    public static let maxSSEClients = 16
+    /// Headers and body of a request must arrive within this many seconds, however slowly they trickle in.
+    public static let requestDeadline: TimeInterval = 10
+
+    private static let tooManyConnectionsResponse = Data(
+        ("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\n" +
+         "Retry-After: 1\r\nContent-Length: 43\r\nConnection: close\r\n\r\n{\"ok\":false,\"error\":\"too_many_connections\"}").utf8)
 
     private func handleConnection(fd: Int32, remoteIP: String) {
         var keepOpenForSSE = false
@@ -708,7 +732,15 @@ public final class KeySightAgentServer: @unchecked Sendable {
         var contentLength = 0
         let maxBytes = 524288
 
+        // SO_RCVTIMEO alone bounds each recv, not the request: a client could trickle one byte every few
+        // seconds. Shrink the receive timeout to whatever is left of the whole-request deadline instead.
+        let deadline = Date().addingTimeInterval(Self.requestDeadline)
         while raw.count < maxBytes {
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 { return }
+            var left = timeval(tv_sec: Int(remaining), tv_usec: Int32((remaining - floor(remaining)) * 1_000_000))
+            if left.tv_sec == 0 && left.tv_usec == 0 { left.tv_usec = 1000 }
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &left, socklen_t(MemoryLayout<timeval>.size))
             let n = Darwin.recv(fd, &buf, buf.count, 0)
             if n <= 0 { break }
             raw.append(contentsOf: buf[0..<n])
@@ -861,23 +893,32 @@ public final class KeySightAgentServer: @unchecked Sendable {
     }
 
     private func serveSSE(fd: Int32) {
+        // The cap is checked, and the slot taken, before anything is written. Until the status frame has gone
+        // out the fd is only reserved here; broadcasts start once it is in sseClients.
+        sseLock.lock()
+        if sseClients.count + sseReserved >= Self.maxSSEClients {
+            sseLock.unlock()
+            sendHTTP(fd: fd, status: 503, contentType: "application/json",
+                     body: Data("{\"ok\":false,\"error\":\"too_many_sse_clients\"}".utf8), extraHeaders: [:], isHead: false)
+            Darwin.close(fd)
+            return
+        }
+        sseReserved += 1
+        sseLock.unlock()
+
         let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-transform\r\nX-Content-Type-Options: nosniff\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n"
-        guard sendAll(fd: fd, data: Data(hdr.utf8)) else { Darwin.close(fd); return }
         // The SSE status leaves out the active app, so a listener cannot follow which app the user is in.
         var initStatus = buildStatusPayload(includeSources: true)
         initStatus.removeValue(forKey: "active_app")
         let initStr = Self.encodeJSONString(initStatus, pretty: false)
         let initEvt = "event: status\ndata: \(initStr.replacingOccurrences(of: "\n", with: " "))\n\n"
-        guard sendAll(fd: fd, data: Data(initEvt.utf8)) else { Darwin.close(fd); return }
+        let opened = sendAll(fd: fd, data: Data(hdr.utf8)) && sendAll(fd: fd, data: Data(initEvt.utf8))
 
         sseLock.lock()
-        if sseClients.count >= 16 {
-            sseLock.unlock()
-            Darwin.close(fd)
-            return
-        }
-        sseClients.append(fd)
+        sseReserved -= 1
+        if opened { sseClients.append(fd) }
         sseLock.unlock()
+        guard opened else { Darwin.close(fd); return }
 
         while true {
             Thread.sleep(forTimeInterval: 20.0)

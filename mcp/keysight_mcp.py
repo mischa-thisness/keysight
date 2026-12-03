@@ -30,6 +30,7 @@ import json
 import math
 import os
 import platform
+import queue
 import re
 import secrets
 import socket
@@ -46,6 +47,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 DEFAULT_PORT = 18430
+
+# Resource limits of the --http server (the same in the desktop apps): at most MAX_HTTP_CONNECTIONS requests
+# in flight (SSE streams included), at most MAX_SSE_CLIENTS of them event streams, and every request's
+# headers and body must arrive within REQUEST_DEADLINE seconds.
+MAX_HTTP_CONNECTIONS = 32
+MAX_SSE_CLIENTS = 16
+SSE_QUEUE_LIMIT = 64
+REQUEST_DEADLINE = 10.0
 
 
 # ---------------------------------------------------------------------------
@@ -998,14 +1007,25 @@ class KeySightStore:
     def emit_sse(self, event_name: str, payload: Dict[str, Any]) -> None:
         line = f"event: {event_name}\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n".encode("utf-8")
         with self._sse_lock:
-            dead = []
             for q in self._sse_listeners:
                 try:
-                    q.append(line)
-                except Exception:
-                    dead.append(q)
-            for d in dead:
-                self._sse_listeners.remove(d)
+                    q.put_nowait(line)
+                except queue.Full:
+                    pass  # a listener that stopped reading misses events instead of growing without bound
+
+    def add_sse_listener(self) -> Optional["queue.Queue[bytes]"]:
+        """Registers an SSE listener, or returns None when MAX_SSE_CLIENTS are already connected."""
+        with self._sse_lock:
+            if len(self._sse_listeners) >= MAX_SSE_CLIENTS:
+                return None
+            q: "queue.Queue[bytes]" = queue.Queue(maxsize=SSE_QUEUE_LIMIT)
+            self._sse_listeners.append(q)
+            return q
+
+    def remove_sse_listener(self, q: "queue.Queue[bytes]") -> None:
+        with self._sse_lock:
+            if q in self._sse_listeners:
+                self._sse_listeners.remove(q)
 
     def try_named_pipe_overlay(self, verb: str, query: str = "") -> Optional[Dict[str, Any]]:
         """Optional fast path on Windows to forward overlay actions to KeySightWin Named Pipe if running."""
@@ -1845,6 +1865,30 @@ def make_http_server(host: str, port: int, engine: KeySightMcpEngine,
 
     class KeySightHTTPHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = REQUEST_DEADLINE  # per socket operation; _deadline below bounds the whole request
+
+        def setup(self) -> None:
+            super().setup()
+            # Headers and body must be complete within REQUEST_DEADLINE seconds, however slowly they trickle in.
+            self._deadline: Optional[threading.Timer] = threading.Timer(REQUEST_DEADLINE, self._abort_slow_request)
+            self._deadline.daemon = True
+            self._deadline.start()
+
+        def _abort_slow_request(self) -> None:
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        def _request_received(self) -> None:
+            """The request is fully read: from here on only the response (or an SSE stream) is left."""
+            if self._deadline is not None:
+                self._deadline.cancel()
+                self._deadline = None
+
+        def finish(self) -> None:
+            self._request_received()
+            super().finish()
 
         def log_message(self, format: str, *args: Any) -> None:
             return
@@ -1935,6 +1979,7 @@ def make_http_server(host: str, port: int, engine: KeySightMcpEngine,
             self.do_GET()
 
         def do_DELETE(self) -> None:
+            self._request_received()
             if not self._check_security():
                 return
             route, _ = self._parse_route()
@@ -1944,6 +1989,7 @@ def make_http_server(host: str, port: int, engine: KeySightMcpEngine,
             self._send_json(405, {"ok": False, "error": "method_not_allowed"})
 
         def do_GET(self) -> None:
+            self._request_received()
             if not self._check_security():
                 return
             route, qp = self._parse_route()
@@ -1973,43 +2019,37 @@ def make_http_server(host: str, port: int, engine: KeySightMcpEngine,
 
             if route == "api/v1/events":
                 once = qp.get("once") == "1"
+                # The listener cap is checked before anything is written.
+                queue_ = None if once else engine.store.add_sse_listener()
+                if not once and queue_ is None:
+                    self._send_json(503, {"ok": False, "error": "too_many_sse_clients"})
+                    return
                 self.close_connection = True
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                self.send_header("Cache-Control", "no-cache, no-transform")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Connection", "close" if once else "keep-alive")
-                self.end_headers()
-                init_frame = f"event: status\ndata: {json.dumps(engine.sse_status_payload(), separators=(',', ':'))}\n\n".encode("utf-8")
                 try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache, no-transform")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Connection", "close" if once else "keep-alive")
+                    self.end_headers()
+                    init_frame = f"event: status\ndata: {json.dumps(engine.sse_status_payload(), separators=(',', ':'))}\n\n".encode("utf-8")
                     self.wfile.write(init_frame)
                     self.wfile.flush()
-                except Exception:
-                    return
-                if once:
-                    return
-                queue: List[bytes] = []
-                with engine.store._sse_lock:
-                    engine.store._sse_listeners.append(queue)
-                last_ping = time.monotonic()
-                try:
+                    if queue_ is None:
+                        return
                     while True:
-                        if queue:
-                            chunk = queue.pop(0)
-                            self.wfile.write(chunk)
-                            self.wfile.flush()
-                        elif time.monotonic() - last_ping >= 20.0:
-                            last_ping = time.monotonic()
-                            self.wfile.write(b": ping\n\n")
-                            self.wfile.flush()
-                        else:
-                            time.sleep(0.15)
+                        # Blocks until an event arrives; a ping every 20 s detects clients that went away.
+                        try:
+                            chunk = queue_.get(timeout=20.0)
+                        except queue.Empty:
+                            chunk = b": ping\n\n"
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
                 except Exception:
                     pass
                 finally:
-                    with engine.store._sse_lock:
-                        if queue in engine.store._sse_listeners:
-                            engine.store._sse_listeners.remove(queue)
+                    if queue_ is not None:
+                        engine.store.remove_sse_listener(queue_)
                 return
 
             if route == "api/v1/status":
@@ -2055,6 +2095,7 @@ def make_http_server(host: str, port: int, engine: KeySightMcpEngine,
                 self._send_json(400, {"ok": False, "error": "payload_too_large"})
                 return
             raw_body = self.rfile.read(cl) if cl > 0 else b""
+            self._request_received()
 
             if route == "mcp":
                 extra = {"Mcp-Session-Id": engine.session_id}
@@ -2105,6 +2146,34 @@ def make_http_server(host: str, port: int, engine: KeySightMcpEngine,
             if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
                 self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             super().server_bind()
+
+        # At most MAX_HTTP_CONNECTIONS connections are served at once (SSE streams included); the rest get
+        # an immediate 503 instead of a thread each.
+        _slots = threading.BoundedSemaphore(MAX_HTTP_CONNECTIONS)
+
+        def process_request(self, request: Any, client_address: Any) -> None:
+            if not self._slots.acquire(blocking=False):
+                if not isinstance(request, ssl.SSLSocket):
+                    try:
+                        request.settimeout(1.0)
+                        request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\n"
+                                        b"Content-Length: 43\r\nRetry-After: 1\r\nConnection: close\r\n\r\n"
+                                        b'{"ok":false,"error":"too_many_connections"}')
+                    except OSError:
+                        pass
+                self.shutdown_request(request)
+                return
+            try:
+                super().process_request(request, client_address)
+            except BaseException:
+                self._slots.release()
+                raise
+
+        def process_request_thread(self, request: Any, client_address: Any) -> None:
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                self._slots.release()
 
         def handle_error(self, request: Any, client_address: Any) -> None:
             # Failed TLS handshakes, plain HTTP sent to the HTTPS port and dropped connections are routine.

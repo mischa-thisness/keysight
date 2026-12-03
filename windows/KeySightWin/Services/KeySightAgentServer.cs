@@ -892,6 +892,20 @@ public sealed class KeySightAgentServer : IDisposable
     // HTTP Listener & SSE Server
     // -----------------------------------------------------------------------
 
+    /// <summary>At most this many connections are served at once (SSE streams included); the rest get an immediate 503.</summary>
+    public const int MaxConnections = 32;
+    /// <summary>At most this many of them may be SSE streams; the cap is checked before anything is written.</summary>
+    public const int MaxSseClients = 16;
+    /// <summary>Headers and body of a request must arrive within this time, however slowly they trickle in.</summary>
+    public static readonly TimeSpan RequestDeadline = TimeSpan.FromSeconds(10);
+
+    private readonly SemaphoreSlim _connectionSlots = new(MaxConnections, MaxConnections);
+    private int _sseCount;
+
+    private static readonly byte[] TooManyConnectionsResponse = Encoding.ASCII.GetBytes(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\n" +
+        "Retry-After: 1\r\nContent-Length: 43\r\nConnection: close\r\n\r\n{\"ok\":false,\"error\":\"too_many_connections\"}");
+
     private async Task AcceptLoopAsync(CancellationToken ct)
     {
         while (!ct.IsCancellationRequested && _listener != null)
@@ -902,7 +916,29 @@ public sealed class KeySightAgentServer : IDisposable
                 client = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
             }
             catch { break; }
-            _ = Task.Run(() => HandleClientAsync(client, ct), ct);
+            if (!_connectionSlots.Wait(0))
+            {
+                _ = Task.Run(() => RejectBusyAsync(client));
+                continue;
+            }
+            _ = Task.Run(async () =>
+            {
+                try { await HandleClientAsync(client, ct).ConfigureAwait(false); }
+                finally { _connectionSlots.Release(); }
+            });
+        }
+    }
+
+    private static async Task RejectBusyAsync(TcpClient client)
+    {
+        using (client)
+        {
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+                await client.GetStream().WriteAsync(TooManyConnectionsResponse, cts.Token).ConfigureAwait(false);
+            }
+            catch { }
         }
     }
 
@@ -929,10 +965,13 @@ public sealed class KeySightAgentServer : IDisposable
                 var chunk = new byte[8192];
                 int headerEnd = -1;
                 int contentLength = 0;
+                // ReceiveTimeout does not apply to async reads: bound the whole request explicitly.
+                using var readDeadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                readDeadline.CancelAfter(RequestDeadline);
 
                 while (reqMs.Length < maxRequestBytes)
                 {
-                    int read = await stream.ReadAsync(chunk, ct).ConfigureAwait(false);
+                    int read = await stream.ReadAsync(chunk, readDeadline.Token).ConfigureAwait(false);
                     if (read <= 0) break;
                     reqMs.Write(chunk, 0, read);
                     var arr = reqMs.GetBuffer();
@@ -1142,13 +1181,26 @@ public sealed class KeySightAgentServer : IDisposable
 
     private async Task HandleSseClientAsync(NetworkStream stream, CancellationToken ct)
     {
-        if (_sseClients.Count >= 16)
+        // Reserve a stream slot atomically, before anything is written.
+        if (Interlocked.Increment(ref _sseCount) > MaxSseClients)
         {
+            Interlocked.Decrement(ref _sseCount);
             var full = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"too_many_sse_clients\"}");
             await WriteHttpResponseAsync(stream, 503, "application/json", full, null, false, ct).ConfigureAwait(false);
             return;
         }
+        try
+        {
+            await StreamSseAsync(stream, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _sseCount);
+        }
+    }
 
+    private async Task StreamSseAsync(NetworkStream stream, CancellationToken ct)
+    {
         var hdr = Encoding.ASCII.GetBytes(
             "HTTP/1.1 200 OK\r\n" +
             "Content-Type: text/event-stream; charset=utf-8\r\n" +
