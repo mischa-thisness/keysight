@@ -611,6 +611,27 @@ def utc_now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def record_activity_day(stats: Dict[str, Any], today: Optional[datetime.date] = None) -> bool:
+    """Count a local day as active in trainer stats (daily_streak_days / last_active_day).
+
+    Called when a drill is recorded, never at load, matching the native apps: launching alone is not
+    activity, and a long-running process rolls the streak over at midnight. True when anything changed.
+    """
+    day = today or datetime.date.today()
+    today_s = day.isoformat()
+    last = str(stats.get("last_active_day") or "")
+    if last == today_s:
+        return False
+    yesterday_s = (day - datetime.timedelta(days=1)).isoformat()
+    try:
+        streak = max(1, int(stats.get("daily_streak_days", 1)))
+    except (TypeError, ValueError):
+        streak = 1
+    stats["daily_streak_days"] = streak + 1 if last == yesterday_s else 1
+    stats["last_active_day"] = today_s
+    return True
+
+
 def parse_tokens(val: Any) -> List[str]:
     if isinstance(val, list):
         return [str(x).strip() for x in val if str(x).strip()]
@@ -1132,6 +1153,7 @@ class KeySightStore:
             raw.setdefault("total_shortcuts_used_live", 0)
             raw.setdefault("total_mouse_misses_caught", 0)
             raw.setdefault("daily_streak_days", 1)
+            raw.setdefault("last_active_day", "")
             return raw
         return {
             "cards": {},
@@ -1140,6 +1162,7 @@ class KeySightStore:
             "total_shortcuts_used_live": 0,
             "total_mouse_misses_caught": 0,
             "daily_streak_days": 1,
+            "last_active_day": "",
             "live_id_scheme": LIVE_ID_SCHEME,
             "updated_utc": utc_now_iso(),
         }
@@ -1819,6 +1842,7 @@ class KeySightMcpEngine:
                 card["ease_factor"] = round(ef, 3)
                 next_dt = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=float(card["interval_days"]))
                 card["next_review_utc"] = next_dt.isoformat().replace("+00:00", "Z")
+                record_activity_day(st)
                 newly_mastered = False
                 if is_correct and card["streak"] >= 3 and target["id"] not in mastered:
                     mastered.append(target["id"])

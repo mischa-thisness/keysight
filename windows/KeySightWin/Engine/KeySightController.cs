@@ -136,7 +136,6 @@ public sealed class KeySightController : IDisposable
         if (Enum.TryParse<HudScope>(State.Settings.DefaultScope, out var saved))
             HudScope = saved;
 
-        UpdateDailyStreak();
         // Once, synchronously, so the catalog is complete at launch; every later parse runs off the UI thread.
         ApplyLiveResult(LiveParser.ParseAll(includeInitialWin32Probes));
         RefreshRunningApps();
@@ -1102,6 +1101,7 @@ public sealed class KeySightController : IDisposable
         {
             int quality = ArenaHintLevel == 0 ? (reactionMs < 2500 ? 5 : 4) : (ArenaHintLevel == 1 ? 3 : 2);
             card.RecordDrill(quality, reactionMs);
+            NoteActivityDay();
             ArenaSessionRight++;
             ArenaSessionTotal++;
             ArenaSessionStreak++;
@@ -1128,6 +1128,7 @@ public sealed class KeySightController : IDisposable
         else
         {
             card.RecordDrill(1, reactionMs);
+            NoteActivityDay();
             ArenaSessionTotal++;
             ArenaSessionStreak = 0;
             ArenaLastWrongTokens = pressedChord.Tokens;
@@ -1147,6 +1148,7 @@ public sealed class KeySightController : IDisposable
             State.Cards[CurrentDrillItem.Id] = card;
         }
         card.RecordDrill(ok ? 4 : 1, (DateTime.UtcNow - _cardPresentedAt).TotalMilliseconds);
+        NoteActivityDay();
         ArenaSessionTotal++;
         if (ok) { ArenaSessionRight++; ArenaSessionStreak++; }
         else ArenaSessionStreak = 0;
@@ -1168,6 +1170,7 @@ public sealed class KeySightController : IDisposable
             State.Cards[CurrentDrillItem.Id] = card;
         }
         card.RecordDrill(knewIt ? 4 : 1);
+        NoteActivityDay();
         ArenaSessionTotal++;
         if (knewIt)
         {
@@ -1218,6 +1221,7 @@ public sealed class KeySightController : IDisposable
             State.Cards[match.Id] = card;
         }
         card.RecordRealWorldUse();
+        NoteActivityDay();
         State.TotalShortcutsUsedLive++;
         bool wasAlreadyMastered = IsMastered(match.Id);
         bool graduated = CheckAutoMaster(match, card, fromLiveUse: true);
@@ -1310,15 +1314,9 @@ public sealed class KeySightController : IDisposable
         _toastTimer.Start();
     }
 
-    private void UpdateDailyStreak()
-    {
-        string today = DateTime.Now.ToString("yyyy-MM-dd");
-        if (State.LastActiveDay == today) return;
-        string yesterday = DateTime.Now.AddDays(-1).ToString("yyyy-MM-dd");
-        State.DailyStreakDays = State.LastActiveDay == yesterday ? State.DailyStreakDays + 1 : 1;
-        State.LastActiveDay = today;
-        SaveState();
-    }
+    /// Drills and real-world uses are what count as an active day (see PersistedState.RecordActivityDay);
+    /// every caller saves state right after.
+    private void NoteActivityDay() => State.RecordActivityDay(DateTime.Now);
 
     public void ScheduleSaveState()
     {

@@ -56,7 +56,6 @@ public sealed class PersistenceStore
         {
             var fresh = new PersistedState();
             if (_isDefaultStore) ImportFromShortcutCoachIfPresent(fresh);
-            UpdateDailyStreak(fresh);
             return fresh;
         }
 
@@ -86,7 +85,6 @@ public sealed class PersistenceStore
                     KeepCopyOfNewerState(loaded.SchemaVersion);
                 Migrate(loaded);
                 ApplyUsageRetention(loaded, DateTime.UtcNow);
-                UpdateDailyStreak(loaded);
                 return loaded;
             }
             reason = "it does not contain a state object";
@@ -117,12 +115,7 @@ public sealed class PersistenceStore
         if (_isDefaultStore) Log(msg);
     }
 
-    private static PersistedState FreshFallback()
-    {
-        var fallback = new PersistedState();
-        UpdateDailyStreak(fallback);
-        return fallback;
-    }
+    private static PersistedState FreshFallback() => new();
 
     /// <summary>Upgrades a decoded state to <see cref="PersistedState.CurrentSchemaVersion"/>, one version at a time.</summary>
     internal static void Migrate(PersistedState state)
@@ -250,22 +243,6 @@ public sealed class PersistenceStore
         }
         catch { }
         return null;
-    }
-
-    private static void UpdateDailyStreak(PersistedState state)
-    {
-        string today = DateTime.Now.ToString("yyyy-MM-dd");
-        if (string.IsNullOrEmpty(state.LastActiveDay))
-        {
-            state.LastActiveDay = today;
-            state.DailyStreakDays = Math.Max(1, state.DailyStreakDays);
-        }
-        else if (state.LastActiveDay != today)
-        {
-            string yesterday = DateTime.Now.AddDays(-1).ToString("yyyy-MM-dd");
-            state.DailyStreakDays = state.LastActiveDay == yesterday ? state.DailyStreakDays + 1 : 1;
-            state.LastActiveDay = today;
-        }
     }
 
     private static void ImportFromShortcutCoachIfPresent(PersistedState state)

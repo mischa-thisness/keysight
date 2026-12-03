@@ -216,6 +216,22 @@ class ToolTests(IsolatedConfigTestCase):
             self.assertEqual(out["error"], "app_not_found", action)
         self.assertIn(sid, self.store.load_trainer_stats()["cards"])
 
+    def test_daily_streak_counts_drills_not_loads(self) -> None:
+        import datetime
+        d = datetime.date(2026, 3, 10)
+        st = {"daily_streak_days": 4, "last_active_day": "2026-03-09"}
+        self.assertTrue(ks.record_activity_day(st, d))
+        self.assertEqual((st["daily_streak_days"], st["last_active_day"]), (5, "2026-03-10"))
+        self.assertFalse(ks.record_activity_day(st, d))  # same day: unchanged
+        self.assertEqual(st["daily_streak_days"], 5)
+        self.assertTrue(ks.record_activity_day(st, d + datetime.timedelta(days=2)))  # a missed day resets
+        self.assertEqual(st["daily_streak_days"], 1)
+        # Loading stats is not activity; a submitted answer is.
+        self.assertEqual(self.store.load_trainer_stats().get("last_active_day"), "")
+        ok, nc = self.engine.execute_tool("keysight_trainer", {"action": "next_card"})
+        self.engine.execute_tool("keysight_trainer", {"action": "submit_answer", "shortcut_id": nc["card"]["shortcut_id"], "correct": True})
+        self.assertEqual(self.store.load_trainer_stats()["last_active_day"], datetime.date.today().isoformat())
+
     def test_reload(self) -> None:
         ok, out = self.engine.execute_tool("keysight_reload", {})
         self.assertTrue(ok)

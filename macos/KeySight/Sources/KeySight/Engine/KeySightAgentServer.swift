@@ -471,6 +471,7 @@ public enum KeySightSharedConfig {
             "total_shortcuts_used_live": state.totalShortcutsUsedLive,
             "total_mouse_misses_caught": state.totalMouseMissesCaught,
             "daily_streak_days": state.dailyStreakDays,
+            "last_active_day": state.lastActiveDay,
             "session_right": sessionRight,
             "session_total": sessionTotal,
             "session_streak": sessionStreak,
@@ -1907,6 +1908,7 @@ public final class KeySightAgentServer: @unchecked Sendable {
                 var card = ctrl.state.cards[target.id] ?? SM2CardState()
                 card.recordDrill(quality: quality, reactionMs: reactionMs)
                 ctrl.state.cards[target.id] = card
+                ctrl.state.recordActivityDay()
                 var newlyMastered = false
                 if isCorrect && card.streak >= 3 && !ctrl.state.masteredIDs.contains(target.id) {
                     ctrl.state.masteredIDs.append(target.id)

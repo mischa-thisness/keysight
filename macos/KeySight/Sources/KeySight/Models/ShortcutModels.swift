@@ -533,6 +533,24 @@ public struct PersistedState: Codable, Sendable {
         lastActiveDay = try c.value(.lastActiveDay, or: d.lastActiveDay)
         pendingLiveIDMigration = try c.value(.pendingLiveIDMigration, or: d.pendingLiveIDMigration)
     }
+
+    /// Counts the local day of `now` as active. Called whenever a drill or a real-world use is recorded (never
+    /// at load, so launching alone is not activity), which also rolls the streak over at midnight in an
+    /// instance that runs for days. Returns true when the streak or day changed.
+    @discardableResult
+    public mutating func recordActivityDay(now: Date = Date(), calendar: Calendar = .current) -> Bool {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.calendar = Calendar(identifier: .gregorian)
+        fmt.timeZone = calendar.timeZone
+        fmt.dateFormat = "yyyy-MM-dd"
+        let today = fmt.string(from: now)
+        if lastActiveDay == today { return false }
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: now).map { fmt.string(from: $0) }
+        dailyStreakDays = (yesterday != nil && lastActiveDay == yesterday) ? max(1, dailyStreakDays) + 1 : 1
+        lastActiveDay = today
+        return true
+    }
 }
 
 // MARK: - Hex Color Helper

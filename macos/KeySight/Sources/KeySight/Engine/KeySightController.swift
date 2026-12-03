@@ -1058,6 +1058,7 @@ public final class KeySightController: ObservableObject {
             var card = state.cards[target.id] ?? SM2CardState()
             card.recordDrill(quality: 1)
             state.cards[target.id] = card
+            state.recordActivityDay()
             scheduleSaveState()
             return true
         }
@@ -1083,6 +1084,7 @@ public final class KeySightController: ObservableObject {
         arenaSessionTotal += 1
         var card = state.cards[item.id] ?? SM2CardState()
         card.recordDrill(quality: quality, reactionMs: reactionMs)
+        state.recordActivityDay()
         if correct {
             arenaSessionRight += 1
             arenaSessionStreak += 1
@@ -1145,6 +1147,7 @@ public final class KeySightController: ObservableObject {
         var card = state.cards[matched.id] ?? SM2CardState()
         card.recordRealWorldUse()
         state.cards[matched.id] = card
+        state.recordActivityDay()
         state.totalShortcutsUsedLive += 1
 
         let wasAlreadyMastered = state.masteredIDs.contains(matched.id)

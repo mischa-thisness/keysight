@@ -76,7 +76,6 @@ public final class PersistenceStore: @unchecked Sendable {
             }
             Self.migrate(&loaded)
             Self.applyUsageRetention(&loaded)
-            updateDailyStreak(&loaded)
             return (loaded, notice)
         } catch {
             // Unreadable content: keep the original under another name instead of overwriting it on the next save.
@@ -178,7 +177,6 @@ public final class PersistenceStore: @unchecked Sendable {
     private func freshState() -> PersistedState {
         var fresh = PersistedState()
         if isDefaultStore { importFromShortcutCoachIfPresent(&fresh) }
-        updateDailyStreak(&fresh)
         return fresh
     }
 
@@ -270,25 +268,6 @@ public final class PersistenceStore: @unchecked Sendable {
         } catch {
             try? data.write(to: statusURL, options: .atomic)
             try? FileManager.default.removeItem(at: tmp)
-        }
-    }
-
-    private func updateDailyStreak(_ state: inout PersistedState) {
-        let fmt = DateFormatter()
-        fmt.dateFormat = "yyyy-MM-dd"
-        let today = fmt.string(from: Date())
-        if state.lastActiveDay.isEmpty {
-            state.lastActiveDay = today
-            state.dailyStreakDays = 1
-        } else if state.lastActiveDay != today {
-            if let prev = fmt.date(from: state.lastActiveDay),
-               let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: Date()),
-               Calendar.current.isDate(prev, inSameDayAs: yesterday) {
-                state.dailyStreakDays += 1
-            } else {
-                state.dailyStreakDays = 1
-            }
-            state.lastActiveDay = today
         }
     }
 

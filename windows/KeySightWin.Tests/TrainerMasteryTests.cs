@@ -39,3 +39,36 @@ public class TrainerMasteryTests
         Assert.True(KeySightController.ShouldAutoMaster(card, autoMasterAfterUses: 5, fromLiveUse: false));
     }
 }
+
+/// <summary>The daily streak advances on recorded activity, once per local day, and rolls over at midnight.</summary>
+public class DailyStreakTests
+{
+    [Fact]
+    public void ConsecutiveDaysExtendTheStreak()
+    {
+        var st = new PersistedState { DailyStreakDays = 4, LastActiveDay = "2026-03-09" };
+        Assert.True(st.RecordActivityDay(new DateTime(2026, 3, 10, 0, 5, 0)));
+        Assert.Equal(5, st.DailyStreakDays);
+        Assert.Equal("2026-03-10", st.LastActiveDay);
+        Assert.False(st.RecordActivityDay(new DateTime(2026, 3, 10, 23, 59, 0)));
+        Assert.Equal(5, st.DailyStreakDays);
+    }
+
+    [Fact]
+    public void LongRunningInstanceRollsOverAtMidnight()
+    {
+        var st = new PersistedState();
+        st.RecordActivityDay(new DateTime(2026, 3, 10, 22, 0, 0));
+        st.RecordActivityDay(new DateTime(2026, 3, 11, 0, 1, 0));
+        st.RecordActivityDay(new DateTime(2026, 3, 12, 9, 0, 0));
+        Assert.Equal(3, st.DailyStreakDays);
+    }
+
+    [Fact]
+    public void AMissedDayResetsToOne()
+    {
+        var st = new PersistedState { DailyStreakDays = 9, LastActiveDay = "2026-03-01" };
+        st.RecordActivityDay(new DateTime(2026, 3, 10, 12, 0, 0));
+        Assert.Equal(1, st.DailyStreakDays);
+    }
+}

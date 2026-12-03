@@ -526,6 +526,19 @@ public sealed class PersistedState : IJsonOnDeserializing
     public int DailyStreakDays { get; set; } = 1;
     public string LastActiveDay { get; set; } = "";
 
+    /// <summary>Counts the local day of <paramref name="localNow"/> as active. Called whenever a drill or a
+    /// real-world use is recorded (never at load, so launching alone is not activity), which also rolls the
+    /// streak over at midnight in an instance that runs for days. True when the streak or day changed.</summary>
+    public bool RecordActivityDay(DateTime localNow)
+    {
+        string today = localNow.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+        if (LastActiveDay == today) return false;
+        string yesterday = localNow.AddDays(-1).ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+        DailyStreakDays = LastActiveDay == yesterday ? Math.Max(1, DailyStreakDays) + 1 : 1;
+        LastActiveDay = today;
+        return true;
+    }
+
     /// <summary>Set when a version 1 file is upgraded: overrides, cards and pins of live keybindings.json items
     /// still use positional ids and are moved to the stable ids after the next live config parse.</summary>
     public bool PendingLiveIdMigration { get; set; }

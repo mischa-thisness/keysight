@@ -603,6 +603,7 @@ public static class KeySightSharedConfig
             ["total_shortcuts_used_live"] = 0,
             ["total_mouse_misses_caught"] = 0,
             ["daily_streak_days"] = 1,
+            ["last_active_day"] = "",
             ["session_right"] = 0,
             ["session_total"] = 0,
             ["session_streak"] = 0,
@@ -642,6 +643,7 @@ public static class KeySightSharedConfig
             ["total_shortcuts_used_live"] = st.TotalShortcutsUsedLive,
             ["total_mouse_misses_caught"] = st.TotalMouseMissesCaught,
             ["daily_streak_days"] = st.DailyStreakDays,
+            ["last_active_day"] = st.LastActiveDay,
             ["session_right"] = sessionRight,
             ["session_total"] = sessionTotal,
             ["session_streak"] = sessionStreak,
@@ -2564,6 +2566,7 @@ public sealed class KeySightAgentServer : IDisposable
             }
         }
         try { st.DailyStreakDays = raw["daily_streak_days"]?.GetValue<int>() ?? 1; } catch { }
+        try { st.LastActiveDay = raw["last_active_day"]?.GetValue<string>() ?? ""; } catch { }
         return st;
     }
 
@@ -2698,6 +2701,7 @@ public sealed class KeySightAgentServer : IDisposable
                     st.Cards[target.Id] = card;
                 }
                 card.RecordDrill(quality, reactionMs);
+                st.RecordActivityDay(DateTime.Now);
                 bool newlyMastered = false;
                 if (isCorrect && card.Streak >= 3 && !st.MasteredIds.Contains(target.Id))
                 {

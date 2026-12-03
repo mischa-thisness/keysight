@@ -34,6 +34,16 @@ public sealed class PersistenceStoreTests : IDisposable
         """;
 
     [Fact]
+    public void LoadDoesNotCountAsAnActiveDay()
+    {
+        string path = StateFile();
+        File.WriteAllText(path, """{ "DailyStreakDays": 6, "LastActiveDay": "2001-01-01" }""");
+        var st = new PersistenceStore(path).Load();
+        Assert.Equal(6, st.DailyStreakDays);
+        Assert.Equal("2001-01-01", st.LastActiveDay);
+    }
+
+    [Fact]
     public void UnversionedLayoutLoadsWithDataIntact()
     {
         string path = StateFile();

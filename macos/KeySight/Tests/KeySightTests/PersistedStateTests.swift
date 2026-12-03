@@ -41,6 +41,31 @@ final class PersistedStateTests: XCTestCase {
         XCTAssertEqual(st.dailyStreakDays, 1)
     }
 
+    func testDailyStreakAdvancesOnActivityOncePerDay() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "UTC")!
+        func day(_ d: Int, _ h: Int) -> Date {
+            cal.date(from: DateComponents(year: 2026, month: 3, day: d, hour: h))!
+        }
+        var st = PersistedState()
+        st.dailyStreakDays = 4
+        st.lastActiveDay = "2026-03-09"
+        XCTAssertTrue(st.recordActivityDay(now: day(10, 0), calendar: cal))
+        XCTAssertEqual(st.dailyStreakDays, 5)
+        XCTAssertEqual(st.lastActiveDay, "2026-03-10")
+        XCTAssertFalse(st.recordActivityDay(now: day(10, 23), calendar: cal))
+        XCTAssertEqual(st.dailyStreakDays, 5)
+        st.recordActivityDay(now: day(12, 9), calendar: cal)
+        XCTAssertEqual(st.dailyStreakDays, 1)
+    }
+
+    func testLoadDoesNotCountAsAnActiveDay() throws {
+        folder.write("state.json", #"{ "dailyStreakDays": 6, "lastActiveDay": "2001-01-01" }"#)
+        let st = PersistenceStore(dataDirectory: folder.url).load()
+        XCTAssertEqual(st.dailyStreakDays, 6)
+        XCTAssertEqual(st.lastActiveDay, "2001-01-01")
+    }
+
     func testEmptyObjectDecodesToDefaults() throws {
         let st = try PersistenceStore.decodeState(Data("{}".utf8))
         XCTAssertEqual(st.pinnedIDs, PersistedState().pinnedIDs)
