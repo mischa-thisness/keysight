@@ -166,6 +166,51 @@ public class AgentRoutingTests
     }
 
     [Fact]
+    public async Task UnparseableConfig_FailsClosedAndIsNeverOverwritten()
+    {
+        using var cfg = new TempConfigDir();
+        var logged = new List<string>();
+        var savedLog = KeySightSharedConfig.ConfigErrorLog;
+        KeySightSharedConfig.ConfigErrorLog = logged.Add;
+        try
+        {
+            // A hand-edited config.json with a syntax error (trailing comma) that also turns the API off.
+            const string broken = "{\n  \"agent_mcp_enabled\": false,\n  \"agent_allow_hardware_flash\": true,\n  \"theme\": \"mine\",\n}\n";
+            File.WriteAllText(KeySightSharedConfig.ConfigPath, broken);
+            var c = KeySightSharedConfig.LoadConfig();
+            Assert.False(KeySightSharedConfig.IsMcpEnabled(c));
+            Assert.False(KeySightSharedConfig.IsHardwareFlashAllowed(c));
+            Assert.False(KeySightSharedConfig.IsRemoteAllowed(c));
+            Assert.NotNull(KeySightSharedConfig.ConfigError(c));
+            Assert.NotEmpty(logged);
+
+            using var srv = new KeySightAgentServer(null, null, 18999);
+            var r = await Call(srv, "POST", "mcp", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}");
+            Assert.Equal(503, r.Status);
+            Assert.Equal("config_unreadable", r.Body!["reason"]!.GetValue<string>());
+
+            var (ok, _) = await srv.ExecuteToolAsync("keysight_config", new JsonObject { ["action"] = "set", ["values"] = new JsonObject { ["theme"] = "aurora" } });
+            Assert.False(ok);
+            Assert.False(KeySightSharedConfig.SaveConfig(c));
+            Assert.Equal(broken, File.ReadAllText(KeySightSharedConfig.ConfigPath));
+
+            File.WriteAllText(KeySightSharedConfig.ConfigPath, "[1, 2]");
+            Assert.False(KeySightSharedConfig.IsMcpEnabled(KeySightSharedConfig.LoadConfig()));
+
+            File.WriteAllText(KeySightSharedConfig.ConfigPath, "{\"theme\": \"mine\", \"config_error\": \"planted\"}");
+            var fixedCfg = KeySightSharedConfig.LoadConfig();
+            Assert.True(KeySightSharedConfig.IsMcpEnabled(fixedCfg));
+            Assert.Null(KeySightSharedConfig.ConfigError(fixedCfg));
+            Assert.True(KeySightSharedConfig.SaveConfig(fixedCfg));
+            Assert.DoesNotContain("config_error", File.ReadAllText(KeySightSharedConfig.ConfigPath));
+        }
+        finally
+        {
+            KeySightSharedConfig.ConfigErrorLog = savedLog;
+        }
+    }
+
+    [Fact]
     public async Task ConfigTool_RejectsAgentKeys()
     {
         using var cfg = new TempConfigDir();

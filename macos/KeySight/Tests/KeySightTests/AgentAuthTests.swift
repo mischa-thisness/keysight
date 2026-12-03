@@ -92,9 +92,32 @@ final class SharedConfigTests: IsolatedConfigTestCase {
         XCTAssertEqual(again["some_future_key"] as? Int, 7)
     }
 
-    func testCorruptConfigGivesDefaults() {
+    func testUnparseableConfigFailsClosedAndIsNeverOverwritten() {
+        // A hand-edited config.json with a syntax error (trailing comma) that also turns the API off.
+        let broken = "{\n  \"agent_mcp_enabled\": false,\n  \"agent_allow_hardware_flash\": true,\n  \"theme\": \"mine\",\n}\n"
+        configFolder.write("config.json", broken)
+        let cfg = KeySightSharedConfig.loadConfig()
+        XCTAssertFalse(KeySightSharedConfig.isMcpEnabled(cfg: cfg))
+        XCTAssertFalse(KeySightSharedConfig.isHardwareFlashAllowed(cfg: cfg))
+        XCTAssertFalse(KeySightSharedConfig.isRemoteAllowed(cfg: cfg))
+        XCTAssertNotNil(KeySightSharedConfig.configError(cfg))
+        XCTAssertEqual(KeySightAgentServer.agentDisabledPayload(cfg: cfg)["reason"] as? String, "config_unreadable")
+        XCTAssertFalse(KeySightSharedConfig.saveConfig(cfg))
+        XCTAssertEqual(configFolder.read("config.json"), broken)
+
+        configFolder.write("config.json", "[1, 2]")
+        XCTAssertFalse(KeySightSharedConfig.isMcpEnabled(cfg: KeySightSharedConfig.loadConfig()))
+    }
+
+    func testFixedConfigIsUsedAgainAndErrorKeyIsNeverWritten() {
         configFolder.write("config.json", "{ not json")
-        XCTAssertTrue(KeySightSharedConfig.isMcpEnabled(cfg: KeySightSharedConfig.loadConfig()))
+        XCTAssertFalse(KeySightSharedConfig.isMcpEnabled(cfg: KeySightSharedConfig.loadConfig()))
+        configFolder.write("config.json", "{\"theme\": \"mine\", \"config_error\": \"planted\"}")
+        let cfg = KeySightSharedConfig.loadConfig()
+        XCTAssertTrue(KeySightSharedConfig.isMcpEnabled(cfg: cfg))
+        XCTAssertNil(KeySightSharedConfig.configError(cfg))
+        XCTAssertTrue(KeySightSharedConfig.saveConfig(cfg))
+        XCTAssertFalse(configFolder.read("config.json")?.contains("config_error") ?? true)
     }
 
     func testLocalTokenIsCreatedOnceOwnerOnlyAndStable() throws {

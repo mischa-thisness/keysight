@@ -190,6 +190,31 @@ def token_matches(presented: str, accepted: List[str]) -> bool:
 DEFAULT_CONFIG: Dict[str, Any] = {k: v["default"] for k, v in CONFIG_SCHEMA["properties"].items()}
 AGENT_WRITABLE_CONFIG_KEYS = frozenset(k for k, v in CONFIG_SCHEMA["properties"].items() if not v.get("readOnly"))
 
+# When config.json exists but cannot be parsed, these guardrails fail closed instead of falling back to
+# their defaults, and load_config() reports the reason under CONFIG_ERROR_KEY (never written to disk).
+FAIL_CLOSED_CONFIG: Dict[str, Any] = {"agent_mcp_enabled": False, "agent_allow_hardware_flash": False, "agent_allow_remote": False}
+CONFIG_ERROR_KEY = "config_error"
+
+
+class ConfigUnreadableError(Exception):
+    """config.json exists but cannot be parsed, so KeySight refuses to overwrite it."""
+
+
+def config_unreadable_error(detail: str) -> Dict[str, Any]:
+    return {
+        "ok": False,
+        "error": "config_unreadable",
+        "detail": detail,
+        "hint": "config.json exists but cannot be parsed. KeySight will not overwrite it; the user must fix or remove ~/.config/keysight/config.json by hand.",
+    }
+
+
+def agent_disabled_response(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    if cfg.get(CONFIG_ERROR_KEY):
+        return {"ok": False, "error": "agent_mcp_disabled", "reason": "config_unreadable", "detail": cfg[CONFIG_ERROR_KEY],
+                "hint": "config.json cannot be parsed, so the agent API is off until the user fixes it."}
+    return {"ok": False, "error": "agent_mcp_disabled", "hint": "Set agent_mcp_enabled=true in ~/.config/keysight/config.json."}
+
 # Built-in portable curated catalog for standalone/headless mode (when GUI app is not running)
 CURATED_PROFILES: List[Dict[str, Any]] = [
     {"id": "layer.keysight", "display_name": "KeySight Overlay & Trainer", "short_name": "KeySight", "is_global_layer": True, "summary": "Context HUD, Hold-Peek, Live Trainer, Spatial X-Ray, Practice Strip & Keychron Studio."},
@@ -419,6 +444,7 @@ class KeySightStore:
         self._synced_sources: List[str] = []
         self._sse_listeners: List[Any] = []
         self._sse_lock = threading.Lock()
+        self._last_config_error: Optional[str] = None
         self.reload_live_parsers()
 
     @property
@@ -465,15 +491,51 @@ class KeySightStore:
             tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             os.replace(tmp, path)
 
+    def _read_config_file(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """(contents, None) for a readable config.json, (None, None) when there is none, and
+        (None, reason) when it exists but cannot be read or is not a JSON object."""
+        path = self.config_path
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+        except FileNotFoundError:
+            return None, None
+        except OSError as e:
+            return None, f"{path.name} cannot be read: {e.strerror or e}"
+        try:
+            raw = json.loads(text)
+        except ValueError as e:
+            return None, f"{path.name} is not valid JSON: {e}"
+        if not isinstance(raw, dict):
+            return None, f"{path.name} must contain a JSON object"
+        return raw, None
+
     def load_config(self) -> Dict[str, Any]:
+        """Defaults merged with config.json. If config.json exists but cannot be used, the agent_*
+        guardrails fail closed (API off, no flashing, no remote access) and CONFIG_ERROR_KEY says why."""
         cfg = copy.deepcopy(DEFAULT_CONFIG)
-        raw = self._read_json(self.config_path)
-        if isinstance(raw, dict):
-            cfg.update(raw)
+        raw, err = self._read_config_file()
+        if err:
+            cfg.update(FAIL_CLOSED_CONFIG)
+            cfg[CONFIG_ERROR_KEY] = err
+            if err != self._last_config_error:
+                print(f"KeySight: {err}. The agent API stays off and config.json will not be overwritten until it is fixed.", file=sys.stderr)
+            self._last_config_error = err
+            return cfg
+        self._last_config_error = None
+        if raw:
+            for k, v in raw.items():
+                if k != CONFIG_ERROR_KEY:
+                    cfg[k] = v
         return cfg
 
     def save_config(self, cfg: Dict[str, Any]) -> None:
-        self._write_json(self.config_path, cfg)
+        """Writes config.json. Raises ConfigUnreadableError instead of replacing a config.json that
+        exists but cannot be parsed, so the user's hand-written settings are never lost."""
+        with self._lock:
+            _, err = self._read_config_file()
+            if err:
+                raise ConfigUnreadableError(err)
+            self._write_json(self.config_path, {k: v for k, v in cfg.items() if k != CONFIG_ERROR_KEY})
 
     def resolve_port(self, cfg: Optional[Dict[str, Any]] = None) -> int:
         env_p = os.environ.get("KEYSIGHT_MCP_PORT", "").strip()
@@ -1404,6 +1466,8 @@ class KeySightMcpEngine:
             if action == "get":
                 return True, {"ok": True, "config": self.store.redact_config(cfg)}
             if action == "set":
+                if cfg.get(CONFIG_ERROR_KEY):
+                    return False, config_unreadable_error(cfg[CONFIG_ERROR_KEY])
                 values = args.get("values") if isinstance(args.get("values"), dict) else args
                 applied: Dict[str, Any] = {}
                 rejected: List[str] = []
@@ -1426,7 +1490,10 @@ class KeySightMcpEngine:
                     cfg[kl] = v
                     applied[kl] = v
                 if applied:
-                    self.store.save_config(cfg)
+                    try:
+                        self.store.save_config(cfg)
+                    except ConfigUnreadableError as e:
+                        return False, config_unreadable_error(str(e))
                     self.store.emit_sse("config", {"applied": applied})
                 res: Dict[str, Any] = {"ok": True, "applied": applied, "rejected": sorted(rejected), "config": self.store.redact_config(cfg)}
                 if rejected:
@@ -1724,7 +1791,7 @@ def make_http_server(host: str, port: int, engine: KeySightMcpEngine) -> Threadi
                 return
 
             if not bool(cfg.get("agent_mcp_enabled", True)):
-                self._send_json(503, {"ok": False, "error": "agent_mcp_disabled", "hint": "Set agent_mcp_enabled=true in ~/.config/keysight/config.json."})
+                self._send_json(503, agent_disabled_response(cfg))
                 return
 
             if route == "mcp":
@@ -1814,7 +1881,7 @@ def make_http_server(host: str, port: int, engine: KeySightMcpEngine) -> Threadi
             route, _ = self._parse_route()
             cfg = engine.store.load_config()
             if not bool(cfg.get("agent_mcp_enabled", True)):
-                self._send_json(503, {"ok": False, "error": "agent_mcp_disabled"})
+                self._send_json(503, agent_disabled_response(cfg))
                 return
 
             cl = int(self.headers.get("Content-Length") or "0")

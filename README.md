@@ -252,6 +252,7 @@ Both desktop apps and `mcp/keysight_mcp.py` share a clean, portable configuratio
   - `agent_allow_remote` (default `false`): Keep `false` for loopback-only `127.0.0.1`; set `true` only alongside a strong `agent_remote_token`.
   - `agent_allow_hardware_flash` (default `false`): Opt-in guard required before `keysight_keychron` writes directly to live USB keyboard EEPROM. Even when `true`, every single flash must be approved in an on-screen prompt, and only allowlisted keycodes (basic keys, modifier chords, layer keys, macros `M0`-`M15`) are accepted.
   - All `agent_*` keys are user-only: `keysight_config(action="set")` rejects them, so an agent cannot switch on its own permissions. Change them by editing `config.json`.
+  - If `config.json` cannot be parsed after a hand edit, the agent API, remote access and hardware flashing are treated as off (fail closed), the error is logged and reported as `config_unreadable`, and KeySight never overwrites the file; fix the JSON to restore your settings.
 - `agent_token` — Per-install random API token (owner-only file, created on first run). Every HTTP request must send it as `Authorization: Bearer <token>`; delete the file to rotate it, then re-run the config printer.
 - `custom_shortcuts.json` — Portable custom user shortcuts synced automatically with both desktop apps.
 - `trainer_stats.json` — Portable SM-2 spaced-repetition mastery & review deck state.

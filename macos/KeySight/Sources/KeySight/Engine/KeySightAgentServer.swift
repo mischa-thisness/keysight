@@ -33,35 +33,99 @@ public enum KeySightSharedConfig {
         KeySightSpec.defaultConfig()
     }
 
+    /// Key `loadConfig()` adds (never written to disk) when config.json exists but cannot be used; its value says why.
+    public static let configErrorKey = "config_error"
+    /// Guardrails that fail closed, instead of falling back to their defaults, when config.json cannot be parsed.
+    private static let failClosedKeys = ["agent_mcp_enabled", "agent_allow_hardware_flash", "agent_allow_remote"]
+    /// Last config.json error reported to the log (guarded by fileLock).
+    private static var lastConfigError: String?
+
+    /// (contents, nil) for a usable config.json, (nil, nil) when there is none, and (nil, reason) when it exists
+    /// but cannot be read or does not hold a JSON object. Call with fileLock held.
+    private static func readConfigFile() -> (config: [String: Any]?, error: String?) {
+        let url = configURL
+        guard FileManager.default.fileExists(atPath: url.path) else { return (nil, nil) }
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            if !FileManager.default.fileExists(atPath: url.path) { return (nil, nil) }
+            return (nil, "config.json cannot be read: \(error.localizedDescription)")
+        }
+        let parsed: Any
+        do {
+            parsed = try JSONSerialization.jsonObject(with: data)
+        } catch {
+            return (nil, "config.json is not valid JSON: \(error.localizedDescription)")
+        }
+        guard let obj = parsed as? [String: Any] else { return (nil, "config.json must contain a JSON object") }
+        return (obj, nil)
+    }
+
+    /// Defaults merged with config.json. If config.json exists but cannot be used, the agent_* guardrails fail
+    /// closed (API off, no flashing, no remote access) and `configErrorKey` says why.
     public static func loadConfig() -> [String: Any] {
         var merged = defaultConfig()
         fileLock.lock()
         defer { fileLock.unlock() }
-        if let data = try? Data(contentsOf: configURL),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            for (k, v) in obj { merged[k] = v }
+        let (existing, error) = readConfigFile()
+        if let error {
+            for key in failClosedKeys { merged[key] = false }
+            merged[configErrorKey] = error
+            if error != lastConfigError {
+                lastConfigError = error
+                NSLog("KeySight: %@. The agent API stays off and config.json will not be overwritten until it is fixed.", error)
+            }
+            return merged
         }
+        lastConfigError = nil
+        for (k, v) in existing ?? [:] where k != configErrorKey { merged[k] = v }
         return merged
     }
 
-    public static func saveConfig(_ cfg: [String: Any]) {
-        saveJSONObject(cfg, to: configURL)
+    /// The reason config.json cannot be used, or nil when it is fine (or absent).
+    public static func configError(_ cfg: [String: Any]) -> String? {
+        cfg[configErrorKey] as? String
+    }
+
+    /// Writes config.json. Returns false, and leaves the file alone, when the write fails or when config.json
+    /// exists but cannot be parsed, so the user's hand-written settings are never replaced.
+    @discardableResult
+    public static func saveConfig(_ cfg: [String: Any]) -> Bool {
+        fileLock.lock()
+        defer { fileLock.unlock() }
+        if readConfigFile().error != nil { return false }
+        var out = cfg
+        out.removeValue(forKey: configErrorKey)
+        return writeJSONObjectLocked(out, to: configURL)
     }
 
     public static func saveJSONObject(_ obj: Any, to url: URL) {
         fileLock.lock()
         defer { fileLock.unlock() }
+        writeJSONObjectLocked(obj, to: url)
+    }
+
+    /// Atomic JSON write. Call with fileLock held.
+    @discardableResult
+    private static func writeJSONObjectLocked(_ obj: Any, to url: URL) -> Bool {
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) else { return }
+        guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) else { return false }
         var out = data
         out.append(0x0A)
         let tmp = url.deletingLastPathComponent().appendingPathComponent("\(url.lastPathComponent).\(UUID().uuidString).tmp")
         do {
             try out.write(to: tmp, options: .atomic)
             _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
+            return true
         } catch {
-            try? out.write(to: url, options: .atomic)
             try? FileManager.default.removeItem(at: tmp)
+            do {
+                try out.write(to: url, options: .atomic)
+                return true
+            } catch {
+                return false
+            }
         }
     }
 
@@ -614,9 +678,10 @@ public final class KeySightAgentServer: @unchecked Sendable {
         }
 
         if routeKey == "api/v1/events" && method == "GET" {
-            if !KeySightSharedConfig.isMcpEnabled() {
+            let sseCfg = KeySightSharedConfig.loadConfig()
+            if !KeySightSharedConfig.isMcpEnabled(cfg: sseCfg) {
                 sendHTTP(fd: fd, status: 503, contentType: "application/json",
-                         body: Data("{\"ok\":false,\"error\":\"agent_mcp_disabled\"}".utf8),
+                         body: Self.encodeJSON(Self.agentDisabledPayload(cfg: sseCfg), pretty: false),
                          extraHeaders: [:], isHead: false)
                 return
             }
@@ -732,11 +797,7 @@ public final class KeySightAgentServer: @unchecked Sendable {
         }
 
         guard KeySightSharedConfig.isMcpEnabled(cfg: cfg) else {
-            return jsonResp(503, [
-                "ok": false,
-                "error": "agent_mcp_disabled",
-                "hint": "Set agent_mcp_enabled=true in ~/.config/keysight/config.json to re-enable AI agent & MCP access."
-            ])
+            return jsonResp(503, Self.agentDisabledPayload(cfg: cfg))
         }
 
         if routeKey == "mcp" {
@@ -1705,6 +1766,9 @@ public final class KeySightAgentServer: @unchecked Sendable {
         }
 
         if action == "set" {
+            if let cfgError = KeySightSharedConfig.configError(cfg) {
+                return (false, Self.configUnreadablePayload(cfgError))
+            }
             let values = (args["values"] as? [String: Any]) ?? args
             var applied: [String: Any] = [:]
             var rejected: Set<String> = []
@@ -1728,7 +1792,12 @@ public final class KeySightAgentServer: @unchecked Sendable {
             }
             if !applied.isEmpty {
                 let savedCfg = cfg
-                KeySightSharedConfig.saveConfig(savedCfg)
+                guard KeySightSharedConfig.saveConfig(savedCfg) else {
+                    if let nowError = KeySightSharedConfig.configError(KeySightSharedConfig.loadConfig()) {
+                        return (false, Self.configUnreadablePayload(nowError))
+                    }
+                    return (false, ["ok": false, "error": "config_write_failed", "hint": "config.json could not be written; nothing was changed."])
+                }
                 runOnMain { ctrl in
                     ctrl.updateSettings { s in
                         if let d = savedCfg["overlay_opacity"] as? Double { s.hudOpacity = max(0.4, min(1.0, d)) }
@@ -1752,6 +1821,33 @@ public final class KeySightAgentServer: @unchecked Sendable {
         }
 
         return (false, ["ok": false, "error": "invalid_action", "action": action])
+    }
+
+    static func configUnreadablePayload(_ detail: String) -> [String: Any] {
+        [
+            "ok": false,
+            "error": "config_unreadable",
+            "detail": detail,
+            "hint": "config.json exists but cannot be parsed. KeySight will not overwrite it; the user must fix or remove ~/.config/keysight/config.json by hand."
+        ]
+    }
+
+    /// The 503 body for a disabled agent API; says when the cause is an unparseable config.json.
+    static func agentDisabledPayload(cfg: [String: Any]) -> [String: Any] {
+        if let err = KeySightSharedConfig.configError(cfg) {
+            return [
+                "ok": false,
+                "error": "agent_mcp_disabled",
+                "reason": "config_unreadable",
+                "detail": err,
+                "hint": "config.json cannot be parsed, so the agent API is off until the user fixes it."
+            ]
+        }
+        return [
+            "ok": false,
+            "error": "agent_mcp_disabled",
+            "hint": "Set agent_mcp_enabled=true in ~/.config/keysight/config.json to re-enable AI agent & MCP access."
+        ]
     }
 
     private func executeReload(_ args: [String: Any]) -> (Bool, [String: Any]) {

@@ -217,6 +217,13 @@ class SecurityTests(HttpServerTestCase):
         self.assertEqual(self.http("POST", "/mcp", {"jsonrpc": "2.0", "id": 101, "method": "ping"})[0], 503)
         self.assertEqual(self.http("GET", "/.well-known/agent.json")[0], 200)
 
+    def test_unparseable_config_turns_the_api_off(self) -> None:
+        self.store.config_path.write_text('{"agent_mcp_enabled": false,}', encoding="utf-8")
+        code, _, txt = self.http("POST", "/mcp", {"jsonrpc": "2.0", "id": 102, "method": "ping"})
+        self.assertEqual(code, 503)
+        self.assertEqual(json.loads(txt)["reason"], "config_unreadable")
+        self.assertEqual(self.http("GET", "/api/v1/status")[0], 503)
+
 
 if __name__ == "__main__":
     unittest.main()

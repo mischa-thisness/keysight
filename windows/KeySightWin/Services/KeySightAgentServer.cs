@@ -61,38 +61,98 @@ public static class KeySightSharedConfig
     /// <summary>Every config.json key with its default (spec/config.schema.json, shared with the Python and macOS servers).</summary>
     public static JsonObject DefaultConfig() => KeySightSpec.DefaultConfig();
 
+    /// <summary>
+    /// Key LoadConfig adds (never written to disk) when config.json exists but cannot be used; its value says why.
+    /// </summary>
+    public const string ConfigErrorKey = "config_error";
+
+    /// <summary>Guardrails that fail closed, instead of falling back to their defaults, when config.json cannot be parsed.</summary>
+    private static readonly string[] FailClosedKeys = { "agent_mcp_enabled", "agent_allow_hardware_flash", "agent_allow_remote" };
+
+    /// <summary>Where a newly seen config.json error is reported (the app log; tests replace it).</summary>
+    internal static Action<string> ConfigErrorLog = msg => PersistenceStore.Log(msg);
+    private static string? _lastConfigError;
+
+    /// <summary>
+    /// (contents, null) for a usable config.json, (null, null) when there is none, and (null, reason) when it
+    /// exists but cannot be read or does not hold a JSON object. Call under FileLock.
+    /// </summary>
+    private static (JsonObject? Config, string? Error) ReadConfigFile()
+    {
+        string text;
+        try
+        {
+            if (!File.Exists(ConfigPath)) return (null, null);
+            text = File.ReadAllText(ConfigPath);
+        }
+        catch (FileNotFoundException) { return (null, null); }
+        catch (DirectoryNotFoundException) { return (null, null); }
+        catch (Exception ex) { return (null, $"config.json cannot be read: {ex.Message}"); }
+        try
+        {
+            if (JsonNode.Parse(text) is not JsonObject obj) return (null, "config.json must contain a JSON object");
+            _ = obj.Count; // materialise the properties now, so a duplicate key fails here and not later
+            return (obj, null);
+        }
+        catch (Exception ex) { return (null, $"config.json is not valid JSON: {ex.Message}"); }
+    }
+
+    /// <summary>
+    /// Defaults merged with config.json. If config.json exists but cannot be used, the agent_* guardrails fail
+    /// closed (API off, no flashing, no remote access) and <see cref="ConfigErrorKey"/> says why.
+    /// </summary>
     public static JsonObject LoadConfig()
     {
         var merged = DefaultConfig();
+        JsonObject? existing;
+        string? error;
         lock (FileLock)
         {
-            try
+            (existing, error) = ReadConfigFile();
+            if (error != null)
             {
-                if (File.Exists(ConfigPath))
+                foreach (var key in FailClosedKeys) merged[key] = false;
+                merged[ConfigErrorKey] = error;
+                if (!string.Equals(error, _lastConfigError, StringComparison.Ordinal))
                 {
-                    if (JsonNode.Parse(File.ReadAllText(ConfigPath)) is JsonObject existing)
-                    {
-                        foreach (var kv in existing)
-                            merged[kv.Key] = kv.Value?.DeepClone();
-                    }
+                    _lastConfigError = error;
+                    try { ConfigErrorLog($"[config] {error}. The agent API stays off and config.json will not be overwritten until it is fixed."); } catch { }
                 }
+                return merged;
             }
-            catch { }
+            _lastConfigError = null;
+        }
+        if (existing != null)
+        {
+            foreach (var kv in existing)
+                if (kv.Key != ConfigErrorKey) merged[kv.Key] = kv.Value?.DeepClone();
         }
         return merged;
     }
 
-    public static void SaveConfig(JsonObject cfg)
+    /// <summary>
+    /// Writes config.json. Returns false, and leaves the file alone, when the write fails or when config.json
+    /// exists but cannot be parsed, so the user's hand-written settings are never replaced.
+    /// </summary>
+    public static bool SaveConfig(JsonObject cfg)
     {
         lock (FileLock)
         {
             try
             {
-                SafeFile.WriteAllTextAtomic(ConfigPath, cfg.ToJsonString(PrettyOpts) + Environment.NewLine, new UTF8Encoding(false));
+                if (ReadConfigFile().Error != null) return false;
+                var copy = (JsonObject)cfg.DeepClone();
+                copy.Remove(ConfigErrorKey);
+                SafeFile.WriteAllTextAtomic(ConfigPath, copy.ToJsonString(PrettyOpts) + Environment.NewLine, new UTF8Encoding(false));
+                return true;
             }
-            catch { }
+            catch { return false; }
         }
     }
+
+    /// <summary>The reason config.json cannot be used, or null when it is fine (or absent).</summary>
+    public static string? ConfigError(JsonObject cfg) =>
+        cfg[ConfigErrorKey] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
 
     public static int ResolvePort(JsonObject? cfg = null)
     {
@@ -830,10 +890,11 @@ public sealed class KeySightAgentServer : IDisposable
                 // 5. Live SSE stream: GET /api/v1/events
                 if (string.Equals(routeKey, "api/v1/events", StringComparison.OrdinalIgnoreCase) && method == "GET")
                 {
-                    if (!KeySightSharedConfig.IsMcpEnabled())
+                    var sseCfg = KeySightSharedConfig.LoadConfig();
+                    if (!KeySightSharedConfig.IsMcpEnabled(sseCfg))
                     {
                         await WriteHttpResponseAsync(stream, 503, "application/json",
-                            Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"agent_mcp_disabled\"}"),
+                            JsonSerializer.SerializeToUtf8Bytes(AgentDisabledResult(sseCfg), CompactJson),
                             null, false, ct).ConfigureAwait(false);
                         return;
                     }
@@ -998,14 +1059,7 @@ public sealed class KeySightAgentServer : IDisposable
         }
 
         if (!KeySightSharedConfig.IsMcpEnabled(cfg))
-        {
-            return JsonResp(503, new
-            {
-                ok = false,
-                error = "agent_mcp_disabled",
-                hint = "Set agent_mcp_enabled=true in ~/.config/keysight/config.json to re-enable AI agent & MCP access."
-            });
-        }
+            return JsonResp(503, AgentDisabledResult(cfg));
 
         if (route == "mcp")
         {
@@ -2483,6 +2537,8 @@ public sealed class KeySightAgentServer : IDisposable
 
         if (action == "set")
         {
+            if (KeySightSharedConfig.ConfigError(cfg) is string cfgError)
+                return (false, ConfigUnreadableResult(cfgError));
             var valuesObj = args["values"] as JsonObject ?? args;
 
             var applied = new Dictionary<string, object?>();
@@ -2517,8 +2573,13 @@ public sealed class KeySightAgentServer : IDisposable
                 }
             }
 
-            if (applied.Count > 0)
-                KeySightSharedConfig.SaveConfig(cfg);
+            if (applied.Count > 0 && !KeySightSharedConfig.SaveConfig(cfg))
+            {
+                var nowError = KeySightSharedConfig.ConfigError(KeySightSharedConfig.LoadConfig());
+                return (false, nowError != null
+                    ? ConfigUnreadableResult(nowError)
+                    : new { ok = false, error = "config_write_failed", hint = "config.json could not be written; nothing was changed." });
+            }
 
             if (_ctrl != null && applied.Count > 0)
             {
@@ -2561,6 +2622,36 @@ public sealed class KeySightAgentServer : IDisposable
         }
 
         return (false, new { ok = false, error = "invalid_action", action, supported = new[] { "get", "set" } });
+    }
+
+    private static object ConfigUnreadableResult(string detail) => new
+    {
+        ok = false,
+        error = "config_unreadable",
+        detail,
+        hint = "config.json exists but cannot be parsed. KeySight will not overwrite it; the user must fix or remove ~/.config/keysight/config.json by hand."
+    };
+
+    /// <summary>The 503 body for a disabled agent API; says when the cause is an unparseable config.json.</summary>
+    internal static object AgentDisabledResult(JsonObject cfg)
+    {
+        if (KeySightSharedConfig.ConfigError(cfg) is string err)
+        {
+            return new
+            {
+                ok = false,
+                error = "agent_mcp_disabled",
+                reason = "config_unreadable",
+                detail = err,
+                hint = "config.json cannot be parsed, so the agent API is off until the user fixes it."
+            };
+        }
+        return new
+        {
+            ok = false,
+            error = "agent_mcp_disabled",
+            hint = "Set agent_mcp_enabled=true in ~/.config/keysight/config.json to re-enable AI agent & MCP access."
+        };
     }
 
     private async Task<(bool, object)> ExecuteReloadAsync(JsonObject args)

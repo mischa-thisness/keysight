@@ -258,6 +258,52 @@ class ConfigGuardrailTests(IsolatedConfigTestCase):
         self.assertTrue(ks.is_agent_writable_config_key("theme"))
         self.assertFalse(ks.is_agent_writable_config_key("not_a_real_key"))
 
+    def test_unparseable_config_fails_closed_and_is_never_overwritten(self) -> None:
+        # A hand-edited config.json with a syntax error (trailing comma) that also turns the API off.
+        broken = '{\n  "agent_mcp_enabled": false,\n  "agent_allow_hardware_flash": true,\n  "theme": "mine",\n}\n'
+        self.store.config_path.write_text(broken, encoding="utf-8")
+        cfg = self.store.load_config()
+        self.assertIs(cfg["agent_mcp_enabled"], False)
+        self.assertIs(cfg["agent_allow_hardware_flash"], False)
+        self.assertIs(cfg["agent_allow_remote"], False)
+        self.assertIn("not valid JSON", cfg[ks.CONFIG_ERROR_KEY])
+        ok, out = self.engine.execute_tool("keysight_config", {"action": "set", "values": {"theme": "aurora"}})
+        self.assertFalse(ok)
+        self.assertEqual(out["error"], "config_unreadable")
+        with self.assertRaises(ks.ConfigUnreadableError):
+            self.store.save_config(cfg)
+        self.assertEqual(self.store.config_path.read_text(encoding="utf-8"), broken)
+        ok, got = self.engine.execute_tool("keysight_config", {"action": "get"})
+        self.assertTrue(ok)
+        self.assertIn(ks.CONFIG_ERROR_KEY, got["config"])
+        ok, out = self.engine.execute_tool("keysight_keychron", {"action": "set_layer_binding", "layer": 2, "key": "F13", "keycode": "0x0D38", "flash_eeprom": True})
+        self.assertFalse(ok)
+        self.assertEqual(out.get("error"), "hardware_flash_disabled")
+
+    def test_non_object_config_fails_closed(self) -> None:
+        self.store.config_path.write_text("[1, 2]\n", encoding="utf-8")
+        cfg = self.store.load_config()
+        self.assertIs(cfg["agent_mcp_enabled"], False)
+        self.assertIn(ks.CONFIG_ERROR_KEY, cfg)
+
+    def test_fixed_config_is_used_again(self) -> None:
+        self.store.config_path.write_text("{oops", encoding="utf-8")
+        self.assertIs(self.store.load_config()["agent_mcp_enabled"], False)
+        self.store.config_path.write_text('{"theme": "mine"}', encoding="utf-8")
+        cfg = self.store.load_config()
+        self.assertIs(cfg["agent_mcp_enabled"], True)
+        self.assertNotIn(ks.CONFIG_ERROR_KEY, cfg)
+        self.assertEqual(cfg["theme"], "mine")
+
+    def test_config_error_key_in_file_is_ignored_and_never_written(self) -> None:
+        self.store.config_path.write_text('{"config_error": "planted", "theme": "mine"}', encoding="utf-8")
+        cfg = self.store.load_config()
+        self.assertNotIn(ks.CONFIG_ERROR_KEY, cfg)
+        self.assertIs(cfg["agent_mcp_enabled"], True)
+        ok, _ = self.engine.execute_tool("keysight_config", {"action": "set", "values": {"theme": "aurora"}})
+        self.assertTrue(ok)
+        self.assertNotIn(ks.CONFIG_ERROR_KEY, self.store.config_path.read_text(encoding="utf-8"))
+
     def test_flash_stays_disabled_after_agent_tried_to_enable_it(self) -> None:
         self.engine.execute_tool("keysight_config", {"action": "set", "values": self.GUARD_VALUES})
         ok, out = self.engine.execute_tool("keysight_keychron", {"action": "set_layer_binding", "layer": 2, "key": "F13", "keycode": "0x0D38", "flash_eeprom": True})
