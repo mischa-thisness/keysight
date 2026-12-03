@@ -666,9 +666,18 @@ public final class KeySightController: ObservableObject {
         }
         isTrainerOpen = true
         isArenaListening = (trainerTab == .liveArena)
-        eventEngine.isTrainerCapturing = isArenaListening
         pickNextDrillCard()
         windowManager?.showTrainerWindow()
+        // Capture is armed only once the trainer window is key in the active app (here if that already
+        // happened, otherwise by its didBecomeKey handler). Arming it before activation would swallow keys
+        // typed in other apps whenever macOS refuses the activation.
+        syncTrainerCapture()
+    }
+
+    /// Arms Live Arena key capture only while the trainer is open on Live Arena and its window is key.
+    public func syncTrainerCapture() {
+        let focused = windowManager?.isTrainerWindowFocused ?? false
+        eventEngine.isTrainerCapturing = isTrainerOpen && trainerTab == .liveArena && isArenaListening && focused
     }
 
     public func closeTrainer() {
@@ -1355,6 +1364,10 @@ public final class KeySightController: ObservableObject {
 
         eventEngine.onTrainerCapturedKey = { [weak self] mods, code, chars in
             self?.handleTrainerPhysicalKey(modifiers: mods, keyCode: code, characters: chars) ?? false
+        }
+
+        eventEngine.trainerCaptureGate = { [weak self] in
+            self?.windowManager?.isTrainerWindowFocused ?? false
         }
     }
 

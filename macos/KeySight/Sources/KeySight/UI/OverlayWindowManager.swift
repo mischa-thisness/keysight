@@ -200,9 +200,8 @@ public final class OverlayWindowManager {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor in
-                    guard let self else { return }
-                    let shouldCapture = self.controller.isTrainerOpen && self.controller.trainerTab == .liveArena
-                    self.controller.eventEngine.isTrainerCapturing = shouldCapture
+                    // syncTrainerCapture re-checks NSApp.isActive and isKeyWindow before arming capture.
+                    self?.controller.syncTrainerCapture()
                 }
             }
             observers.append(contentsOf: [closeObs, resignObs, becomeObs])
@@ -215,6 +214,12 @@ public final class OverlayWindowManager {
 
     public func hideTrainerWindow() {
         trainerWindow?.orderOut(nil)
+    }
+
+    /// True only while KeySight is the active app and the trainer window is the key window.
+    public var isTrainerWindowFocused: Bool {
+        guard let win = trainerWindow else { return false }
+        return NSApp.isActive && win.isKeyWindow && win.isVisible
     }
 
     // MARK: - 2b. Keychron Q12 HE Firmware Studio Window

@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using KeySightWin.Catalog;
 using KeySightWin.Engine;
@@ -57,8 +58,10 @@ public sealed class TrainerStudioWindow : Window
         Deactivated += (_, _) => _ctrl.EventEngine.IsTrainerCapturing = false;
         Activated += (_, _) =>
         {
-            if (_ctrl.IsTrainerOpen && _ctrl.ActiveTrainerTab == TrainerTab.LiveArena)
-                _ctrl.EventEngine.IsTrainerCapturing = true;
+            // Arm capture only after confirming this window is the real foreground window
+            // (an Activated window can still be refused the foreground by the foreground lock).
+            _ctrl.EventEngine.CaptureWindowHandle = new WindowInteropHelper(this).Handle;
+            _ctrl.SyncTrainerCapture();
         };
         PreviewKeyDown += OnPreviewKeyDown;
 

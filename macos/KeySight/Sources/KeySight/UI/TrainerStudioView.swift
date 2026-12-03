@@ -38,7 +38,7 @@ public struct TrainerStudioView: View {
         .onDisappear { removeLocalMonitors() }
         .onChange(of: controller.trainerTab) { _, newTab in
             controller.isArenaListening = (newTab == .liveArena)
-            controller.eventEngine.isTrainerCapturing = (newTab == .liveArena)
+            controller.syncTrainerCapture()
             if newTab == .liveArena || newTab == .speedQuiz {
                 controller.pickNextDrillCard()
             }

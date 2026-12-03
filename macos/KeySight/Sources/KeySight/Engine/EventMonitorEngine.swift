@@ -27,6 +27,9 @@ public final class EventMonitorEngine {
     public var onLiveKeyChordPressed: ((KeyModifiers, UInt16, String?) -> Void)?
     public var onMouseClickedAXElement: ((AXUIElement, CGPoint) -> Void)?
     public var onTrainerCapturedKey: ((KeyModifiers, UInt16, String?) -> Bool)?
+    /// Returns true only while the trainer window is key and KeySight is the active app. Trainer capture
+    /// never swallows a key unless this gate passes, so a trainer that never got focus cannot eat keystrokes.
+    public var trainerCaptureGate: (() -> Bool)?
     /// Returns true if a mouse-down at the given CGEvent screen point (top-left origin) should NOT cancel Hold-Peek (e.g. clicking the Pin button inside the HUD).
     public var shouldIgnoreMouseDownAtPoint: ((CGPoint) -> Bool)?
 
@@ -348,8 +351,12 @@ public final class EventMonitorEngine {
             let mods = KeyModifiers(cgFlags: event.flags)
             let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
 
-            // 1) If Trainer Arena is actively capturing a physical keypress, safely swallow the chord!
-            if isTrainerCapturing {
+            // 0) Capture is on but the trainer window is not key (activation refused, or focus lost without
+            //    didResignKey): stop capturing (outside this tap callback) and treat the key as normal input.
+            if isTrainerCapturing, let gate = trainerCaptureGate, !gate() {
+                Task { @MainActor [weak self] in self?.isTrainerCapturing = false }
+            } else if isTrainerCapturing {
+                // 1) If Trainer Arena is actively capturing a physical keypress, safely swallow the chord!
                 if isRepeat { return nil }
                 var chars: String? = nil
                 if let nsEv = NSEvent(cgEvent: event) {

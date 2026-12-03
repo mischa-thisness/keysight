@@ -185,7 +185,11 @@ public sealed class KeySightController : IDisposable
         });
         EventEngine.TrainerKeyCaptured += (mods, vk) =>
         {
+            // Swallow only while a drill card is waiting for an answer and the trainer window is foreground.
+            // With an empty deck or the success banner showing, keys reach the trainer window normally.
             if (!IsTrainerOpen || ActiveTrainerTab != TrainerTab.LiveArena) return false;
+            if (CurrentDrillItem == null || ArenaCorrectBanner != null) return false;
+            if (!EventEngine.IsCaptureWindowForeground()) return false;
             _dispatcher.BeginInvoke(() => HandleTrainerPhysicalKey(mods, vk));
             return true; // Safely swallow key so dangerous chords never fire!
         };
@@ -713,7 +717,9 @@ public sealed class KeySightController : IDisposable
             ActiveTrainerTab = tab;
         }
         IsTrainerOpen = true;
-        EventEngine.IsTrainerCapturing = ActiveTrainerTab == TrainerTab.LiveArena;
+        // Capture is armed by the trainer window's Activated handler once it is really foreground. Arming it
+        // here, before Show()/Activate(), would swallow keys typed in other apps if activation is refused.
+        SyncTrainerCapture();
         PickNextDrillCard();
         ShowTrainerRequested?.Invoke();
         NotifyChanged();
@@ -724,9 +730,16 @@ public sealed class KeySightController : IDisposable
         if (tab != TrainerTab.LiveArena) ActiveTour = null;
         bool tabChanged = ActiveTrainerTab != tab;
         ActiveTrainerTab = tab;
-        EventEngine.IsTrainerCapturing = IsTrainerOpen && tab == TrainerTab.LiveArena;
+        SyncTrainerCapture();
         if (tabChanged && tab is TrainerTab.LiveArena or TrainerTab.SpeedQuiz) PickNextDrillCard();
         NotifyChanged();
+    }
+
+    /// Arms Live Arena key capture only while the trainer is open on the Live Arena tab and its window is foreground.
+    public void SyncTrainerCapture()
+    {
+        EventEngine.IsTrainerCapturing = IsTrainerOpen && ActiveTrainerTab == TrainerTab.LiveArena
+            && EventEngine.IsCaptureWindowForeground();
     }
 
     public void CloseTrainer()

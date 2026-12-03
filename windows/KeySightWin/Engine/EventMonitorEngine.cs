@@ -54,6 +54,24 @@ public sealed class EventMonitorEngine : IDisposable
     public volatile bool LiveModifierRibbonEnabled = true;
     public volatile bool MouseCoachEnabled = true;
     public volatile bool IsTrainerCapturing;
+    private long _captureHwnd;
+
+    /// HWND of the Trainer Studio window. Trainer capture swallows keys only while this window is foreground.
+    public IntPtr CaptureWindowHandle
+    {
+        get => (IntPtr)Interlocked.Read(ref _captureHwnd);
+        set => Interlocked.Exchange(ref _captureHwnd, (long)value);
+    }
+
+    /// True when the trainer window (or a popup it owns) is the current foreground window.
+    public bool IsCaptureWindowForeground()
+    {
+        IntPtr target = CaptureWindowHandle;
+        if (target == IntPtr.Zero) return false;
+        IntPtr fg = GetForegroundWindow();
+        if (fg == IntPtr.Zero) return false;
+        return fg == target || GetAncestor(fg, GA_ROOTOWNER) == target;
+    }
 
     // Events (invoked on threadpool/dispatcher by controller)
     public event Action<HoldPeekTrigger>? HoldPeekStarted;
@@ -202,6 +220,12 @@ public sealed class EventMonitorEngine : IDisposable
         KBDLLHOOKSTRUCT info = *(KBDLLHOOKSTRUCT*)lParam;
         if ((info.flags & LLKHF_INJECTED) != 0)
             return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+
+        // Trainer capture only applies while the trainer window really is the foreground window. If it never
+        // got focus (foreground lock refused the activation) or lost it without a Deactivated event, stop
+        // capturing here so keys typed into other apps are never swallowed.
+        if (IsTrainerCapturing && !IsCaptureWindowForeground())
+            IsTrainerCapturing = false;
 
         int vk = (int)info.vkCode;
         int msg = wParam.ToInt32();
@@ -601,6 +625,14 @@ public sealed class EventMonitorEngine : IDisposable
 
     [DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int vKey);
+
+    private const uint GA_ROOTOWNER = 3;
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
