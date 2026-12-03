@@ -294,6 +294,27 @@ public class AgentRoutingTests
     }
 
     [Fact]
+    public void HotkeyProbes_AreRateLimited()
+    {
+        using var cfg = new TempConfigDir();
+        using var srv = new KeySightAgentServer(null, null, 18999);
+        Assert.True(srv.ClaimProbeRefresh());
+        Assert.False(srv.ClaimProbeRefresh());
+        Assert.False(srv.ClaimProbeRefresh());
+    }
+
+    [Fact]
+    public async Task ConflictsGet_AnswersFromTheCurrentCatalog()
+    {
+        using var cfg = new TempConfigDir();
+        using var srv = new KeySightAgentServer(null, null, 18999);
+        var r = await Call(srv, "GET", "api/v1/conflicts");
+        Assert.Equal(200, r.Status);
+        Assert.True(r.Body!["ok"]!.GetValue<bool>());
+        Assert.True(srv.ClaimProbeRefresh()); // the GET did not use up the probe budget
+    }
+
+    [Fact]
     public async Task ConfigTool_RejectsAgentKeys()
     {
         using var cfg = new TempConfigDir();

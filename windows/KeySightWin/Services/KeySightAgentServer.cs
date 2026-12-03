@@ -1728,6 +1728,27 @@ public sealed class KeySightAgentServer : IDisposable
         return (true, new { ok = true, count = apps.Count, apps });
     }
 
+    /// <summary>
+    /// Minimum time between two RegisterHotKey occupancy probe runs started through the agent API. The probes
+    /// briefly register global hotkeys, so a caller looping keysight_audit_conflicts or keysight_reload must
+    /// not be able to hold them or stall the app.
+    /// </summary>
+    internal static readonly TimeSpan ProbeRefreshInterval = TimeSpan.FromSeconds(30);
+    private long _lastProbeRefreshTick = -1_000_000_000L;
+
+    /// <summary>True (and records the time) when the probes may run now; false within ProbeRefreshInterval of the last run.</summary>
+    internal bool ClaimProbeRefresh()
+    {
+        long now = Environment.TickCount64;
+        long last = Interlocked.Read(ref _lastProbeRefreshTick);
+        if (now - last < (long)ProbeRefreshInterval.TotalMilliseconds) return false;
+        return Interlocked.CompareExchange(ref _lastProbeRefreshTick, now, last) == last;
+    }
+
+    /// <summary>
+    /// The conflict audit. A plain read (GET /api/v1/conflicts, keysight://conflicts) never re-parses or probes:
+    /// it reports the live catalog. The keysight_audit_conflicts tool refreshes first, with probes rate-limited.
+    /// </summary>
     private async Task<(bool, object)> ExecuteAuditConflictsAsync(JsonObject args, bool refreshWithProbes = true)
     {
         string appFilter = (GetString(args, "app") ?? "").Trim();
@@ -1738,8 +1759,10 @@ public sealed class KeySightAgentServer : IDisposable
         List<ShortcutItem> all;
         if (_ctrl != null)
         {
-            // Parsing and probes run on a worker thread; the UI thread only merges the result.
-            if (refreshWithProbes) await _ctrl.ReloadLiveConfigAsync(includeWin32Probes: true).ConfigureAwait(false);
+            // Parsing and probes run on a worker thread; the UI thread only merges the result. The RegisterHotKey
+            // probes run at most once per ProbeRefreshInterval; otherwise the live catalog (kept current by the
+            // config watcher) answers.
+            if (refreshWithProbes && ClaimProbeRefresh()) await _ctrl.ReloadLiveConfigAsync(includeWin32Probes: true).ConfigureAwait(false);
             (entries, all) = await RunOnUiAsync(() =>
             {
                 return (new List<HotkeyAuditEntry>(_ctrl.AuditEntries), _ctrl.AllKnownShortcuts());
@@ -1747,7 +1770,7 @@ public sealed class KeySightAgentServer : IDisposable
         }
         else
         {
-            _standaloneCatalog = null;
+            if (refreshWithProbes) _standaloneCatalog = null; // a plain read uses the last parse
             EnsureStandaloneCatalog();
             entries = new List<HotkeyAuditEntry>(_standaloneAudits!);
             all = _standaloneCatalog!;
@@ -2728,7 +2751,7 @@ public sealed class KeySightAgentServer : IDisposable
 
         if (_ctrl != null)
         {
-            await _ctrl.ReloadLiveConfigAsync(includeWin32Probes: true).ConfigureAwait(false); // off the UI thread
+            await _ctrl.ReloadLiveConfigAsync(includeWin32Probes: ClaimProbeRefresh()).ConfigureAwait(false); // off the UI thread
             var res = await RunOnUiAsync(() =>
             {
                 var sharedCustom = KeySightSharedConfig.LoadCustomShortcuts();
@@ -2785,7 +2808,7 @@ public sealed class KeySightAgentServer : IDisposable
                 var (_, sres) = ExecuteSearchShortcuts(new JsonObject { ["limit"] = 200 });
                 return JsonSerializer.Serialize(sres, PrettyJson);
             case "keysight://conflicts":
-                var (_, cres) = await ExecuteAuditConflictsAsync(new JsonObject()).ConfigureAwait(false);
+                var (_, cres) = await ExecuteAuditConflictsAsync(new JsonObject(), refreshWithProbes: false).ConfigureAwait(false);
                 return JsonSerializer.Serialize(cres, PrettyJson);
             case "keysight://config":
                 var (_, cfres) = await ExecuteConfigAsync(new JsonObject { ["action"] = "get" }).ConfigureAwait(false);

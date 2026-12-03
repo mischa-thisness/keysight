@@ -879,7 +879,8 @@ public final class KeySightAgentServer: @unchecked Sendable {
                 var args: [String: Any] = [:]
                 if let a = qp["app"] { args["app"] = a }
                 if let co = qp["conflicts_only"] { args["conflicts_only"] = (co.lowercased() == "true") }
-                return jsonResp(200, executeTool(name: "keysight_audit_conflicts", args: args).1)
+                // A plain GET reads the live catalog (kept current by the config watcher); it never re-parses.
+                return jsonResp(200, executeAuditConflicts(args, refresh: false).1)
             case "api/v1/shortcuts":
                 var args: [String: Any] = [:]
                 if let q = qp["q"] ?? qp["query"] { args["query"] = q }
@@ -1230,15 +1231,33 @@ public final class KeySightAgentServer: @unchecked Sendable {
         return (true, ["ok": true, "count": apps.count, "apps": apps])
     }
 
-    private func executeAuditConflicts(_ args: [String: Any]) -> (Bool, [String: Any]) {
+    /// Minimum time between two re-parses started through the agent API, so a caller looping
+    /// keysight_audit_conflicts cannot keep the main thread busy rebuilding the catalog.
+    static let auditRefreshInterval: TimeInterval = 30
+    /// When the last API-triggered re-parse ran (guarded by stateLock).
+    private var lastAuditRefresh = Date.distantPast
+
+    /// True (and records the time) when an API-triggered re-parse may run now.
+    func claimAuditRefresh() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let now = Date()
+        guard now.timeIntervalSince(lastAuditRefresh) >= Self.auditRefreshInterval else { return false }
+        lastAuditRefresh = now
+        return true
+    }
+
+    /// The conflict audit. With `refresh: false` (GET /api/v1/conflicts, keysight://conflicts) it only reads the
+    /// live catalog; the keysight_audit_conflicts tool re-parses first, at most once per auditRefreshInterval.
+    private func executeAuditConflicts(_ args: [String: Any], refresh: Bool = true) -> (Bool, [String: Any]) {
         let appFilter = ((args["app"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let conflictsOnly = (args["conflicts_only"] as? Bool) ?? false
         let includeErg = (args["include_ergonomic_suggestions"] as? Bool) ?? true
 
         // Parse on this server thread (cached per source); the main actor only merges the result.
-        let fresh = LiveConfigParser.shared.parseAll()
+        let fresh: LiveConfigParser.LiveSyncResult? = (refresh && claimAuditRefresh()) ? LiveConfigParser.shared.parseAll() : nil
         guard let (audits, all) = runOnMain({ ctrl -> ([HotkeyAuditEntry], [ShortcutItem]) in
-            ctrl.applyLiveConfig(fresh)
+            if let fresh { ctrl.applyLiveConfig(fresh) }
             return (ctrl.auditEntries, ctrl.allKnownShortcuts)
         }) else { return (false, ["ok": false, "error": "controller_unavailable"]) }
 
@@ -1924,7 +1943,7 @@ public final class KeySightAgentServer: @unchecked Sendable {
         switch uri {
         case "keysight://status": return Self.encodeJSONString(buildStatusPayload(includeSources: true), pretty: true)
         case "keysight://shortcuts": return Self.encodeJSONString(executeSearchShortcuts(["limit": 200]).1, pretty: true)
-        case "keysight://conflicts": return Self.encodeJSONString(executeAuditConflicts([:]).1, pretty: true)
+        case "keysight://conflicts": return Self.encodeJSONString(executeAuditConflicts([:], refresh: false).1, pretty: true)
         case "keysight://config": return Self.encodeJSONString(executeConfig(["action": "get"]).1, pretty: true)
         default: return nil
         }
