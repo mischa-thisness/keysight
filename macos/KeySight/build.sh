@@ -37,12 +37,22 @@ SDK_PATH="$(xcrun --show-sdk-path)"
 APP_BIN="${BUILD_OUT}/KeySightApp"
 CLI_BIN="${BUILD_OUT}/keysight-cli"
 
+# NUL-separated into an array, so a checkout path with spaces stays one argument per file (bash 3.2 has no mapfile).
+APP_SOURCES=()
+while IFS= read -r -d '' src; do
+  APP_SOURCES+=("$src")
+done < <(find "${PROJECT_DIR}/Sources/KeySight" -name '*.swift' -print0 | sort -z)
+if [[ ${#APP_SOURCES[@]} -eq 0 ]]; then
+  echo "error: no Swift sources found under ${PROJECT_DIR}/Sources/KeySight" >&2
+  exit 1
+fi
+
 swiftc -O -whole-module-optimization \
   -target arm64-apple-macosx14.0 \
   -sdk "$SDK_PATH" \
   -framework AppKit -framework SwiftUI -framework ApplicationServices \
   -framework Carbon -framework CoreGraphics -framework IOKit -framework ServiceManagement \
-  $(find "${PROJECT_DIR}/Sources/KeySight" -name '*.swift' | sort) \
+  "${APP_SOURCES[@]}" \
   -o "$APP_BIN"
 
 swiftc -O -whole-module-optimization \
@@ -186,3 +196,10 @@ chmod +x "$CLI_DEST"
 echo "==> Built & installed:"
 echo "    App: ${APP_BUNDLE}"
 echo "    CLI: ${CLI_DEST}"
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+  echo ""
+  echo "NOTE: this build is ad-hoc signed. macOS ties the Accessibility grant to the signature, so after a rebuild"
+  echo "      hold-peek, X-Ray and live menus stop working even though System Settings still shows KeySight enabled."
+  echo "      Remove KeySight under System Settings > Privacy & Security > Accessibility and add it again, or set"
+  echo "      KEYSIGHT_SIGN_IDENTITY to a code-signing identity so the grant survives rebuilds."
+fi
