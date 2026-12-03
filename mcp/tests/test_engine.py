@@ -160,12 +160,36 @@ class ToolTests(IsolatedConfigTestCase):
         ok, au = self.engine.execute_tool("keysight_audit_conflicts", {"conflicts_only": True})
         self.assertTrue(ok)
         self.assertGreaterEqual(au["conflicts_count"], 1)
+        # The collision found must be this one, not one the machine's own keybindings happen to contain.
+        self.assertTrue(any("Test Colliding Global" in e["owner"] for e in au["entries"]), au["entries"])
         ok, ex = self.engine.execute_tool("keysight_custom_shortcuts", {"action": "export"})
         self.assertTrue(ok)
         self.assertEqual(ex["count"], 1)
         ok, dl = self.engine.execute_tool("keysight_custom_shortcuts", {"action": "delete", "id": "custom.test1"})
         self.assertTrue(ok)
         self.assertEqual(dl["remaining_custom"], 0)
+
+    def test_conflicts_match_across_modifier_spellings(self) -> None:
+        # custom_shortcuts.json is shared between macOS and Windows: a chord written as Ctrl Alt Win / collides
+        # with the HUD chord on every platform, whichever way the curated catalog spells it.
+        for tokens in (["Ctrl", "Alt", "Win", "/"], ["⌃", "⌥", "⌘", "/"], ["Win", "Ctrl", "Alt", "/"]):
+            with self.subTest(tokens=tokens):
+                ok, _ = self.engine.execute_tool("keysight_custom_shortcuts", {
+                    "action": "upsert", "id": "custom.spelling", "app_id": "layer.custom", "app_name": "Custom",
+                    "title": "Spelled Differently", "tokens": tokens, "is_global": True,
+                })
+                self.assertTrue(ok)
+                ok, au = self.engine.execute_tool("keysight_audit_conflicts", {"conflicts_only": True})
+                self.assertTrue(ok)
+                self.assertTrue(any("Spelled Differently" in e["owner"] for e in au["entries"]), au["entries"])
+
+    def test_chord_signature_ignores_spelling_and_modifier_order(self) -> None:
+        sig = ks.chord_signature
+        self.assertEqual(sig(["Ctrl", "Alt", "Win", "/"]), sig(["⌃", "⌥", "⌘", "/"]))
+        self.assertEqual(sig(["Cmd", "Shift", "K"]), sig(["⇧", "⌘", "k"]))
+        self.assertEqual(sig(["Option", "Control", "T"]), sig(["Ctrl", "Alt", "T"]))
+        self.assertNotEqual(sig(["Ctrl", "K"]), sig(["Ctrl", "Shift", "K"]))
+        self.assertNotEqual(sig(["Ctrl", "K", "then", "Ctrl", "S"]), sig(["Ctrl", "S", "then", "Ctrl", "K"]))
 
     def test_deleted_custom_shortcuts_are_recorded_as_tombstones(self) -> None:
         for sid in ("custom.Keep", "custom.Gone"):

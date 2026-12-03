@@ -665,6 +665,30 @@ def parse_tokens(val: Any) -> List[str]:
 _MODIFIER_TOKENS = {"ctrl", "control", "⌃", "alt", "opt", "option", "⌥", "shift", "⇧",
                     "win", "super", "meta", "cmd", "command", "⌘", "hyper", "✦"}
 
+# One name per physical modifier, whichever platform spelled it (Win and Cmd are the same key position).
+_MODIFIER_CANON = {"ctrl": "ctrl", "control": "ctrl", "⌃": "ctrl", "alt": "alt", "opt": "alt", "option": "alt",
+                   "⌥": "alt", "shift": "shift", "⇧": "shift", "win": "meta", "super": "meta", "meta": "meta",
+                   "cmd": "meta", "command": "meta", "⌘": "meta", "hyper": "hyper", "✦": "hyper"}
+
+
+def chord_signature(tokens: List[Any]) -> str:
+    """Conflict key for a token list that does not depend on how it was spelled: Ctrl/⌃, Alt/Opt/⌥, Shift/⇧ and
+    Win/Cmd/⌘ each map to one name, modifier order within a step does not matter, and keys compare
+    case-insensitively. The steps of a multi-step sequence ("then") keep their order."""
+    steps: List[List[str]] = [[]]
+    for t in tokens:
+        tl = str(t).strip().lower()
+        if tl == "then":
+            steps.append([])
+        elif tl:
+            steps[-1].append(tl)
+    out: List[str] = []
+    for step in steps:
+        mods = sorted({_MODIFIER_CANON[t] for t in step if t in _MODIFIER_CANON})
+        keys = [t for t in step if t not in _MODIFIER_CANON]
+        out.append("+".join(mods + keys))
+    return " then ".join(out)
+
 
 def parse_key_sequence(raw: Any) -> List[str]:
     """A VS Code-style key sequence ("ctrl+k ctrl+s", "ctrl+k v") becomes each chord's tokens joined by "then", so
@@ -1298,7 +1322,7 @@ class KeySightStore:
             toks = s.get("tokens") or []
             if len(toks) < 2 or "/" in toks[1:-1]:
                 continue
-            sig = "+".join(t.lower() for t in toks)
+            sig = chord_signature(toks)
             by_global.setdefault(sig, []).append(s)
         for sig, grp in sorted(by_global.items()):
             if len(grp) > 1:
@@ -1325,7 +1349,7 @@ class KeySightStore:
                 toks = s.get("tokens") or []
                 if len(toks) < 2 or "/" in toks[1:-1]:
                     continue
-                sig = "+".join(t.lower() for t in toks)
+                sig = chord_signature(toks)
                 by_chord.setdefault(sig, []).append(s)
             for _, grp in by_chord.items():
                 if len(grp) > 1:
