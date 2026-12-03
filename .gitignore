@@ -35,3 +35,15 @@ config.json
 state.json
 *.key
 *.pem
+
+# KeySight user data (lives in ~/.config/keysight or KEYSIGHT_CONFIG_DIR; never commit)
+custom_shortcuts.json
+trainer_stats.json
+keychron_profiles.json
+keychron-backups/
+agent_token
+*.bak
+
+# Signing certificates
+*.pfx
+*.p12

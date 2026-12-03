@@ -48,7 +48,9 @@ see whether they broke the other platform:
   runs against both `--mcp` and the live server.
 - **macOS:** `swift build -c release`, `swift test`, the built binary's `--self-test` with a throwaway `HOME`, the
   conformance corpus against the running app's embedded server, and `build.sh` itself (ad-hoc signed).
-- **Zero-PII audit** over the whole tree.
+- **Zero-PII audit:** `scripts/pii_scan.py` over every file `git ls-files` lists (tracked and untracked-but-not-ignored), plus
+  its unit tests in `scripts/tests`. Run `python3 scripts/pii_scan.py` before opening a PR. Workflow actions are pinned
+  to commit SHAs with a read-only token; Dependabot (`.github/dependabot.yml`) proposes action updates.
 
 ## Standards & Pull Request Checklist
 

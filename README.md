@@ -183,6 +183,7 @@ keysight/
 ├── config/
 │   └── config.example.json       # Shared ~/.config/keysight/config.json schema
 ├── .github/workflows/ci.yml      # CI: Windows build/tests/publish/self-test/live server, macOS Swift build/tests/self-test, Python on 3 OSes, zero-PII audit
+├── scripts/pii_scan.py          # Zero-PII & secret scan over `git ls-files` (run by CI; tests in scripts/tests)
 ├── llms.txt                      # Machine-readable AI discovery index
 ├── AGENTS.md                     # Developer / coding-agent quick context
 ├── SECURITY.md                   # Security policy & threat model
