@@ -1025,6 +1025,8 @@ public final class KeySightController: ObservableObject {
             if arenaHintLevel < 2 {
                 arenaHintLevel += 1
             } else {
+                // Skip: in a Guided Tour the card is chosen by tourIndex, so move past it first.
+                advanceTourIfCompleted()
                 pickNextDrillCard()
             }
             return true

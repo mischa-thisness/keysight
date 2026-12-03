@@ -1080,6 +1080,8 @@ public sealed class KeySightController : IDisposable
             }
             else
             {
+                // Skip: in a Guided Tour the card is chosen by TourIndex, so move past it first.
+                AdvanceTourIfCompleted();
                 PickNextDrillCard();
             }
             return;
