@@ -103,6 +103,9 @@ final class KeySightCommandSocket: @unchecked Sendable {
         var peerUID: uid_t = 0
         var peerGID: gid_t = 0
         guard getpeereid(client, &peerUID, &peerGID) == 0, peerUID == getuid() else { return }
+        // A client that hangs up before the reply must not raise SIGPIPE and terminate the app.
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
         var tv = timeval(tv_sec: 1, tv_usec: 0)
         _ = setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
