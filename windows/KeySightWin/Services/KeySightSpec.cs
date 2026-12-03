@@ -58,6 +58,9 @@ public static class KeySightSpec
         return cfg;
     }
 
+    /// <summary>The schema of one config.json key (type, enum, minimum, maximum, default), or null for an unknown key.</summary>
+    public static JsonObject? ConfigProperty(string key) => ConfigProperties.Value[key] as JsonObject;
+
     /// <summary>Config keys keysight_config(action="set") may change: every key not marked readOnly (the agent_* guardrails).</summary>
     public static IReadOnlySet<string> AgentWritableConfigKeys => WritableKeys.Value;
 }

@@ -26,6 +26,7 @@ import datetime
 import hmac
 import http.client
 import json
+import math
 import os
 import platform
 import re
@@ -194,6 +195,50 @@ AGENT_WRITABLE_CONFIG_KEYS = frozenset(k for k, v in CONFIG_SCHEMA["properties"]
 # their defaults, and load_config() reports the reason under CONFIG_ERROR_KEY (never written to disk).
 FAIL_CLOSED_CONFIG: Dict[str, Any] = {"agent_mcp_enabled": False, "agent_allow_hardware_flash": False, "agent_allow_remote": False}
 CONFIG_ERROR_KEY = "config_error"
+
+
+def config_flag(cfg: Dict[str, Any], key: str) -> bool:
+    """True only for a literal JSON true. Any other value (the string "false", a number, null) is off, so a
+    mistyped guardrail such as "agent_mcp_enabled": "false" never leaves the agent API running."""
+    return cfg.get(key) is True
+
+
+def validate_config_value(key: str, value: Any) -> Tuple[bool, Any]:
+    """Checks a keysight_config(action="set") value against spec/config.schema.json and returns (ok, value
+    to store). Booleans must be JSON booleans and strings JSON strings (enum values match case-insensitively
+    and are stored in their spec spelling); numbers must be finite JSON numbers (integers whole numbers) and
+    are clamped to the schema's minimum/maximum. Anything else is rejected."""
+    prop = CONFIG_SCHEMA["properties"].get(key)
+    if prop is None:
+        return False, None
+    kind = prop.get("type")
+    if kind == "boolean":
+        return (True, value) if isinstance(value, bool) else (False, None)
+    if kind == "string":
+        if not isinstance(value, str):
+            return False, None
+        options = prop.get("enum")
+        if options:
+            wanted = value.strip().lower()
+            match = next((o for o in options if o.lower() == wanted), None)
+            return (match is not None), match
+        return True, value
+    if kind in ("number", "integer"):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False, None
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                return False, None
+            if kind == "integer":
+                if not value.is_integer():
+                    return False, None
+                value = int(value)
+        if prop.get("minimum") is not None:
+            value = max(prop["minimum"], value)
+        if prop.get("maximum") is not None:
+            value = min(prop["maximum"], value)
+        return True, value
+    return True, value
 
 
 class ConfigUnreadableError(Exception):
@@ -947,10 +992,10 @@ class KeySightMcpEngine:
                 "product": kc.get("product_name", "Keychron Q12 HE"),
                 "via_version": int(kc.get("via_protocol_version", 12)),
                 "layers": int(kc.get("layer_count", 8)),
-                "hardware_flash_enabled": bool(cfg.get("agent_allow_hardware_flash", False)),
+                "hardware_flash_enabled": config_flag(cfg, "agent_allow_hardware_flash"),
             },
             "mcp": {
-                "enabled": bool(cfg.get("agent_mcp_enabled", True)),
+                "enabled": config_flag(cfg, "agent_mcp_enabled"),
                 "port": self.port,
                 "endpoint": f"http://127.0.0.1:{self.port}/mcp",
                 "sse_endpoint": f"http://127.0.0.1:{self.port}/api/v1/events",
@@ -1358,7 +1403,7 @@ class KeySightMcpEngine:
         if name == "keysight_keychron":
             action = str(args.get("action", "status")).lower()
             cfg = self.store.load_config()
-            flash_allowed = bool(cfg.get("agent_allow_hardware_flash", False))
+            flash_allowed = config_flag(cfg, "agent_allow_hardware_flash")
             prof = self.store.load_keychron_profiles()
 
             if action == "status":
@@ -1479,12 +1524,8 @@ class KeySightMcpEngine:
                         # agent_* guardrails (and unknown keys) are never writable through the agent API
                         rejected.append(kl)
                         continue
-                    try:
-                        if kl == "overlay_opacity":
-                            v = max(0.4, min(1.0, float(v)))
-                        elif kl == "auto_master_after_uses":
-                            v = max(1, min(50, int(v)))
-                    except (TypeError, ValueError):
+                    valid, v = validate_config_value(kl, v)
+                    if not valid:
                         rejected.append(kl)
                         continue
                     cfg[kl] = v
@@ -1497,7 +1538,7 @@ class KeySightMcpEngine:
                     self.store.emit_sse("config", {"applied": applied})
                 res: Dict[str, Any] = {"ok": True, "applied": applied, "rejected": sorted(rejected), "config": self.store.redact_config(cfg)}
                 if rejected:
-                    res["hint"] = "agent_* safety keys and unknown keys cannot be changed through this API; the user must edit ~/.config/keysight/config.json by hand."
+                    res["hint"] = "Rejected: agent_* safety keys and unknown keys (only the user can change those, by editing ~/.config/keysight/config.json), and values whose type does not match spec/config.schema.json."
                 return True, res
             return False, {"ok": False, "error": "invalid_action", "action": action}
 
@@ -1648,7 +1689,7 @@ class KeySightMcpEngine:
             "version": SERVER_VERSION,
             "platform": platform.system().lower(),
             "mcp": {
-                "enabled": bool(cfg.get("agent_mcp_enabled", True)),
+                "enabled": config_flag(cfg, "agent_mcp_enabled"),
                 "transport": "streamable-http",
                 "url": f"http://127.0.0.1:{self.port}/mcp",
                 "protocols": sorted(SUPPORTED_PROTOCOLS),
@@ -1790,7 +1831,7 @@ def make_http_server(host: str, port: int, engine: KeySightMcpEngine) -> Threadi
                 self._send_json(200, engine.openapi_schema())
                 return
 
-            if not bool(cfg.get("agent_mcp_enabled", True)):
+            if not config_flag(cfg, "agent_mcp_enabled"):
                 self._send_json(503, agent_disabled_response(cfg))
                 return
 
@@ -1880,7 +1921,7 @@ def make_http_server(host: str, port: int, engine: KeySightMcpEngine) -> Threadi
                 return
             route, _ = self._parse_route()
             cfg = engine.store.load_config()
-            if not bool(cfg.get("agent_mcp_enabled", True)):
+            if not config_flag(cfg, "agent_mcp_enabled"):
                 self._send_json(503, agent_disabled_response(cfg))
                 return
 

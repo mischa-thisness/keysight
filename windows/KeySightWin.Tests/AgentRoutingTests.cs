@@ -210,6 +210,72 @@ public class AgentRoutingTests
         }
     }
 
+    [Theory]
+    [InlineData("\"false\"")]
+    [InlineData("\"true\"")]
+    [InlineData("0")]
+    [InlineData("1")]
+    [InlineData("null")]
+    [InlineData("[]")]
+    public async Task Guardrails_AreOnOnlyForLiteralTrue(string raw)
+    {
+        using var cfg = new TempConfigDir();
+        File.WriteAllText(KeySightSharedConfig.ConfigPath,
+            $"{{\"agent_mcp_enabled\": {raw}, \"agent_allow_hardware_flash\": {raw}, \"agent_allow_remote\": {raw}, \"agent_remote_token\": \"remote-secret-for-tests\"}}");
+        var c = KeySightSharedConfig.LoadConfig();
+        Assert.False(KeySightSharedConfig.IsMcpEnabled(c));
+        Assert.False(KeySightSharedConfig.IsHardwareFlashAllowed(c));
+        Assert.False(KeySightSharedConfig.IsRemoteAllowed(c));
+        using var srv = new KeySightAgentServer(null, null, 18999);
+        Assert.Equal(503, (await Call(srv, "POST", "mcp", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")).Status);
+    }
+
+    [Fact]
+    public async Task ConfigTool_RejectsValuesOfTheWrongType()
+    {
+        using var cfg = new TempConfigDir();
+        using var srv = new KeySightAgentServer(null, null, 18999);
+        var bad = JsonNode.Parse("{\"overlay_opacity\":\"0.5\",\"auto_master_after_uses\":2.5,\"keystroke_echo_enabled\":\"false\",\"hide_mastered_in_hud\":1,\"theme\":7,\"default_scope\":\"Nowhere\",\"hold_left_ctrl_delay\":true,\"only_essentials_in_peek\":null}")!.AsObject();
+        int count = bad.Count;
+        var resp = await srv.ProcessJsonRpcAsync(new JsonObject
+        {
+            ["jsonrpc"] = "2.0", ["id"] = 9, ["method"] = "tools/call",
+            ["params"] = new JsonObject { ["name"] = "keysight_config", ["arguments"] = new JsonObject { ["action"] = "set", ["values"] = bad } }
+        });
+        var sc = resp!["result"]!["structuredContent"]!;
+        Assert.Empty(sc["applied"]!.AsObject());
+        Assert.Equal(count, sc["rejected"]!.AsArray().Count);
+        Assert.False(File.Exists(KeySightSharedConfig.ConfigPath));
+    }
+
+    [Fact]
+    public async Task ConfigTool_ClampsNumbersAndNormalisesEnums()
+    {
+        using var cfg = new TempConfigDir();
+        using var srv = new KeySightAgentServer(null, null, 18999);
+        var args = new JsonObject
+        {
+            ["action"] = "set",
+            ["values"] = JsonNode.Parse("{\"overlay_opacity\":3,\"auto_master_after_uses\":500.0,\"default_scope\":\"allapps\",\"hold_left_ctrl_delay\":0.3}")
+        };
+        var (ok, _) = await srv.ExecuteToolAsync("keysight_config", args);
+        Assert.True(ok);
+        var after = KeySightSharedConfig.LoadConfig();
+        Assert.Equal(1.0, after["overlay_opacity"]!.GetValue<double>());
+        Assert.Equal(50, after["auto_master_after_uses"]!.GetValue<int>());
+        Assert.Equal("AllApps", after["default_scope"]!.GetValue<string>());
+        Assert.Equal(0.3, after["hold_left_ctrl_delay"]!.GetValue<double>());
+    }
+
+    [Fact]
+    public void RedactConfig_HidesANonStringRemoteToken()
+    {
+        var red = KeySightSharedConfig.RedactConfig(new JsonObject { ["agent_remote_token"] = 123456789 });
+        Assert.Equal("***REDACTED***", red["agent_remote_token"]!.GetValue<string>());
+        var empty = KeySightSharedConfig.RedactConfig(new JsonObject { ["agent_remote_token"] = "" });
+        Assert.Equal("", empty["agent_remote_token"]!.GetValue<string>());
+    }
+
     [Fact]
     public async Task ConfigTool_RejectsAgentKeys()
     {

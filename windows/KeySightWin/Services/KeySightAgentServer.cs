@@ -278,29 +278,85 @@ public static class KeySightSharedConfig
     public static bool IsMcpEnabled(JsonObject? cfg = null)
     {
         cfg ??= LoadConfig();
-        try { return cfg["agent_mcp_enabled"]?.GetValue<bool>() ?? true; }
-        catch { return true; }
+        // Fail closed: anything but a literal true (e.g. the string "false") turns the agent API off.
+        return StrictBool(cfg["agent_mcp_enabled"]) == true;
     }
 
     public static bool IsHardwareFlashAllowed(JsonObject? cfg = null)
     {
         cfg ??= LoadConfig();
-        try { return cfg["agent_allow_hardware_flash"]?.GetValue<bool>() ?? false; }
-        catch { return false; }
+        return StrictBool(cfg["agent_allow_hardware_flash"]) == true;
     }
 
     public static bool IsRemoteAllowed(JsonObject? cfg = null)
     {
         cfg ??= LoadConfig();
-        try { return (cfg["agent_allow_remote"]?.GetValue<bool>() ?? false) && !string.IsNullOrEmpty(ResolveEffectiveToken(cfg)); }
+        try { return StrictBool(cfg["agent_allow_remote"]) == true && !string.IsNullOrEmpty(ResolveEffectiveToken(cfg)); }
         catch { return false; }
+    }
+
+    /// <summary>
+    /// The value of a JSON boolean, or null for anything else (the string "false", a number, null, a missing key).
+    /// Guardrails are on only for a literal true, so a mistyped value never switches anything on.
+    /// </summary>
+    public static bool? StrictBool(JsonNode? node) =>
+        node is JsonValue v ? v.GetValueKind() switch
+        {
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            _ => null
+        } : null;
+
+    /// <summary>
+    /// Checks a keysight_config(action="set") value against spec/config.schema.json and returns the value to store,
+    /// or null when it does not fit. Booleans must be JSON booleans and strings JSON strings (enum values match
+    /// case-insensitively and are stored in their spec spelling); numbers must be finite JSON numbers (integers
+    /// whole numbers) and are clamped to the schema's minimum/maximum.
+    /// </summary>
+    public static JsonNode? ValidatedConfigValue(string key, JsonNode? value)
+    {
+        if (KeySightSpec.ConfigProperty(key) is not JsonObject prop || value is not JsonValue v) return null;
+        string type = prop["type"]?.GetValue<string>() ?? "";
+        var kind = v.GetValueKind();
+        switch (type)
+        {
+            case "boolean":
+                return kind is JsonValueKind.True or JsonValueKind.False ? JsonValue.Create(kind == JsonValueKind.True) : null;
+            case "string":
+            {
+                if (kind != JsonValueKind.String) return null;
+                string s = v.GetValue<string>();
+                if (prop["enum"] is not JsonArray options) return JsonValue.Create(s);
+                foreach (var o in options)
+                    if (o is JsonValue ov && ov.TryGetValue<string>(out var opt) && opt.Equals(s.Trim(), StringComparison.OrdinalIgnoreCase))
+                        return JsonValue.Create(opt);
+                return null;
+            }
+            case "number":
+            case "integer":
+            {
+                if (kind != JsonValueKind.Number) return null;
+                if (!double.TryParse(v.ToJsonString(), NumberStyles.Float, CultureInfo.InvariantCulture, out double d) || !double.IsFinite(d))
+                    return null;
+                if (type == "integer" && (Math.Floor(d) != d || Math.Abs(d) > 1e15)) return null;
+                if (prop["minimum"] is JsonValue mn && double.TryParse(mn.ToJsonString(), NumberStyles.Float, CultureInfo.InvariantCulture, out double lo))
+                    d = Math.Max(lo, d);
+                if (prop["maximum"] is JsonValue mx && double.TryParse(mx.ToJsonString(), NumberStyles.Float, CultureInfo.InvariantCulture, out double hi))
+                    d = Math.Min(hi, d);
+                return type == "integer" ? JsonValue.Create((long)d) : JsonValue.Create(d);
+            }
+            default:
+                return v.DeepClone();
+        }
     }
 
     public static JsonObject RedactConfig(JsonObject cfg)
     {
         var copy = (JsonObject)cfg.DeepClone();
-        var tok = copy["agent_remote_token"]?.GetValue<string>() ?? "";
-        if (!string.IsNullOrEmpty(tok))
+        // Any non-empty value is treated as a secret, whatever its JSON type.
+        var tokNode = copy["agent_remote_token"];
+        bool hasToken = tokNode is JsonValue tv && !(tv.TryGetValue<string>(out var tokStr) && tokStr.Length == 0);
+        if (hasToken)
             copy["agent_remote_token"] = "***REDACTED***";
         if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("KEYSIGHT_MCP_TOKEN")))
             copy["env_token_override"] = "***REDACTED***";
@@ -2554,23 +2610,15 @@ public sealed class KeySightAgentServer : IDisposable
                     continue;
                 }
                 string key = kv.Key.ToLowerInvariant();
-                if (key == "overlay_opacity" && double.TryParse(kv.Value?.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out double op))
+                // Wrong JSON type for the key (per spec/config.schema.json): rejected, never stored.
+                var stored = KeySightSharedConfig.ValidatedConfigValue(key, kv.Value);
+                if (stored == null)
                 {
-                    double clamped = Math.Clamp(op, 0.4, 1.0);
-                    cfg[key] = clamped;
-                    applied[key] = clamped;
+                    rejected.Add(key);
+                    continue;
                 }
-                else if (key == "auto_master_after_uses" && int.TryParse(kv.Value?.ToString(), out int am))
-                {
-                    int clamped = Math.Clamp(am, 1, 50);
-                    cfg[key] = clamped;
-                    applied[key] = clamped;
-                }
-                else if (kv.Value != null)
-                {
-                    cfg[key] = kv.Value.DeepClone();
-                    applied[key] = kv.Value.ToString();
-                }
+                cfg[key] = stored;
+                applied[key] = stored.DeepClone();
             }
 
             if (applied.Count > 0 && !KeySightSharedConfig.SaveConfig(cfg))
@@ -2614,7 +2662,7 @@ public sealed class KeySightAgentServer : IDisposable
                     ok = true,
                     applied,
                     rejected,
-                    hint = "agent_* safety keys and unknown keys cannot be changed through this API; the user must edit ~/.config/keysight/config.json by hand.",
+                    hint = "Rejected: agent_* safety keys and unknown keys (only the user can change those, by editing ~/.config/keysight/config.json), and values whose type does not match spec/config.schema.json.",
                     config = KeySightSharedConfig.RedactConfig(cfg)
                 });
             }

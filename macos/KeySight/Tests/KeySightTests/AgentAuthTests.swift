@@ -109,6 +109,41 @@ final class SharedConfigTests: IsolatedConfigTestCase {
         XCTAssertFalse(KeySightSharedConfig.isMcpEnabled(cfg: KeySightSharedConfig.loadConfig()))
     }
 
+    func testGuardrailsAreOnOnlyForLiteralTrue() {
+        for raw in ["\"false\"", "\"true\"", "0", "1", "null", "[]"] {
+            configFolder.write("config.json", "{\"agent_mcp_enabled\": \(raw), \"agent_allow_hardware_flash\": \(raw), \"agent_allow_remote\": \(raw), \"agent_remote_token\": \"remote-secret-for-tests\"}")
+            let cfg = KeySightSharedConfig.loadConfig()
+            XCTAssertFalse(KeySightSharedConfig.isMcpEnabled(cfg: cfg), raw)
+            XCTAssertFalse(KeySightSharedConfig.isHardwareFlashAllowed(cfg: cfg), raw)
+            XCTAssertFalse(KeySightSharedConfig.isRemoteAllowed(cfg: cfg), raw)
+        }
+        configFolder.write("config.json", "{\"agent_mcp_enabled\": true}")
+        XCTAssertTrue(KeySightSharedConfig.isMcpEnabled(cfg: KeySightSharedConfig.loadConfig()))
+    }
+
+    func testValidatedConfigValueChecksTypesAndClamps() {
+        typealias C = KeySightSharedConfig
+        XCTAssertNil(C.validatedConfigValue(key: "overlay_opacity", value: "0.5"))
+        XCTAssertNil(C.validatedConfigValue(key: "overlay_opacity", value: true))
+        XCTAssertNil(C.validatedConfigValue(key: "auto_master_after_uses", value: 2.5))
+        XCTAssertNil(C.validatedConfigValue(key: "keystroke_echo_enabled", value: "false"))
+        XCTAssertNil(C.validatedConfigValue(key: "keystroke_echo_enabled", value: NSNumber(value: 1)))
+        XCTAssertNil(C.validatedConfigValue(key: "theme", value: 7))
+        XCTAssertNil(C.validatedConfigValue(key: "default_scope", value: "Nowhere"))
+        XCTAssertNil(C.validatedConfigValue(key: "hide_mastered_in_hud", value: NSNull()))
+        XCTAssertEqual(C.validatedConfigValue(key: "overlay_opacity", value: 3) as? Double, 1.0)
+        XCTAssertEqual(C.validatedConfigValue(key: "auto_master_after_uses", value: 500.0) as? Int, 50)
+        XCTAssertEqual(C.validatedConfigValue(key: "default_scope", value: "allapps") as? String, "AllApps")
+        XCTAssertEqual(C.validatedConfigValue(key: "keystroke_echo_enabled", value: false) as? Bool, false)
+        XCTAssertEqual(C.validatedConfigValue(key: "theme", value: "midnight") as? String, "midnight")
+    }
+
+    func testRedactConfigHidesANonStringRemoteToken() {
+        let red = KeySightSharedConfig.redactConfig(["agent_remote_token": 123456789])
+        XCTAssertEqual(red["agent_remote_token"] as? String, "***REDACTED***")
+        XCTAssertEqual(KeySightSharedConfig.redactConfig(["agent_remote_token": ""])["agent_remote_token"] as? String, "")
+    }
+
     func testFixedConfigIsUsedAgainAndErrorKeyIsNeverWritten() {
         configFolder.write("config.json", "{ not json")
         XCTAssertFalse(KeySightSharedConfig.isMcpEnabled(cfg: KeySightSharedConfig.loadConfig()))

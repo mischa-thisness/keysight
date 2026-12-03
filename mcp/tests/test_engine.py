@@ -1,6 +1,7 @@
 """MCP protocol, tool and guardrail tests for the standalone Python engine (was `--self-test` steps 1-2)."""
 from __future__ import annotations
 
+import json
 import unittest
 from pathlib import Path
 
@@ -303,6 +304,35 @@ class ConfigGuardrailTests(IsolatedConfigTestCase):
         ok, _ = self.engine.execute_tool("keysight_config", {"action": "set", "values": {"theme": "aurora"}})
         self.assertTrue(ok)
         self.assertNotIn(ks.CONFIG_ERROR_KEY, self.store.config_path.read_text(encoding="utf-8"))
+
+    def test_guardrails_are_on_only_for_literal_true(self) -> None:
+        for bad in ("false", "true", "False", 0, 1, None, [], {}):
+            with self.subTest(value=bad):
+                self.store.config_path.write_text(json.dumps({"agent_mcp_enabled": bad, "agent_allow_hardware_flash": bad}), encoding="utf-8")
+                cfg = self.store.load_config()
+                self.assertFalse(ks.config_flag(cfg, "agent_mcp_enabled"))
+                self.assertFalse(ks.config_flag(cfg, "agent_allow_hardware_flash"))
+                ok, out = self.engine.execute_tool("keysight_keychron", {"action": "set_layer_binding", "layer": 2, "key": "F13", "keycode": "0x0D38", "flash_eeprom": True})
+                self.assertEqual(out.get("error"), "hardware_flash_disabled")
+        self.store.config_path.write_text('{"agent_mcp_enabled": true}', encoding="utf-8")
+        self.assertTrue(ks.config_flag(self.store.load_config(), "agent_mcp_enabled"))
+
+    def test_set_rejects_values_of_the_wrong_type(self) -> None:
+        bad = {"overlay_opacity": "0.5", "auto_master_after_uses": 2.5, "keystroke_echo_enabled": "false",
+               "hide_mastered_in_hud": 1, "theme": 7, "default_scope": "Nowhere", "hold_left_ctrl_delay": True}
+        ok, out = self.engine.execute_tool("keysight_config", {"action": "set", "values": bad})
+        self.assertTrue(ok)
+        self.assertEqual(out["applied"], {})
+        self.assertEqual(set(out["rejected"]), set(bad))
+        self.assertFalse(self.store.config_path.exists())
+
+    def test_set_clamps_numbers_and_normalises_enums(self) -> None:
+        ok, out = self.engine.execute_tool("keysight_config", {"action": "set", "values": {
+            "overlay_opacity": 3, "auto_master_after_uses": 500.0, "default_scope": "allapps", "hold_left_ctrl_delay": 0.3}})
+        self.assertTrue(ok)
+        self.assertEqual(out["rejected"], [])
+        self.assertEqual(out["applied"], {"overlay_opacity": 1.0, "auto_master_after_uses": 50, "default_scope": "AllApps", "hold_left_ctrl_delay": 0.3})
+        self.assertIsInstance(self.store.load_config()["auto_master_after_uses"], int)
 
     def test_flash_stays_disabled_after_agent_tried_to_enable_it(self) -> None:
         self.engine.execute_tool("keysight_config", {"action": "set", "values": self.GUARD_VALUES})

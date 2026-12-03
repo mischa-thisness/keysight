@@ -246,7 +246,7 @@ python3 mcp/keysight_mcp.py --http --port 18430
 Both desktop apps and `mcp/keysight_mcp.py` share a clean, portable configuration directory at `~/.config/keysight/` (override via `KEYSIGHT_CONFIG_DIR`; an elevated `KeySightWin.exe` ignores the override):
 
 - `config.json` — Preferences & AI Agent guardrails (copy from [config/config.example.json](config/config.example.json)):
-  - `agent_mcp_enabled` (default `true`): Master kill switch for `/mcp` and `/api/v1/*`.
+  - `agent_mcp_enabled` (default `true`): Master kill switch for `/mcp` and `/api/v1/*`. Only a literal `true` keeps it on; any other value (for example the string `"false"`) turns the API off, and the other `agent_*` switches are likewise on only for `true`.
   - `agent_mcp_port` (default `18430`, override via `KEYSIGHT_MCP_PORT`): Loopback HTTP MCP/REST/SSE port.
   - `agent_remote_token` (default `""`, override via `KEYSIGHT_MCP_TOKEN`): Optional extra shared secret for `Authorization: Bearer <token>`; required for non-loopback callers.
   - `agent_allow_remote` (default `false`): Keep `false` for loopback-only `127.0.0.1`; set `true` only alongside a strong `agent_remote_token`.

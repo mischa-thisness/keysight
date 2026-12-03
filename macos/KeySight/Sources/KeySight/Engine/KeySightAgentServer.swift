@@ -216,24 +216,65 @@ public enum KeySightSharedConfig {
         return !k.hasPrefix("agent_") && agentWritableConfigKeys.contains(k)
     }
 
+    /// The value of a JSON boolean, or nil for anything else (the string "false", a number, null, a missing key).
+    /// JSONSerialization returns numbers and booleans as NSNumber and `as? Bool` accepts 0 and 1, so only a
+    /// CFBoolean (or a native Bool) counts. Guardrails are on only for a literal true.
+    public static func strictBool(_ value: Any?) -> Bool? {
+        guard let value else { return nil }
+        if let n = value as? NSNumber {
+            return CFGetTypeID(n) == CFBooleanGetTypeID() ? n.boolValue : nil
+        }
+        return value as? Bool
+    }
+
+    /// Checks a `keysight_config(action: "set")` value against spec/config.schema.json and returns the value to
+    /// store, or nil when it does not fit. Booleans must be JSON booleans and strings JSON strings (enum values
+    /// match case-insensitively and are stored in their spec spelling); numbers must be finite JSON numbers
+    /// (integers whole numbers) and are clamped to the schema's minimum/maximum.
+    public static func validatedConfigValue(key: String, value: Any) -> Any? {
+        guard let prop = KeySightSpec.configProperties[key] else { return nil }
+        let type = prop["type"] as? String ?? ""
+        switch type {
+        case "boolean":
+            return strictBool(value)
+        case "string":
+            guard let s = value as? String else { return nil }
+            guard let options = prop["enum"] as? [String] else { return s }
+            let wanted = s.trimmingCharacters(in: .whitespaces).lowercased()
+            return options.first { $0.lowercased() == wanted }
+        case "number", "integer":
+            guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+            var d = n.doubleValue
+            guard d.isFinite else { return nil }
+            if type == "integer" && (d.rounded(.towardZero) != d || abs(d) > 1e15) { return nil }
+            if let lo = (prop["minimum"] as? NSNumber)?.doubleValue { d = max(lo, d) }
+            if let hi = (prop["maximum"] as? NSNumber)?.doubleValue { d = min(hi, d) }
+            return type == "integer" ? Int(d) : d
+        default:
+            return value
+        }
+    }
+
     public static func isMcpEnabled(cfg: [String: Any]? = nil) -> Bool {
         let c = cfg ?? loadConfig()
-        return (c["agent_mcp_enabled"] as? Bool) ?? true
+        // Fail closed: anything but a literal true (e.g. the string "false") turns the agent API off.
+        return strictBool(c["agent_mcp_enabled"]) == true
     }
 
     public static func isHardwareFlashAllowed(cfg: [String: Any]? = nil) -> Bool {
         let c = cfg ?? loadConfig()
-        return (c["agent_allow_hardware_flash"] as? Bool) ?? false
+        return strictBool(c["agent_allow_hardware_flash"]) == true
     }
 
     public static func isRemoteAllowed(cfg: [String: Any]? = nil) -> Bool {
         let c = cfg ?? loadConfig()
-        return ((c["agent_allow_remote"] as? Bool) ?? false) && !resolveEffectiveToken(cfg: c).isEmpty
+        return strictBool(c["agent_allow_remote"]) == true && !resolveEffectiveToken(cfg: c).isEmpty
     }
 
     public static func redactConfig(_ cfg: [String: Any]) -> [String: Any] {
         var copy = cfg
-        if let tok = copy["agent_remote_token"] as? String, !tok.isEmpty {
+        // Any non-empty value is treated as a secret, whatever its JSON type.
+        if let tok = copy["agent_remote_token"], !(tok is NSNull), (tok as? String)?.isEmpty != true {
             copy["agent_remote_token"] = "***REDACTED***"
         }
         if let envTok = ProcessInfo.processInfo.environment["KEYSIGHT_MCP_TOKEN"], !envTok.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1780,15 +1821,13 @@ public final class KeySightAgentServer: @unchecked Sendable {
                     rejected.insert(kl)
                     continue
                 }
-                if kl == "overlay_opacity", let d = v as? Double {
-                    let cl = max(0.4, min(1.0, d)); cfg[kl] = cl; applied[kl] = cl
-                } else if kl == "auto_master_after_uses", let i = v as? Int {
-                    let cl = max(1, min(50, i)); cfg[kl] = cl; applied[kl] = cl
-                } else if kl == "default_scope", let ds = v as? String, let scope = HUDScope(configName: ds) {
-                    cfg[kl] = scope.configName; applied[kl] = scope.configName
-                } else {
-                    cfg[kl] = v; applied[kl] = v
+                // Wrong JSON type for the key (per spec/config.schema.json): rejected, never stored.
+                guard let stored = KeySightSharedConfig.validatedConfigValue(key: kl, value: v) else {
+                    rejected.insert(kl)
+                    continue
                 }
+                cfg[kl] = stored
+                applied[kl] = stored
             }
             if !applied.isEmpty {
                 let savedCfg = cfg
@@ -1815,7 +1854,7 @@ public final class KeySightAgentServer: @unchecked Sendable {
             }
             var result: [String: Any] = ["ok": true, "applied": applied, "rejected": rejected.sorted(), "config": KeySightSharedConfig.redactConfig(cfg)]
             if !rejected.isEmpty {
-                result["hint"] = "agent_* safety keys and unknown keys cannot be changed through this API; the user must edit ~/.config/keysight/config.json by hand."
+                result["hint"] = "Rejected: agent_* safety keys and unknown keys (only the user can change those, by editing ~/.config/keysight/config.json), and values whose type does not match spec/config.schema.json."
             }
             return (true, result)
         }
