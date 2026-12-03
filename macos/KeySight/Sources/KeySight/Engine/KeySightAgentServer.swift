@@ -266,9 +266,14 @@ public enum KeySightSharedConfig {
         return strictBool(c["agent_allow_hardware_flash"]) == true
     }
 
+    /// Minimum length of a token that may authorize a non-loopback caller (`agent_remote_token` or `KEYSIGHT_MCP_TOKEN`).
+    public static let remoteTokenMinLength = 32
+
+    /// True when config.json opts in to remote access with a strong enough token. KeySight.app itself always
+    /// listens on 127.0.0.1 only; this decides whether mcp/keysight_mcp.py --http may bind another interface.
     public static func isRemoteAllowed(cfg: [String: Any]? = nil) -> Bool {
         let c = cfg ?? loadConfig()
-        return strictBool(c["agent_allow_remote"]) == true && !resolveEffectiveToken(cfg: c).isEmpty
+        return strictBool(c["agent_allow_remote"]) == true && resolveEffectiveToken(cfg: c).count >= remoteTokenMinLength
     }
 
     public static func redactConfig(_ cfg: [String: Any]) -> [String: Any] {
@@ -536,7 +541,12 @@ public final class KeySightAgentServer: @unchecked Sendable {
     private func serveLoop() {
         let cfg = KeySightSharedConfig.loadConfig()
         let targetPort = KeySightSharedConfig.resolvePort(cfg: cfg)
-        let bindAll = KeySightSharedConfig.isRemoteAllowed(cfg: cfg)
+        // Always loopback: the app never listens on other interfaces, because its plain-HTTP bearer token
+        // would cross the network in clear text. Remote agents use an SSH tunnel to 127.0.0.1 (see
+        // SECURITY.md), or mcp/keysight_mcp.py --http with TLS.
+        if KeySightSharedConfig.strictBool(cfg["agent_allow_remote"]) == true {
+            NSLog("KeySight: agent_allow_remote is set, but KeySight.app only listens on 127.0.0.1; use an SSH tunnel for remote agents (see SECURITY.md).")
+        }
 
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return }
@@ -549,11 +559,7 @@ public final class KeySightAgentServer: @unchecked Sendable {
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = targetPort.bigEndian
-        if bindAll {
-            addr.sin_addr.s_addr = INADDR_ANY.bigEndian
-        } else {
-            inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
-        }
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
 
         let bindRes = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {

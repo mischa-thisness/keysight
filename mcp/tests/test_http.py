@@ -91,6 +91,62 @@ class LocalTokenTests(IsolatedConfigTestCase):
         self.assertFalse(ks.is_json_content_type(None))
 
 
+class RemoteModeTests(IsolatedConfigTestCase):
+    STRONG = "r" * 40
+
+    def test_loopback_hosts_always_allowed(self) -> None:
+        for host in ("127.0.0.1", "localhost", "::1"):
+            self.assertIsNone(ks.remote_bind_problem(host, {}, "", tls=False))
+
+    def test_wildcard_hosts_always_refused(self) -> None:
+        cfg = {"agent_allow_remote": True}
+        for host in ("0.0.0.0", "::", "", "*"):
+            self.assertIn("all interfaces", ks.remote_bind_problem(host, cfg, self.STRONG, tls=True))
+
+    def test_remote_host_needs_opt_in_strong_token_and_tls(self) -> None:
+        host = "192.0.2.10"
+        self.assertIn("agent_allow_remote", ks.remote_bind_problem(host, {}, self.STRONG, tls=True))
+        self.assertIn("agent_allow_remote", ks.remote_bind_problem(host, {"agent_allow_remote": "true"}, self.STRONG, tls=True))
+        cfg = {"agent_allow_remote": True}
+        self.assertIn("32", ks.remote_bind_problem(host, cfg, "short-token", tls=True))
+        self.assertIn("TLS", ks.remote_bind_problem(host, cfg, self.STRONG, tls=False))
+        self.assertIsNone(ks.remote_bind_problem(host, cfg, self.STRONG, tls=True))
+
+    def test_weak_tokens_never_accepted_from_non_loopback(self) -> None:
+        self.assertEqual(self.store.accepted_tokens({"agent_remote_token": "short-token"}, is_loopback=False), [])
+        self.assertEqual(self.store.accepted_tokens({"agent_remote_token": self.STRONG}, is_loopback=False), [self.STRONG])
+        self.assertIn("short-token", self.store.accepted_tokens({"agent_remote_token": "short-token"}, is_loopback=True))
+        os.environ["KEYSIGHT_MCP_TOKEN"] = "short-env"
+        self.assertEqual(self.store.accepted_tokens({}, is_loopback=False), [])
+        self.assertEqual(self.store.accepted_tokens({}, is_loopback=True), ["short-env"])
+
+    def test_auth_backoff_grows_and_resets(self) -> None:
+        b = ks.AuthBackoff()
+        self.assertEqual(b.retry_after("192.0.2.1", now=100.0), 0.0)
+        self.assertEqual(b.failure("192.0.2.1", now=100.0), 0.5)
+        self.assertEqual(b.failure("192.0.2.1", now=101.0), 1.0)
+        self.assertEqual(b.failure("192.0.2.1", now=102.0), 2.0)
+        self.assertAlmostEqual(b.retry_after("192.0.2.1", now=103.0), 1.0)
+        self.assertEqual(b.retry_after("192.0.2.2", now=103.0), 0.0)
+        for i in range(30):
+            d = b.failure("192.0.2.1", now=200.0 + i)
+        self.assertEqual(d, ks.AuthBackoff.MAX_DELAY)
+        b.success("192.0.2.1")
+        self.assertEqual(b.retry_after("192.0.2.1", now=300.0), 0.0)
+
+    def test_cli_refuses_all_interfaces(self) -> None:
+        import subprocess
+        import sys
+        cfg = self.store.load_config()
+        cfg["agent_allow_remote"] = True
+        cfg["agent_remote_token"] = self.STRONG
+        self.store.save_config(cfg)
+        proc = subprocess.run([sys.executable, str(ks.Path(ks.__file__)), "--http", "--host", "0.0.0.0", "--port", "0"],
+                              capture_output=True, text=True, timeout=30, env=dict(os.environ))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("all interfaces", proc.stderr)
+
+
 class RoutingTests(HttpServerTestCase):
     def test_manifest_with_no_store(self) -> None:
         code, hdrs, _ = self.http("GET", "/.well-known/agent.json")

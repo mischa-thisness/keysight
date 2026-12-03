@@ -133,13 +133,13 @@
       "type": "boolean",
       "default": false,
       "readOnly": true,
-      "description": "Allow non-loopback callers (needs agent_remote_token)."
+      "description": "Let mcp/keysight_mcp.py --http bind one non-loopback interface (needs TLS and a token of 32+ characters). The desktop apps always listen on 127.0.0.1 only."
     },
     "agent_remote_token": {
       "type": "string",
       "default": "",
       "readOnly": true,
-      "description": "Bearer token for remote callers. Redacted in every API response."
+      "description": "Extra bearer token (for SSH-tunnelled or remote callers; at least 32 characters for remote callers). Redacted in every API response."
     },
     "agent_allow_hardware_flash": {
       "type": "boolean",

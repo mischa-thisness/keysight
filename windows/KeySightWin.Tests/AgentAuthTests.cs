@@ -119,6 +119,18 @@ public class SharedConfigTests
     }
 
     [Fact]
+    public void IsRemoteAllowed_NeedsOptInAndA32CharacterToken()
+    {
+        using var cfg = new TempConfigDir();
+        var c = new JsonObject { ["agent_allow_remote"] = true, ["agent_remote_token"] = "short-remote-token" };
+        Assert.False(KeySightSharedConfig.IsRemoteAllowed(c));
+        c["agent_remote_token"] = new string('r', KeySightSharedConfig.RemoteTokenMinLength);
+        Assert.True(KeySightSharedConfig.IsRemoteAllowed(c));
+        c["agent_allow_remote"] = "true";
+        Assert.False(KeySightSharedConfig.IsRemoteAllowed(c));
+    }
+
+    [Fact]
     public void SaveConfig_RoundTripsAndKeepsUnknownKeys()
     {
         using var cfg = new TempConfigDir();

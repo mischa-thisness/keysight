@@ -82,6 +82,15 @@ final class SharedConfigTests: IsolatedConfigTestCase {
         XCTAssertEqual(KeySightSharedConfig.resolvePort(cfg: cfg), KeySightSharedConfig.defaultPort)
     }
 
+    func testRemoteNeedsOptInAndA32CharacterToken() {
+        var cfg: [String: Any] = ["agent_allow_remote": true, "agent_remote_token": "short-remote-token"]
+        XCTAssertFalse(KeySightSharedConfig.isRemoteAllowed(cfg: cfg))
+        cfg["agent_remote_token"] = String(repeating: "r", count: KeySightSharedConfig.remoteTokenMinLength)
+        XCTAssertTrue(KeySightSharedConfig.isRemoteAllowed(cfg: cfg))
+        cfg["agent_allow_remote"] = "true"
+        XCTAssertFalse(KeySightSharedConfig.isRemoteAllowed(cfg: cfg))
+    }
+
     func testSaveRoundTripKeepsUnknownKeys() {
         var cfg = KeySightSharedConfig.loadConfig()
         cfg["theme"] = "midnight"

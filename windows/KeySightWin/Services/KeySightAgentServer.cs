@@ -288,10 +288,17 @@ public static class KeySightSharedConfig
         return StrictBool(cfg["agent_allow_hardware_flash"]) == true;
     }
 
+    /// <summary>Minimum length of a token that may authorize a non-loopback caller (agent_remote_token or KEYSIGHT_MCP_TOKEN).</summary>
+    public const int RemoteTokenMinLength = 32;
+
+    /// <summary>
+    /// True when config.json opts in to remote access with a strong enough token. KeySightWin itself always
+    /// listens on 127.0.0.1 only; this decides whether mcp/keysight_mcp.py --http may bind another interface.
+    /// </summary>
     public static bool IsRemoteAllowed(JsonObject? cfg = null)
     {
         cfg ??= LoadConfig();
-        try { return StrictBool(cfg["agent_allow_remote"]) == true && !string.IsNullOrEmpty(ResolveEffectiveToken(cfg)); }
+        try { return StrictBool(cfg["agent_allow_remote"]) == true && ResolveEffectiveToken(cfg).Length >= RemoteTokenMinLength; }
         catch { return false; }
     }
 
@@ -689,7 +696,12 @@ public sealed class KeySightAgentServer : IDisposable
         _cts = new CancellationTokenSource();
         var cfg = KeySightSharedConfig.LoadConfig();
         Port = KeySightSharedConfig.ResolvePort(cfg);
-        var bindAddr = KeySightSharedConfig.IsRemoteAllowed(cfg) ? IPAddress.Any : IPAddress.Loopback;
+        // Always loopback: the desktop app never listens on other interfaces, because its plain-HTTP
+        // bearer token would cross the network in clear text. Remote agents use an SSH tunnel to
+        // 127.0.0.1 (see SECURITY.md), or mcp/keysight_mcp.py --http with TLS.
+        var bindAddr = IPAddress.Loopback;
+        if (KeySightSharedConfig.StrictBool(cfg["agent_allow_remote"]) == true)
+            PersistenceStore.Log("[mcp] agent_allow_remote is set, but KeySightWin only listens on 127.0.0.1; use an SSH tunnel for remote agents (see SECURITY.md).");
 
         try
         {
@@ -717,7 +729,7 @@ public sealed class KeySightAgentServer : IDisposable
         if (!string.IsNullOrEmpty(KeySightSharedConfig.LoadOrCreateLocalToken()))
             KeySightSharedConfig.RestrictFileToCurrentUser(KeySightSharedConfig.LocalTokenPath);
 
-        PersistenceStore.Log($"[mcp] KeySightAgentServer listening on http://{(bindAddr.Equals(IPAddress.Any) ? "0.0.0.0" : "127.0.0.1")}:{Port}/mcp");
+        PersistenceStore.Log($"[mcp] KeySightAgentServer listening on http://127.0.0.1:{Port}/mcp");
         _ = Task.Run(() => AcceptLoopAsync(_cts.Token));
     }
 

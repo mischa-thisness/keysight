@@ -32,6 +32,7 @@ import platform
 import re
 import secrets
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -126,6 +127,71 @@ LOCAL_TOKEN_MIN_LENGTH = 32
 
 def is_well_formed_local_token(tok: str) -> bool:
     return len(tok) >= LOCAL_TOKEN_MIN_LENGTH and tok.isascii() and tok.isalnum()
+
+
+# Remote access (a non-loopback --host) needs a shared token of at least this many characters, for
+# example the output of: python3 -c "import secrets; print(secrets.token_hex(32))".
+REMOTE_TOKEN_MIN_LENGTH = 32
+WILDCARD_HOSTS = ("", "0.0.0.0", "::", "*", "[::]")
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def is_strong_remote_token(tok: str) -> bool:
+    return len(tok or "") >= REMOTE_TOKEN_MIN_LENGTH
+
+
+def remote_bind_problem(host: str, cfg: Dict[str, Any], token: str, tls: bool) -> Optional[str]:
+    """Why --http must not bind `host`, or None when it may. Loopback hosts are always allowed. Any other
+    host needs agent_allow_remote=true, a token of at least REMOTE_TOKEN_MIN_LENGTH characters, an explicit
+    interface address (never all interfaces) and TLS, so the token never crosses the network in clear text."""
+    h = (host or "").strip().lower()
+    if h in LOOPBACK_HOSTS:
+        return None
+    if h in WILDCARD_HOSTS:
+        return "binding all interfaces is not supported; give the address of one interface (for example a VPN address)"
+    if not config_flag(cfg, "agent_allow_remote"):
+        return "agent_allow_remote is not true in config.json"
+    if not is_strong_remote_token(token):
+        return f"KEYSIGHT_MCP_TOKEN or agent_remote_token must be set and at least {REMOTE_TOKEN_MIN_LENGTH} characters long"
+    if not tls:
+        return "a non-loopback bind needs TLS: pass --tls-cert and --tls-key"
+    return None
+
+
+class AuthBackoff:
+    """Exponential lockout for non-loopback callers that present a wrong token: after each failure the
+    address is refused (429) for 0.5 s, 1 s, 2 s, ... up to 5 minutes. A correct token clears it."""
+
+    MAX_DELAY = 300.0
+    MAX_ENTRIES = 4096
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._state: Dict[str, Tuple[int, float]] = {}
+
+    def retry_after(self, ip: str, now: Optional[float] = None) -> float:
+        """Seconds this address must still wait (0 when it may try again)."""
+        t = time.monotonic() if now is None else now
+        with self._lock:
+            entry = self._state.get(ip)
+            return max(0.0, entry[1] - t) if entry else 0.0
+
+    def failure(self, ip: str, now: Optional[float] = None) -> float:
+        t = time.monotonic() if now is None else now
+        with self._lock:
+            if len(self._state) >= self.MAX_ENTRIES:
+                for k in [k for k, (_, until) in self._state.items() if until + self.MAX_DELAY < t]:
+                    del self._state[k]
+                if len(self._state) >= self.MAX_ENTRIES:
+                    self._state.pop(next(iter(self._state)))
+            count = self._state.get(ip, (0, 0.0))[0] + 1
+            delay = min(0.5 * (2 ** min(count - 1, 20)), self.MAX_DELAY)
+            self._state[ip] = (count, t + delay)
+            return delay
+
+    def success(self, ip: str) -> None:
+        with self._lock:
+            self._state.pop(ip, None)
 
 
 # Config keys that guard the agent API itself (kill switch, port, remote access, tokens, hardware
@@ -654,14 +720,15 @@ class KeySightStore:
     def accepted_tokens(self, cfg: Optional[Dict[str, Any]], is_loopback: bool) -> List[str]:
         """Tokens the HTTP server accepts. KEYSIGHT_MCP_TOKEN (when set) is the only accepted token.
         Otherwise loopback callers may present the per-install token or agent_remote_token, and
-        non-loopback callers must present agent_remote_token."""
+        non-loopback callers must present agent_remote_token. A non-loopback caller is only ever
+        accepted with a token of at least REMOTE_TOKEN_MIN_LENGTH characters."""
         env_t = os.environ.get("KEYSIGHT_MCP_TOKEN", "").strip()
         if env_t:
-            return [env_t]
+            return [env_t] if is_loopback or is_strong_remote_token(env_t) else []
         c = cfg if cfg is not None else self.load_config()
         out: List[str] = []
         remote = str(c.get("agent_remote_token", "") or "").strip()
-        if remote:
+        if remote and (is_loopback or is_strong_remote_token(remote)):
             out.append(remote)
         if is_loopback:
             local = self.load_or_create_local_token()
@@ -1753,7 +1820,12 @@ class KeySightMcpEngine:
 # Streamable HTTP MCP + REST API v1 + OpenAPI 3.1 + SSE HTTP Server (--http)
 # ---------------------------------------------------------------------------
 
-def make_http_server(host: str, port: int, engine: KeySightMcpEngine) -> ThreadingHTTPServer:
+def make_http_server(host: str, port: int, engine: KeySightMcpEngine,
+                     tls_context: Optional["ssl.SSLContext"] = None) -> ThreadingHTTPServer:
+    """Builds the --http server. A non-loopback `host` must already have passed remote_bind_problem();
+    `tls_context` (required for non-loopback hosts) wraps every accepted connection in TLS."""
+    backoff = AuthBackoff()
+
     class KeySightHTTPHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -1790,11 +1862,20 @@ def make_http_server(host: str, port: int, engine: KeySightMcpEngine) -> Threadi
                 self._send_json(403, {"ok": False, "error": "host_header_forbidden"})
                 return False
 
-            # 3. Bearer token on every route (constant-time), loopback included
+            # 3. Bearer token on every route (constant-time), loopback included. A non-loopback address
+            #    that keeps presenting wrong tokens is locked out for exponentially longer periods.
+            if not is_loopback:
+                wait = backoff.retry_after(remote_ip)
+                if wait > 0:
+                    self._send_json(429, {"ok": False, "error": "too_many_failed_attempts"},
+                                    {"Retry-After": str(max(1, int(wait + 0.999)))})
+                    return False
             auth_hdr = (self.headers.get("Authorization") or "").strip()
             bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
             accepted = engine.store.accepted_tokens(engine.store.load_config(), is_loopback)
             if not token_matches(bearer, accepted):
+                if not is_loopback:
+                    backoff.failure(remote_ip)
                 if is_loopback:
                     self._send_json(403, {
                         "ok": False,
@@ -1804,6 +1885,8 @@ def make_http_server(host: str, port: int, engine: KeySightMcpEngine) -> Threadi
                 else:
                     self._send_json(403, {"ok": False, "error": "unauthorized_or_loopback_required"})
                 return False
+            if not is_loopback:
+                backoff.success(remote_ip)
 
             # 4. POST bodies must be declared as JSON
             if self.command == "POST" and not is_json_content_type(self.headers.get("Content-Type")):
@@ -1985,7 +2068,19 @@ def make_http_server(host: str, port: int, engine: KeySightMcpEngine) -> Threadi
         allow_reuse_address = True
         daemon_threads = True
 
+        def handle_error(self, request: Any, client_address: Any) -> None:
+            # Failed TLS handshakes, plain HTTP sent to the HTTPS port and dropped connections are routine.
+            if isinstance(sys.exc_info()[1], (ssl.SSLError, ConnectionError, socket.timeout, TimeoutError)):
+                return
+            super().handle_error(request, client_address)
+
+    if ":" in host:
+        ReusableThreadingHTTPServer.address_family = socket.AF_INET6
     srv = ReusableThreadingHTTPServer((host, port), KeySightHTTPHandler)
+    if tls_context is not None:
+        # The TLS handshake runs on the first read in the request's own thread, so a slow client
+        # cannot stall the accept loop.
+        srv.socket = tls_context.wrap_socket(srv.socket, server_side=True, do_handshake_on_connect=False)
     engine.port = srv.server_address[1]
     return srv
 
@@ -2173,8 +2268,13 @@ def run_self_test() -> int:
 def main() -> None:
     parser = argparse.ArgumentParser(description="KeySight Universal Zero-Dependency MCP Server (Stdio + Streamable HTTP)")
     parser.add_argument("--http", action="store_true", help="Run Streamable HTTP MCP + REST API v1 + OpenAPI 3.1 + SSE server")
-    parser.add_argument("--host", default="127.0.0.1", help="Bind host for --http mode (default: 127.0.0.1 loopback-only)")
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="Bind host for --http mode (default: 127.0.0.1 loopback-only). Any other address needs "
+                             "agent_allow_remote=true, a token of 32+ characters, --tls-cert and --tls-key, and must be "
+                             "one interface address (never 0.0.0.0 or ::)")
     parser.add_argument("--port", type=int, default=None, help=f"Listen port for --http mode (default: {DEFAULT_PORT} or KEYSIGHT_MCP_PORT)")
+    parser.add_argument("--tls-cert", default=None, help="PEM certificate chain for HTTPS (required for a non-loopback --host)")
+    parser.add_argument("--tls-key", default=None, help="PEM private key for --tls-cert")
     parser.add_argument("--print-config", choices=["http", "stdio", "claude", "cursor", "antigravity", "codex", "vscode"])
     parser.add_argument("--self-test", action="store_true", help="Run isolated self-test (zero mutation to user config)")
     args = parser.parse_args()
@@ -2188,12 +2288,32 @@ def main() -> None:
         store = KeySightStore()
         cfg = store.load_config()
         port = args.port or store.resolve_port(cfg)
-        if args.host not in ("127.0.0.1", "localhost", "::1") and not store.resolve_token(cfg):
-            print("ERROR: Refusing non-loopback bind without KEYSIGHT_MCP_TOKEN or agent_remote_token configured.", file=sys.stderr)
+        if bool(args.tls_cert) != bool(args.tls_key):
+            print("ERROR: --tls-cert and --tls-key must be given together.", file=sys.stderr)
             sys.exit(2)
+        problem = remote_bind_problem(args.host, cfg, store.resolve_token(cfg), tls=bool(args.tls_cert))
+        if problem:
+            print(f"ERROR: Refusing to bind {args.host}: {problem}. For remote use, prefer an SSH tunnel to "
+                  "127.0.0.1 (see SECURITY.md).", file=sys.stderr)
+            sys.exit(2)
+        tls_context: Optional[ssl.SSLContext] = None
+        if args.tls_cert:
+            tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls_context.minimum_version = ssl.TLSVersion.TLSv1_2
+            try:
+                tls_context.load_cert_chain(args.tls_cert, args.tls_key)
+            except (OSError, ssl.SSLError) as e:
+                print(f"ERROR: cannot load the TLS certificate or key: {e}", file=sys.stderr)
+                sys.exit(2)
         engine = KeySightMcpEngine(store, port=port, mode="standalone_http")
-        srv = make_http_server(args.host, port, engine)
-        print(f"KeySight MCP HTTP server listening on http://{args.host}:{engine.port}/mcp", flush=True)
+        try:
+            srv = make_http_server(args.host, port, engine, tls_context=tls_context)
+        except OSError as e:
+            print(f"ERROR: cannot listen on {args.host}:{port} ({e.strerror or e}). Another program may already use "
+                  "that port; KeySight does not fall back to a different one.", file=sys.stderr)
+            sys.exit(2)
+        scheme = "https" if tls_context is not None else "http"
+        print(f"KeySight MCP HTTP server listening on {scheme}://{args.host}:{engine.port}/mcp", flush=True)
         try:
             srv.serve_forever()
         except KeyboardInterrupt:
