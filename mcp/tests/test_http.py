@@ -100,7 +100,8 @@ class RemoteModeTests(IsolatedConfigTestCase):
 
     def test_wildcard_hosts_always_refused(self) -> None:
         cfg = {"agent_allow_remote": True}
-        for host in ("0.0.0.0", "::", "", "*"):
+        # Every spelling bind() treats as all interfaces, not just the canonical ones.
+        for host in ("0.0.0.0", "::", "", "*", "0", "0x0", "000.0.0.0", "0.0", "::0", "[::]", "0:0::0"):
             self.assertIn("all interfaces", ks.remote_bind_problem(host, cfg, self.STRONG, tls=True))
 
     def test_remote_host_needs_opt_in_strong_token_and_tls(self) -> None:

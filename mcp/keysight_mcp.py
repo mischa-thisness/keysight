@@ -26,6 +26,7 @@ import datetime
 import hashlib
 import hmac
 import http.client
+import ipaddress
 import json
 import math
 import os
@@ -160,6 +161,16 @@ WILDCARD_HOSTS = ("", "0.0.0.0", "::", "*", "[::]")
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 
+def is_unspecified_host(host: str) -> bool:
+    """True for any spelling of the all-interfaces address ("0", "0x0", "000.0.0.0", "::0", ...), which
+    bind() accepts as 0.0.0.0 or ::. Host names are not resolved here; main() checks the bound address too."""
+    try:
+        infos = socket.getaddrinfo((host or "").strip().strip("[]"), None, 0, 0, 0, socket.AI_NUMERICHOST)
+    except (OSError, UnicodeError, ValueError):
+        return False
+    return any(ipaddress.ip_address(str(i[4][0]).split("%")[0]).is_unspecified for i in infos)
+
+
 def is_strong_remote_token(tok: str) -> bool:
     return len(tok or "") >= REMOTE_TOKEN_MIN_LENGTH
 
@@ -171,7 +182,7 @@ def remote_bind_problem(host: str, cfg: Dict[str, Any], token: str, tls: bool) -
     h = (host or "").strip().lower()
     if h in LOOPBACK_HOSTS:
         return None
-    if h in WILDCARD_HOSTS:
+    if h in WILDCARD_HOSTS or is_unspecified_host(h):
         return "binding all interfaces is not supported; give the address of one interface (for example a VPN address)"
     if not config_flag(cfg, "agent_allow_remote"):
         return "agent_allow_remote is not true in config.json"
@@ -2569,6 +2580,13 @@ def main() -> None:
         except OSError as e:
             print(f"ERROR: cannot listen on {args.host}:{port} ({e.strerror or e}). Another program may already use "
                   "that port; KeySight does not fall back to a different one.", file=sys.stderr)
+            sys.exit(2)
+        bound = str(srv.server_address[0]).split("%")[0]
+        if args.host.strip().lower() not in LOOPBACK_HOSTS and ipaddress.ip_address(bound).is_unspecified:
+            # A host name that resolved to the all-interfaces address: refuse it like 0.0.0.0 itself.
+            srv.server_close()
+            print(f"ERROR: Refusing to bind {args.host}: it resolves to all interfaces ({bound}); give the address of "
+                  "one interface.", file=sys.stderr)
             sys.exit(2)
         scheme = "https" if tls_context is not None else "http"
         print(f"KeySight MCP HTTP server listening on {scheme}://{args.host}:{engine.port}/mcp", flush=True)
