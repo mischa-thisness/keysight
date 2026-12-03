@@ -3311,9 +3311,11 @@ public sealed class KeySightAgentServer : IDisposable
             // below serves the request only when it was certainly not executed there (5 s offline backoff).
             if (DateTime.UtcNow >= nextLiveProbeUtc)
             {
-                // The token goes only to a listener that first proves it already holds it, so a program
-                // squatting on the port never receives it (nor gets to answer with forged results).
-                var (outcome, status, text) = VerifyLiveServer(baseUrl, token, LiveConnectTimeout, LiveHandshakeTimeout)
+                // The token goes only to a loopback listener that first proves it already holds it, so a program
+                // squatting on the port never receives it (nor gets to answer with forged results). A remote URL is
+                // https://, where certificate validation authenticates the server.
+                var (outcome, status, text) = !string.IsNullOrEmpty(token)
+                        && (!loopbackUrl || VerifyLiveServer(baseUrl, token, LiveConnectTimeout, LiveHandshakeTimeout))
                     ? ForwardToLiveApp(baseUrl, token, line, LiveConnectTimeout, callTimeout)
                     : (LiveForwardOutcome.NotDelivered, 0, "");
                 if (outcome == LiveForwardOutcome.Answered)

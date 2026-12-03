@@ -1979,7 +1979,9 @@ def make_http_server(host: str, port: int, engine: KeySightMcpEngine,
                     self._send_json(400, {"ok": False, "error": "invalid_nonce", "hint": "Send ?nonce=<32-128 lowercase hex characters>."})
                 else:
                     port_here = self.server.server_address[1]
-                    tokens = engine.store.accepted_tokens(engine.store.load_config(), is_loopback)
+                    # Proofs only for loopback callers: a remote caller (authenticated by TLS instead) would get
+                    # an offline guessing oracle for agent_remote_token that sidesteps the failed-token backoff.
+                    tokens = engine.store.accepted_tokens(engine.store.load_config(), True) if is_loopback else []
                     self._send_json(200, {"ok": True, "server": "keysight", "version": SERVER_VERSION,
                                           "proofs": [handshake_proof(t, port_here, qp["nonce"]) for t in tokens]})
                 return False
@@ -2357,10 +2359,12 @@ def proxy_to_desktop_mcp(raw_line: str, timeout: Optional[float] = None, store: 
     if not live_url_allowed(base_url):
         return None  # a plain-http URL that is not loopback would carry the token in clear text
     # The per-install token is only ever sent to a loopback URL.
-    token = st.resolve_client_token(for_loopback=is_loopback_url(base_url))
-    # ...and only to a listener that first proves it already holds it, so a program squatting on the
-    # port never receives the token (nor gets to answer with forged tool results).
-    if not verify_live_server(base_url, token, connect_timeout=connect_timeout):
+    loopback = is_loopback_url(base_url)
+    token = st.resolve_client_token(for_loopback=loopback)
+    # ...and only to a loopback listener that first proves it already holds it, so a program squatting on the
+    # port never receives the token (nor gets to answer with forged tool results). A remote URL is https://,
+    # where certificate verification authenticates the server (remote listeners return no proofs).
+    if not token or (loopback and not verify_live_server(base_url, token, connect_timeout=connect_timeout)):
         return None
     headers = {"Content-Type": "application/json", "Accept": "application/json", "Authorization": f"Bearer {token}"}
     try:

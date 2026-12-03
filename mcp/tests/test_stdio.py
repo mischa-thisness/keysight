@@ -210,6 +210,13 @@ class PortSquatterTests(IsolatedConfigTestCase):
         self.assertIsNone(ks.normalize_live_answer(json.dumps({"jsonrpc": "2.0", "method": "notifications/x"}), 503, "{}"))
         self.assertIsNone(ks.normalize_live_answer(req, 200, ""))
 
+    def test_remote_https_url_without_a_token_is_never_contacted(self) -> None:
+        # Remote listeners return no handshake proofs (TLS authenticates them); without a token there is nothing to send.
+        os.environ["KEYSIGHT_MCP_URL"] = "https://192.0.2.10:18430"
+        t0 = time.monotonic()
+        self.assertIsNone(ks.proxy_to_desktop_mcp(json.dumps({"jsonrpc": "2.0", "id": 112, "method": "ping"}), store=self.store))
+        self.assertLess(time.monotonic() - t0, 0.3)
+
 
 class NoDesktopTests(IsolatedConfigTestCase):
     def test_connect_failure_falls_back_quickly(self) -> None:
