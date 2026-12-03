@@ -776,7 +776,10 @@ public final class KeySightAgentServer: @unchecked Sendable {
     private func serveSSE(fd: Int32) {
         let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-transform\r\nX-Content-Type-Options: nosniff\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n"
         guard sendAll(fd: fd, data: Data(hdr.utf8)) else { Darwin.close(fd); return }
-        let initStr = Self.encodeJSONString(buildStatusPayload(includeSources: true), pretty: false)
+        // The SSE status leaves out the active app, so a listener cannot follow which app the user is in.
+        var initStatus = buildStatusPayload(includeSources: true)
+        initStatus.removeValue(forKey: "active_app")
+        let initStr = Self.encodeJSONString(initStatus, pretty: false)
         let initEvt = "event: status\ndata: \(initStr.replacingOccurrences(of: "\n", with: " "))\n\n"
         guard sendAll(fd: fd, data: Data(initEvt.utf8)) else { Darwin.close(fd); return }
 
@@ -1038,14 +1041,12 @@ public final class KeySightAgentServer: @unchecked Sendable {
                 "active_app": [
                     "name": ctrl.activeAppName,
                     "bundle_id": ctrl.activeAppBundleID,
-                    "canonical_id": ctrl.canonicalActiveAppID,
-                    "pid": Int(ctrl.activeAppPID)
+                    "canonical_id": ctrl.canonicalActiveAppID
                 ],
                 "overlay": [
                     "hud_visible": ctrl.isHUDVisible,
                     "peek_mode": ctrl.isHUDPeekMode,
                     "scope": ctrl.hudScope.rawValue,
-                    "search_query": ctrl.searchQuery,
                     "selected_app_filter": ctrl.selectedAppFilterID ?? "",
                     "xray_active": ctrl.isXRayActive,
                     "pinned_strip_visible": ctrl.isPinnedStripVisible,
@@ -1066,8 +1067,6 @@ public final class KeySightAgentServer: @unchecked Sendable {
                     "pinned": ctrl.state.pinnedIDs.count,
                     "tracked_cards": ctrl.state.cards.count,
                     "due_cards": dueCards,
-                    "live_uses": ctrl.state.totalShortcutsUsedLive,
-                    "mouse_misses": ctrl.state.totalMouseMissesCaught,
                     "daily_streak_days": ctrl.state.dailyStreakDays
                 ],
                 "keychron": [
@@ -1347,7 +1346,8 @@ public final class KeySightAgentServer: @unchecked Sendable {
                 "hud_visible": ctrl.isHUDVisible,
                 "scope": ctrl.hudScope.rawValue,
                 "selected_app_filter": ctrl.selectedAppFilterID ?? "",
-                "search_query": ctrl.searchQuery,
+                // Echo only the query this call set: the HUD's own search box holds what the user typed.
+                "search_query": query ?? "",
                 "xray_active": ctrl.isXRayActive,
                 "pinned_strip_visible": ctrl.isPinnedStripVisible
             ])

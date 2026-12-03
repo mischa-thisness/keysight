@@ -277,6 +277,23 @@ public class AgentRoutingTests
     }
 
     [Fact]
+    public async Task StatusAndSse_CarryNoActivityData()
+    {
+        using var cfg = new TempConfigDir();
+        using var srv = new KeySightAgentServer(null, null, 18999);
+        var r = await Call(srv, "GET", "api/v1/status");
+        Assert.Equal(200, r.Status);
+        Assert.Null(r.Body!["trainer"]!["live_uses"]);
+        Assert.Null(r.Body!["trainer"]!["mouse_misses"]);
+        var sse = JsonNode.Parse(srv.BuildSseStatusJson())!.AsObject();
+        Assert.False(sse.ContainsKey("active_app"));
+        Assert.DoesNotContain("search_query", sse.ToJsonString());
+        var (ok, stats) = await srv.ExecuteToolAsync("keysight_trainer", new JsonObject { ["action"] = "stats" });
+        Assert.True(ok);
+        Assert.Contains("live_uses", System.Text.Json.JsonSerializer.Serialize(stats));
+    }
+
+    [Fact]
     public async Task ConfigTool_RejectsAgentKeys()
     {
         using var cfg = new TempConfigDir();

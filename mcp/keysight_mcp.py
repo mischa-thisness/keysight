@@ -969,7 +969,8 @@ class KeySightMcpEngine:
             "mode": self.mode,
             "running": True,
             "active_app": {"name": "Headless / Standalone", "process": ""},
-            "overlay": copy.deepcopy(self.store._overlay_state),
+            # The HUD search text is what the user typed: never part of the status.
+            "overlay": {k: v for k, v in copy.deepcopy(self.store._overlay_state).items() if k != "search_query"},
             "catalog": {
                 "total_shortcuts": len(all_sc),
                 "apps_count": len({s["app_id"] for s in all_sc} | {p["id"] for p in CURATED_PROFILES}),
@@ -983,8 +984,6 @@ class KeySightMcpEngine:
                 "pinned": len(tr.get("pinned_ids", [])),
                 "tracked_cards": len(cards),
                 "due_cards": due_cards,
-                "live_uses": int(tr.get("total_shortcuts_used_live", 0)),
-                "mouse_misses": int(tr.get("total_mouse_misses_caught", 0)),
                 "daily_streak_days": int(tr.get("daily_streak_days", 1)),
             },
             "keychron": {
@@ -1007,6 +1006,13 @@ class KeySightMcpEngine:
         }
         if include_sources:
             out["live_parsers"] = list(self.store._synced_sources)
+        return out
+
+    def sse_status_payload(self) -> Dict[str, Any]:
+        """The status sent over SSE: the default status without the active app, so a listener cannot
+        follow which app the user is in."""
+        out = self.status_payload(True)
+        out.pop("active_app", None)
         return out
 
     def execute_tool(self, name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
@@ -1282,6 +1288,8 @@ class KeySightMcpEngine:
                     "ok": True, "action": "stats", "deck_size": len(pool), "tracked_cards": len(cards),
                     "due_cards": due, "mastered_count": len(mastered), "pinned_count": len(pinned),
                     "total_correct": tc, "total_wrong": tw, "accuracy_pct": acc,
+                    "live_uses": int(st.get("total_shortcuts_used_live", 0)),
+                    "mouse_misses": int(st.get("total_mouse_misses_caught", 0)),
                     "daily_streak_days": int(st.get("daily_streak_days", 1)),
                 }
 
@@ -1858,7 +1866,7 @@ def make_http_server(host: str, port: int, engine: KeySightMcpEngine) -> Threadi
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Connection", "close" if once else "keep-alive")
                 self.end_headers()
-                init_frame = f"event: status\ndata: {json.dumps(engine.status_payload(True), separators=(',', ':'))}\n\n".encode("utf-8")
+                init_frame = f"event: status\ndata: {json.dumps(engine.sse_status_payload(), separators=(',', ':'))}\n\n".encode("utf-8")
                 try:
                     self.wfile.write(init_frame)
                     self.wfile.flush()

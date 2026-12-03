@@ -124,6 +124,23 @@ class RoutingTests(HttpServerTestCase):
         self.assertIn("text/event-stream", hdrs.get("content-type", ""))
         self.assertIn("event: status", txt)
 
+    def test_status_and_sse_carry_no_activity_data(self) -> None:
+        self.engine.execute_tool("keysight_overlay", {"action": "filter", "query": "typed-by-someone"})
+        _, _, status_txt = self.http("GET", "/api/v1/status")
+        status = json.loads(status_txt)
+        self.assertNotIn("search_query", status["overlay"])
+        self.assertNotIn("live_uses", status["trainer"])
+        self.assertNotIn("mouse_misses", status["trainer"])
+        self.assertNotIn("pid", status.get("active_app", {}))
+        self.assertNotIn("typed-by-someone", status_txt)
+        _, _, sse_txt = self.http("GET", "/api/v1/events?once=1")
+        frame = json.loads(sse_txt.split("data: ", 1)[1].split("\n", 1)[0])
+        self.assertNotIn("active_app", frame)
+        self.assertNotIn("typed-by-someone", sse_txt)
+        ok, stats = self.engine.execute_tool("keysight_trainer", {"action": "stats"})
+        self.assertTrue(ok)
+        self.assertIn("live_uses", stats)
+
     def test_unknown_route_404(self) -> None:
         self.assertEqual(self.http("GET", "/api/v1/nope")[0], 404)
 

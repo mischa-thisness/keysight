@@ -609,6 +609,7 @@ public sealed class KeySightAgentServer : IDisposable
     private readonly ConcurrentDictionary<long, (NetworkStream Stream, SemaphoreSlim WriteLock)> _sseClients = new();
     private long _sseSeq;
     private long _lastSseBroadcastTick;
+    private string? _lastSseStatusJson;
 
     /// <summary>How long the on-screen flash confirmation waits before it denies on its own.</summary>
     public static readonly TimeSpan FlashConfirmTimeout = TimeSpan.FromSeconds(30);
@@ -674,8 +675,12 @@ public sealed class KeySightAgentServer : IDisposable
         long now = Environment.TickCount64;
         if (now - Interlocked.Read(ref _lastSseBroadcastTick) < 250) return;
         Interlocked.Exchange(ref _lastSseBroadcastTick, now);
-        if (!_sseClients.IsEmpty)
-            BroadcastSseEvent("status", BuildSseStatusJson());
+        if (_sseClients.IsEmpty) return;
+        // Push only when the activity-free status actually changed, so app switches and shortcut
+        // presses are not streamed to listeners.
+        string json = BuildSseStatusJson();
+        if (string.Equals(json, Interlocked.Exchange(ref _lastSseStatusJson, json), StringComparison.Ordinal)) return;
+        BroadcastSseEvent("status", json);
     }
 
     public void Start()
@@ -1082,10 +1087,15 @@ public sealed class KeySightAgentServer : IDisposable
         }
     }
 
+    /// <summary>
+    /// The status sent over SSE: the default status without the active app, so a listener cannot follow
+    /// which app the user is in. Live usage counters and the HUD search text are never in the status.
+    /// </summary>
     public string BuildSseStatusJson()
     {
-        var snap = BuildStatusPayload(includeSources: true);
-        return JsonSerializer.Serialize(snap, CompactJson);
+        var node = JsonSerializer.SerializeToNode(BuildStatusPayload(includeSources: true), CompactJson)!.AsObject();
+        node.Remove("active_app");
+        return node.ToJsonString(CompactJson);
     }
 
     // -----------------------------------------------------------------------
@@ -1443,15 +1453,13 @@ public sealed class KeySightAgentServer : IDisposable
                     {
                         name = _ctrl.ActiveAppName,
                         process = _ctrl.ActiveAppProcess,
-                        canonical_id = _ctrl.CanonicalActiveAppId,
-                        pid = _ctrl.ActiveAppPid
+                        canonical_id = _ctrl.CanonicalActiveAppId
                     },
                     overlay = new
                     {
                         hud_visible = _ctrl.IsHudVisible,
                         peek_mode = _ctrl.IsHudPeekMode,
                         scope = _ctrl.HudScope.ToString(),
-                        search_query = _ctrl.SearchQuery,
                         selected_app_filter = _ctrl.SelectedAppFilterId,
                         xray_active = _ctrl.IsXRayActive,
                         pinned_strip_visible = _ctrl.IsPinnedStripVisible,
@@ -1475,8 +1483,6 @@ public sealed class KeySightAgentServer : IDisposable
                         pinned = _ctrl.State.PinnedIds.Count,
                         tracked_cards = _ctrl.State.Cards.Count,
                         due_cards = dueCount,
-                        live_uses = _ctrl.State.TotalShortcutsUsedLive,
-                        mouse_misses = _ctrl.State.TotalMouseMissesCaught,
                         daily_streak_days = _ctrl.State.DailyStreakDays
                     },
                     keychron = new
@@ -1894,7 +1900,8 @@ public sealed class KeySightAgentServer : IDisposable
                 hud_visible = _ctrl.IsHudVisible,
                 scope = _ctrl.HudScope.ToString(),
                 selected_app_filter = _ctrl.SelectedAppFilterId,
-                search_query = _ctrl.SearchQuery,
+                // Echo only the query this call set: the HUD's own search box holds what the user typed.
+                search_query = query ?? "",
                 xray_active = _ctrl.IsXRayActive,
                 pinned_strip_visible = _ctrl.IsPinnedStripVisible
             });
