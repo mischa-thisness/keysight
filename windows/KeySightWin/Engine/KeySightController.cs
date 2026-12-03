@@ -161,14 +161,27 @@ public sealed class KeySightController : IDisposable
         }
     }
 
+    private readonly HoldPeekOrdering _peekOrdering = new();
+
     private void WireEventEngine()
     {
-        EventEngine.HoldPeekStarted += trigger => _dispatcher.BeginInvoke(() => ShowPeekHud(trigger));
-        EventEngine.HoldPeekEnded += () => _dispatcher.BeginInvoke(() =>
+        // All three are raised on input threads and only BeginInvoke here; _peekOrdering (UI thread) puts them
+        // back in order when Start and End/Pin reach the dispatcher swapped.
+        EventEngine.HoldPeekStarted += (trigger, seq) => _dispatcher.BeginInvoke(() =>
         {
-            if (IsHudPeekMode) HideHud();
+            var action = _peekOrdering.OnStarted(seq);
+            if (action == HoldPeekAction.Ignore) return;
+            ShowPeekHud(trigger);
+            if (action == HoldPeekAction.ShowPinned) PinPeekHud();
         });
-        EventEngine.PinPeekRequested += () => _dispatcher.BeginInvoke(PinPeekHud);
+        EventEngine.HoldPeekEnded += seq => _dispatcher.BeginInvoke(() =>
+        {
+            if (_peekOrdering.OnEnded(seq) && IsHudPeekMode) HideHud();
+        });
+        EventEngine.PinPeekRequested += seq => _dispatcher.BeginInvoke(() =>
+        {
+            if (_peekOrdering.OnPinned(seq)) PinPeekHud();
+        });
         EventEngine.HeldModifiersChanged += mods => _dispatcher.BeginInvoke(() =>
         {
             HeldModifiers = mods;

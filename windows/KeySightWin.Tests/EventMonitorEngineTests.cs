@@ -37,6 +37,43 @@ public class EventMonitorEngineTests
     }
 
     [Fact]
+    public void HoldPeekOrdering_InOrderShowsThenHides()
+    {
+        var o = new HoldPeekOrdering();
+        Assert.Equal(HoldPeekAction.Show, o.OnStarted(1));
+        Assert.True(o.OnEnded(1));
+    }
+
+    [Fact]
+    public void HoldPeekOrdering_EndBeforeStartDropsTheStaleStart()
+    {
+        var o = new HoldPeekOrdering();
+        Assert.False(o.OnEnded(1));
+        Assert.Equal(HoldPeekAction.Ignore, o.OnStarted(1));
+        // The next hold works normally.
+        Assert.Equal(HoldPeekAction.Show, o.OnStarted(2));
+        Assert.True(o.OnEnded(2));
+    }
+
+    [Fact]
+    public void HoldPeekOrdering_PinBeforeStartOpensPinned()
+    {
+        var o = new HoldPeekOrdering();
+        Assert.False(o.OnPinned(1));
+        Assert.Equal(HoldPeekAction.ShowPinned, o.OnStarted(1));
+    }
+
+    [Fact]
+    public void HoldPeekOrdering_LateEndOfAnOlderPeekLeavesTheNewOneOpen()
+    {
+        var o = new HoldPeekOrdering();
+        Assert.Equal(HoldPeekAction.Show, o.OnStarted(1));
+        Assert.Equal(HoldPeekAction.Show, o.OnStarted(2));
+        Assert.False(o.OnEnded(1));
+        Assert.True(o.OnPinned(2));
+    }
+
+    [Fact]
     public void IsRunning_IsFalseUntilHooksAreInstalled()
     {
         Assert.False(new EventMonitorEngine().IsRunning);

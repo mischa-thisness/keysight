@@ -10,6 +10,48 @@ public enum HoldPeekTrigger
     LeftAlt
 }
 
+public enum HoldPeekAction
+{
+    Ignore,
+    Show,
+    ShowPinned
+}
+
+/// <summary>
+/// UI-thread bookkeeping for hold-peek events. Start comes from the timer thread and End/Pin from the hook
+/// thread, so their dispatcher callbacks can arrive swapped; the sequence numbers let the UI drop a Start whose
+/// End already ran (instead of opening a peek HUD that nothing will close) and apply a Pin that beat its Start.
+/// </summary>
+public sealed class HoldPeekOrdering
+{
+    private int _shown;
+    private int _ended;
+    private int _pinned;
+
+    public HoldPeekAction OnStarted(int seq)
+    {
+        if (seq <= _ended) return HoldPeekAction.Ignore;
+        if (seq < _shown) return HoldPeekAction.Ignore;
+        _shown = seq;
+        return seq <= _pinned ? HoldPeekAction.ShowPinned : HoldPeekAction.Show;
+    }
+
+    /// True when the peek on screen should close (the End is for it, or for a later peek).
+    public bool OnEnded(int seq)
+    {
+        if (seq > _ended) _ended = seq;
+        return _shown != 0 && seq >= _shown;
+    }
+
+    /// True when the peek on screen is the one being pinned. A Pin that arrives before its Start is
+    /// remembered, and OnStarted then answers ShowPinned.
+    public bool OnPinned(int seq)
+    {
+        if (seq > _pinned) _pinned = seq;
+        return _shown != 0 && seq == _shown;
+    }
+}
+
 /// <summary>
 /// Zero-lag, zero-stuck-modifier Windows 11 input monitor:
 /// Dedicated STA thread running WH_KEYBOARD_LL + WH_MOUSE_LL with:
@@ -81,9 +123,11 @@ public sealed class EventMonitorEngine : IDisposable
     }
 
     // Events (invoked on threadpool/dispatcher by controller)
-    public event Action<HoldPeekTrigger>? HoldPeekStarted;
-    public event Action? HoldPeekEnded;
-    public event Action? PinPeekRequested;
+    // Hold-peek events carry the peek's sequence number and are raised straight from the hook/timer thread, so a
+    // subscriber that only BeginInvokes keeps their order checkable: see HoldPeekOrdering.
+    public event Action<HoldPeekTrigger, int>? HoldPeekStarted;
+    public event Action<int>? HoldPeekEnded;
+    public event Action<int>? PinPeekRequested;
     public event Action<KeyModifiers>? HeldModifiersChanged;
     public event Action<KeyModifiers, int>? LiveKeyChordPressed;
     public event Action<int, int>? MouseClickedPoint;
@@ -97,6 +141,8 @@ public sealed class EventMonitorEngine : IDisposable
     private readonly System.Threading.Timer _holdTimer;
     private readonly System.Threading.Timer _ribbonTimer;
     private int _holdState; // 0=idle, 1=pendingCtrl, 2=activeCtrl, 3=pendingAlt, 4=activeAlt, 5=chordIgnored
+    private int _peekSeq;       // last sequence number handed out
+    private int _activePeekSeq; // sequence number of the peek that is (or was last) active
     private volatile bool _holdTimerArmed;
     private volatile bool _ribbonTimerArmed;
     private volatile int _pendingRibbonMods;
@@ -332,7 +378,7 @@ public sealed class EventMonitorEngine : IDisposable
                         DisarmHoldTimer();
                         if (hs == 4) _suppressNextLeftAltMenu = true;
                         Volatile.Write(ref _holdState, 0);
-                        ThreadPool.QueueUserWorkItem(_ => PinPeekRequested?.Invoke());
+                        PinPeekRequested?.Invoke(Volatile.Read(ref _activePeekSeq));
                         return (IntPtr)1;
                     }
                     CancelHoldPeek(markChordIgnored: true);
@@ -508,8 +554,9 @@ public sealed class EventMonitorEngine : IDisposable
             // Hardware truth guard: confirm Left Ctrl is STILL physically held and no other modifier is down!
             if (IsPhysDown(KeyCodeMap.VkLControl) && ReadHardwareModifiers() == KeyModifiers.Control && !IsPhysDown(KeyCodeMap.VkRControl))
             {
+                int seq = NextPeekSeq();
                 if (Interlocked.CompareExchange(ref _holdState, 2, 1) == 1)
-                    HoldPeekStarted?.Invoke(HoldPeekTrigger.LeftControl);
+                    HoldPeekStarted?.Invoke(HoldPeekTrigger.LeftControl, seq);
             }
             else Interlocked.CompareExchange(ref _holdState, 0, 1);
         }
@@ -517,10 +564,11 @@ public sealed class EventMonitorEngine : IDisposable
         {
             if (IsPhysDown(KeyCodeMap.VkLMenu) && ReadHardwareModifiers() == KeyModifiers.Alt && !IsPhysDown(KeyCodeMap.VkRMenu))
             {
+                int seq = NextPeekSeq();
                 if (Interlocked.CompareExchange(ref _holdState, 4, 3) == 3)
                 {
                     _suppressNextLeftAltMenu = true;
-                    HoldPeekStarted?.Invoke(HoldPeekTrigger.LeftAlt);
+                    HoldPeekStarted?.Invoke(HoldPeekTrigger.LeftAlt, seq);
                 }
             }
             else Interlocked.CompareExchange(ref _holdState, 0, 3);
@@ -541,7 +589,7 @@ public sealed class EventMonitorEngine : IDisposable
         if (prev == activeCode)
         {
             DisarmHoldTimer();
-            ThreadPool.QueueUserWorkItem(_ => HoldPeekEnded?.Invoke());
+            HoldPeekEnded?.Invoke(Volatile.Read(ref _activePeekSeq));
             return;
         }
         Interlocked.CompareExchange(ref _holdState, 0, 5);
@@ -552,7 +600,16 @@ public sealed class EventMonitorEngine : IDisposable
         DisarmHoldTimer();
         int prev = Interlocked.Exchange(ref _holdState, markChordIgnored ? 5 : 0);
         if (prev is 2 or 4)
-            ThreadPool.QueueUserWorkItem(_ => HoldPeekEnded?.Invoke());
+            HoldPeekEnded?.Invoke(Volatile.Read(ref _activePeekSeq));
+    }
+
+    /// Hands out the sequence number for a peek about to become active. Written before the state CAS that
+    /// activates it, so whoever later ends or pins that peek reads the same number.
+    private int NextPeekSeq()
+    {
+        int seq = Interlocked.Increment(ref _peekSeq);
+        Volatile.Write(ref _activePeekSeq, seq);
+        return seq;
     }
 
     private void DisarmHoldTimer()
