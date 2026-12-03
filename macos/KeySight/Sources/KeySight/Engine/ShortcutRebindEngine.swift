@@ -115,7 +115,8 @@ public final class ShortcutRebindEngine: Sendable {
             return .hexSettingsJSON(jsonKey: key)
         }
 
-        // 5. Ghostty live config bindings
+        // 5. Ghostty live config bindings. The ID holds the action with ':' turned into '_' (see LiveConfigParser);
+        // the writer recovers the exact action text from the config line it belongs to.
         if item.appID == "com.mitchellh.ghostty", item.id.hasPrefix("gh.live.") {
             let action = String(item.id.dropFirst("gh.live.".count))
             return .ghosttyConfig(action: action)
@@ -539,29 +540,67 @@ public final class ShortcutRebindEngine: Sendable {
         if chord.modifiers.contains(.option)  { parts.append("alt") }
         if chord.modifiers.contains(.shift)   { parts.append("shift") }
         parts.append(chord.key.lowercased())
-        let newLine = "keybind = \(parts.joined(separator: "+"))=\(action)"
+        let trigger = parts.joined(separator: "+")
 
-        let existing = (try? String(contentsOf: path, encoding: .utf8)) ?? ""
-        var lines = existing.components(separatedBy: "\n")
-        var replaced = false
-        for i in 0..<lines.count {
-            let t = lines[i].trimmingCharacters(in: .whitespaces)
-            if t.hasPrefix("keybind") && t.hasSuffix("=\(action)") {
-                lines[i] = newLine
-                replaced = true
-                break
-            }
+        guard let existing = try? String(contentsOf: path, encoding: .utf8) else {
+            return .failure(RebindError.fileMissing(path.path))
         }
-        if !replaced { lines.append(newLine) }
-        let updated = lines.joined(separator: "\n")
+        guard let rewritten = Self.rewrittenGhosttyConfig(existing: existing, actionID: action, trigger: trigger) else {
+            return .failure(RebindError.validationFailed("The Ghostty keybind for \(action) is no longer in ~/.config/ghostty/config, so nothing was changed. Reload KeySight and try again."))
+        }
+        let (updated, newLine) = rewritten
         do {
-            try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if !existing.isEmpty { try? existing.write(to: path.appendingPathExtension("keysight.bak"), atomically: true, encoding: .utf8) }
+            try Self.backupConfigFile(path)
             try updated.write(to: path, atomically: true, encoding: .utf8)
             return .success("Updated \(newLine) in ~/.config/ghostty/config (press ⌘⇧, in Ghostty to reload).")
         } catch {
             return .failure(error)
         }
+    }
+
+    /// `keybind = <trigger>=<action>` split into its trigger and action, or nil for any other line.
+    static func ghosttyKeybindParts(_ line: String) -> (trigger: String, action: String)? {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.hasPrefix("#"), let eq = trimmed.firstIndex(of: "="),
+              trimmed[..<eq].trimmingCharacters(in: .whitespaces) == "keybind" else { return nil }
+        let rhs = trimmed[trimmed.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+        guard let rhsEq = rhs.firstIndex(of: "=") else { return nil }
+        let trigger = String(rhs[..<rhsEq]).trimmingCharacters(in: .whitespaces)
+        let action = String(rhs[rhs.index(after: rhsEq)...]).trimmingCharacters(in: .whitespaces)
+        guard !trigger.isEmpty, !action.isEmpty else { return nil }
+        return (trigger, action)
+    }
+
+    /// Ghostty trigger prefixes (`global:`, `all:`, `unconsumed:`, `performable:`) at the start of `trigger`.
+    static func ghosttyTriggerPrefixes(_ trigger: String) -> String {
+        let known = ["global:", "all:", "unconsumed:", "performable:"]
+        var rest = Substring(trigger)
+        var prefixes = ""
+        while let p = known.first(where: { rest.lowercased().hasPrefix($0) }) {
+            prefixes += rest.prefix(p.count)
+            rest = rest.dropFirst(p.count)
+        }
+        return prefixes
+    }
+
+    /// The config with the keybind line for `actionID` given the new `trigger`, plus the new line; nil when no
+    /// line binds that action. `actionID` is either the exact action (`new_split:right`) or the ID form the live
+    /// parser builds from it (`new_split_right`); the action text written back is always the one from the file,
+    /// as are the line's indentation and trigger prefixes.
+    static func rewrittenGhosttyConfig(existing: String, actionID: String, trigger: String) -> (String, String)? {
+        var lines = existing.components(separatedBy: "\n")
+        func find(_ matches: (String) -> Bool) -> Int? {
+            lines.indices.first { i in
+                guard let p = ghosttyKeybindParts(lines[i]) else { return false }
+                return matches(p.action)
+            }
+        }
+        guard let idx = find({ $0 == actionID }) ?? find({ $0.replacingOccurrences(of: ":", with: "_") == actionID }),
+              let old = ghosttyKeybindParts(lines[idx]) else { return nil }
+        let indent = String(lines[idx].prefix { $0 == " " || $0 == "\t" })
+        let newLine = "keybind = \(ghosttyTriggerPrefixes(old.trigger))\(trigger)=\(old.action)"
+        lines[idx] = indent + newLine + (lines[idx].hasSuffix("\r") ? "\r" : "")
+        return (lines.joined(separator: "\n"), newLine)
     }
 
     // MARK: - Backend 6: Antigravity / VS Code keybindings.json (macOS parity!)

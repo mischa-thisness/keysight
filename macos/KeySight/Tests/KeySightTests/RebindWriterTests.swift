@@ -129,6 +129,43 @@ final class RebindWriterTests: XCTestCase {
         XCTAssertEqual(home.read(cliRel), "{ nope")
     }
 
+    // MARK: Ghostty config
+
+    private let ghosttyRel = ".config/ghostty/config"
+
+    private func ghosttyItem(_ actionRaw: String) -> ShortcutItem {
+        ShortcutItem(id: "gh.live.\(actionRaw.replacingOccurrences(of: ":", with: "_"))", appID: "com.mitchellh.ghostty",
+                     appName: "Ghostty", category: "Live Ghostty Config", title: actionRaw, description: "", tokens: ["⌘", "D"])
+    }
+
+    func testGhosttyParameterizedActionKeepsItsColon() {
+        home.write(ghosttyRel, "font-size = 13\nkeybind = super+d=new_split:right\nkeybind = super+t=new_tab\n")
+        XCTAssertTrue(isSuccess(engine.applyRealRebind(item: ghosttyItem("new_split:right"), newTokens: ["⌘", "⇧", "D"])))
+        XCTAssertEqual(home.read(ghosttyRel), "font-size = 13\nkeybind = super+shift+d=new_split:right\nkeybind = super+t=new_tab\n")
+        XCTAssertEqual(backups(ghosttyRel).count, 1)
+    }
+
+    func testGhosttyKeepsTriggerPrefixesAndIndentation() {
+        home.write(ghosttyRel, "  keybind = global:super+grave=toggle_quick_terminal\n")
+        XCTAssertTrue(isSuccess(engine.applyRealRebind(item: ghosttyItem("toggle_quick_terminal"), newTokens: ["⌘", "⌥", "T"])))
+        XCTAssertEqual(home.read(ghosttyRel), "  keybind = global:super+alt+t=toggle_quick_terminal\n")
+    }
+
+    func testGhosttyMissingBindingChangesNothing() {
+        home.write(ghosttyRel, "keybind = super+t=new_tab\n")
+        XCTAssertFalse(isSuccess(engine.applyRealRebind(item: ghosttyItem("goto_tab:3"), newTokens: ["⌘", "3"])))
+        XCTAssertEqual(home.read(ghosttyRel), "keybind = super+t=new_tab\n")
+        XCTAssertTrue(backups(ghosttyRel).isEmpty)
+    }
+
+    func testGhosttyKeybindParts() {
+        typealias E = ShortcutRebindEngine
+        XCTAssertEqual(E.ghosttyKeybindParts("keybind = ctrl+a=text:a=b")?.action, "text:a=b")
+        XCTAssertNil(E.ghosttyKeybindParts("# keybind = ctrl+a=new_tab"))
+        XCTAssertNil(E.ghosttyKeybindParts("keybinding-mode = x=y"))
+        XCTAssertEqual(E.ghosttyTriggerPrefixes("global:unconsumed:super+a"), "global:unconsumed:")
+    }
+
     // MARK: Backups and overlay-only items
 
     func testBackupRotationKeepsNewestFive() throws {
