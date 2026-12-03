@@ -434,5 +434,41 @@ class FilePermissionTests(IsolatedConfigTestCase):
         self.assertEqual(stat.S_IMODE(os.stat(out["export_path"]).st_mode), 0o600)
 
 
+@unittest.skipUnless(os.name == "nt", "Windows named pipes")
+class NamedPipeClientTests(unittest.TestCase):
+    """windows_pipe_request talks to a pipe owned by the current user and returns None when nothing serves it."""
+
+    def test_round_trip_with_a_pipe_owned_by_the_current_user(self) -> None:
+        import _winapi
+        import threading
+        import uuid
+
+        name = r"\\.\pipe\KeySightWin_IPC_test_" + uuid.uuid4().hex
+        server = _winapi.CreateNamedPipe(
+            name, _winapi.PIPE_ACCESS_DUPLEX,
+            _winapi.PIPE_WAIT,  # byte-type, byte-read-mode pipe (both flags are 0)
+            1, 65536, 65536, 0, _winapi.NULL)
+        received = []
+
+        def serve() -> None:
+            try:
+                _winapi.ConnectNamedPipe(server, False)
+                data, _ = _winapi.ReadFile(server, 2048)
+                received.append(data)
+                _winapi.WriteFile(server, b'{"ok":true}\n')
+            finally:
+                _winapi.CloseHandle(server)
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        reply = ks.windows_pipe_request(name, "status")
+        t.join(5)
+        self.assertEqual(received, [b"status\n"])
+        self.assertEqual(reply, b'{"ok":true}\n')
+
+    def test_missing_pipe_returns_none(self) -> None:
+        self.assertIsNone(ks.windows_pipe_request(r"\\.\pipe\KeySightWin_IPC_test_absent", "status", timeout_ms=50))
+
+
 if __name__ == "__main__":
     unittest.main()

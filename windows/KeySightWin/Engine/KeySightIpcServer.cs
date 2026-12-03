@@ -8,9 +8,12 @@ using System.Text;
 namespace KeySightWin.Engine;
 
 /// <summary>
-/// Named Pipe IPC server (\\.\pipe\KeySightWin_IPC_v1) with ACL permitting non-elevated CLI
-/// (`keysight toggle|show|hide|search|train|quiz|tours|xray|strip|keychron|settings|refresh|audit|status`)
-/// to command elevated KeySightWin cleanly.
+/// Named Pipe IPC server (\\.\pipe\KeySightWin_IPC_v1) that lets the CLI
+/// (`keysight toggle|show|hide|search|train|quiz|tours|xray|strip|keychron|settings|refresh|audit|status`),
+/// elevated or not, command KeySightWin. Only the signed-in user's own SID may connect (network logons are
+/// denied), the pipe is owned by that SID so clients can verify the server, the first instance is created with
+/// FILE_FLAG_FIRST_PIPE_INSTANCE so a pre-created (squatted) pipe is detected, and the next instance is always
+/// listening before the current one is disposed, so the name is never left unowned.
 /// </summary>
 public sealed class KeySightIpcServer : IDisposable
 {
@@ -18,72 +21,120 @@ public sealed class KeySightIpcServer : IDisposable
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private readonly Func<string, Task<string>> _handler;
+    private readonly string _pipeName;
     private readonly CancellationTokenSource _cts = new();
     private readonly Task _loopTask;
 
-    public KeySightIpcServer(Func<string, Task<string>> handler)
+    public KeySightIpcServer(Func<string, Task<string>> handler) : this(handler, PipeName) { }
+
+    /// <summary>Tests pass a unique pipe name so they never touch a running KeySightWin.</summary>
+    internal KeySightIpcServer(Func<string, Task<string>> handler, string pipeName)
     {
         _handler = handler;
+        _pipeName = pipeName;
         _loopTask = Task.Run(ListenLoopAsync);
     }
 
-    private static NamedPipeServerStream CreateSecuredPipe()
+    /// <summary>
+    /// Pipe security: the current user's SID only (FullControl so this process can add instances, elevated or
+    /// not), an explicit deny for NETWORK logons, and that SID as owner so clients can check who serves the pipe.
+    /// </summary>
+    internal static PipeSecurity BuildPipeSecurity()
     {
+        SecurityIdentifier user = WindowsIdentity.GetCurrent().User
+            ?? throw new InvalidOperationException("No user SID for the current process.");
         var ps = new PipeSecurity();
+        ps.SetOwner(user);
         ps.AddAccessRule(new PipeAccessRule(
-            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+            new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
             PipeAccessRights.FullControl,
-            AccessControlType.Allow));
-        ps.AddAccessRule(new PipeAccessRule(
-            new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
-            PipeAccessRights.ReadWrite | PipeAccessRights.Synchronize,
-            AccessControlType.Allow));
+            AccessControlType.Deny));
+        ps.AddAccessRule(new PipeAccessRule(user, PipeAccessRights.FullControl, AccessControlType.Allow));
+        return ps;
+    }
 
+    private NamedPipeServerStream CreateSecuredPipe(bool firstInstance)
+    {
+        var options = PipeOptions.Asynchronous;
+        if (firstInstance) options |= PipeOptions.FirstPipeInstance;
         return NamedPipeServerStreamAcl.Create(
-            PipeName,
+            _pipeName,
             PipeDirection.InOut,
             4,
             PipeTransmissionMode.Byte,
-            PipeOptions.Asynchronous,
+            options,
             0,
             0,
-            ps);
+            BuildPipeSecurity());
     }
 
     private async Task ListenLoopAsync()
     {
         var reqBuf = new byte[2048];
-        while (!_cts.IsCancellationRequested)
+        NamedPipeServerStream? listening = null;
+        try
         {
-            try
+            while (!_cts.IsCancellationRequested)
             {
-                await using var pipe = CreateSecuredPipe();
-                await pipe.WaitForConnectionAsync(_cts.Token);
-
-                using var readCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
-                readCts.CancelAfter(3000);
-
-                int n = await pipe.ReadAsync(reqBuf, 0, reqBuf.Length, readCts.Token);
-                if (n > 0)
+                if (listening == null)
                 {
-                    string cmd = Utf8NoBom.GetString(reqBuf, 0, n).Trim();
-                    if (!string.IsNullOrEmpty(cmd))
+                    try
                     {
-                        string reply = await _handler(cmd);
-                        byte[] outBytes = Utf8NoBom.GetBytes(reply + "\n");
-                        await pipe.WriteAsync(outBytes, 0, outBytes.Length, _cts.Token);
+                        // No instance of ours is alive, so this must be the first instance of the name. If another
+                        // process already created it, refuse to join and retry later instead of serving behind it.
+                        listening = CreateSecuredPipe(firstInstance: true);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        PersistenceStore.Log($"[ipc] pipe name is already in use by another process; not serving ({ex.Message})");
+                        try { await Task.Delay(5000, _cts.Token); } catch (OperationCanceledException) { break; }
+                        continue;
                     }
                 }
+
+                NamedPipeServerStream? pipe = null;
+                try
+                {
+                    await listening.WaitForConnectionAsync(_cts.Token);
+                    pipe = listening;
+                    listening = null;
+                    // Put the next instance up before serving (and disposing) this one, so the name never lapses.
+                    try { listening = CreateSecuredPipe(firstInstance: false); }
+                    catch (Exception ex) { PersistenceStore.Log($"[ipc] could not create the next instance: {ex.Message}"); }
+
+                    using var readCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                    readCts.CancelAfter(3000);
+
+                    int n = await pipe.ReadAsync(reqBuf, 0, reqBuf.Length, readCts.Token);
+                    if (n > 0)
+                    {
+                        string cmd = Utf8NoBom.GetString(reqBuf, 0, n).Trim();
+                        if (!string.IsNullOrEmpty(cmd))
+                        {
+                            string reply = await _handler(cmd);
+                            byte[] outBytes = Utf8NoBom.GetBytes(reply + "\n");
+                            await pipe.WriteAsync(outBytes, 0, outBytes.Length, _cts.Token);
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    if (_cts.IsCancellationRequested) break;
+                }
+                catch (Exception ex)
+                {
+                    PersistenceStore.Log($"[ipc] error: {ex.Message}");
+                    try { await Task.Delay(120, _cts.Token); } catch (OperationCanceledException) { break; }
+                }
+                finally
+                {
+                    if (pipe != null) await pipe.DisposeAsync();
+                }
             }
-            catch (OperationCanceledException)
-            {
-                if (_cts.IsCancellationRequested) break;
-            }
-            catch (Exception ex)
-            {
-                PersistenceStore.Log($"[ipc] error: {ex.Message}");
-                await Task.Delay(120);
-            }
+        }
+        finally
+        {
+            if (listening != null) await listening.DisposeAsync();
         }
     }
 
@@ -142,17 +193,7 @@ public sealed class KeySightIpcServer : IDisposable
 
         try
         {
-            using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
-            client.Connect(1500);
-            byte[] req = Utf8NoBom.GetBytes(cmd + "\n");
-            client.Write(req, 0, req.Length);
-
-            using var ms = new MemoryStream();
-            var buf = new byte[4096];
-            int n;
-            while ((n = client.Read(buf, 0, buf.Length)) > 0)
-                ms.Write(buf, 0, n);
-            Console.Write(Utf8NoBom.GetString(ms.ToArray()));
+            Console.Write(SendCommand(PipeName, cmd, 1500));
             return 0;
         }
         catch (Exception ex)
@@ -168,12 +209,33 @@ public sealed class KeySightIpcServer : IDisposable
         }
     }
 
+    /// <summary>
+    /// Sends one command and returns the reply. The client only talks to a pipe owned by the current user
+    /// (PipeOptions.CurrentUserOnly checks the owner SID the server sets) and lets the server identify, but
+    /// never impersonate, it.
+    /// </summary>
+    internal static string SendCommand(string pipeName, string cmd, int timeoutMs)
+    {
+        using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut,
+            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly, TokenImpersonationLevel.Identification);
+        client.Connect(timeoutMs);
+        byte[] req = Utf8NoBom.GetBytes(cmd + "\n");
+        client.Write(req, 0, req.Length);
+
+        using var ms = new MemoryStream();
+        var buf = new byte[4096];
+        int n;
+        while ((n = client.Read(buf, 0, buf.Length)) > 0)
+            ms.Write(buf, 0, n);
+        return Utf8NoBom.GetString(ms.ToArray());
+    }
+
     public void Dispose()
     {
         _cts.Cancel();
         try
         {
-            using var wake = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut);
+            using var wake = new NamedPipeClientStream(".", _pipeName, PipeDirection.InOut);
             wake.Connect(100);
         }
         catch { }

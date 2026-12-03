@@ -31,8 +31,22 @@ $cmd = ($ArgsList -join " ").TrimStart('-')
 $utf8 = [System.Text.UTF8Encoding]::new($false)
 
 try {
-    $client = [System.IO.Pipes.NamedPipeClientStream]::new(".", "KeySightWin_IPC_v1", [System.IO.Pipes.PipeDirection]::InOut)
+    # Identification only: the server may identify this client but never impersonate it.
+    $client = [System.IO.Pipes.NamedPipeClientStream]::new(".", "KeySightWin_IPC_v1", [System.IO.Pipes.PipeDirection]::InOut,
+        [System.IO.Pipes.PipeOptions]::None, [System.Security.Principal.TokenImpersonationLevel]::Identification)
     $client.Connect(1500)
+
+    # Talk only to a pipe owned by the current user (KeySightWin sets itself as owner), never to a pipe that
+    # another account created under the same name. Works on Windows PowerShell 5.1 and PowerShell 7.
+    if ($client.PSObject.Methods['GetAccessControl']) { $pipeSec = $client.GetAccessControl() }
+    else { $pipeSec = [System.IO.Pipes.PipesAclExtensions]::GetAccessControl($client) }
+    $owner = $pipeSec.GetOwner([System.Security.Principal.SecurityIdentifier])
+    $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    if (-not $owner -or -not $owner.Equals($me)) {
+        $client.Dispose()
+        throw "the KeySightWin_IPC_v1 pipe is not owned by the current user"
+    }
+
     $req = $utf8.GetBytes($cmd + "`n")
     $client.Write($req, 0, $req.Length)
     $client.Flush()

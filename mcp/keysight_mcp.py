@@ -240,6 +240,94 @@ def is_agent_writable_config_key(key: str) -> bool:
     return k in AGENT_WRITABLE_CONFIG_KEYS and not k.startswith(AGENT_GUARDED_CONFIG_PREFIX)
 
 
+WINDOWS_IPC_PIPE_NAME = r"\\.\pipe\KeySightWin_IPC_v1"
+
+
+def windows_pipe_request(pipe_path: str, cmd: str, timeout_ms: int = 1500, max_reply: int = 1 << 20) -> Optional[bytes]:
+    """Send one command over a KeySightWin named pipe and return the raw reply (Windows only, None on failure).
+
+    The pipe is opened with SECURITY_IDENTIFICATION, so the server can identify this process but never
+    impersonate it, and it is used only if it is owned by the current user (KeySightWin sets itself as owner).
+    A pipe that another account created under the same name is never trusted.
+    """
+    if platform.system() != "Windows":
+        return None
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    k32.WaitNamedPipeW.restype = wintypes.BOOL
+    k32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.GetCurrentProcess.restype = wintypes.HANDLE
+    k32.LocalFree.argtypes = [ctypes.c_void_p]
+    adv.GetSecurityInfo.restype = wintypes.DWORD
+    adv.GetSecurityInfo.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.DWORD,
+                                    ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+                                    ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+                                    ctypes.POINTER(ctypes.c_void_p)]
+    adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    adv.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                        ctypes.POINTER(wintypes.DWORD)]
+    adv.EqualSid.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+
+    generic_rw = 0x80000000 | 0x40000000
+    open_existing = 3
+    sqos_identification = 0x00100000 | 0x00010000  # SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION
+    invalid_handle = wintypes.HANDLE(-1).value
+    error_pipe_busy = 231
+
+    handle = k32.CreateFileW(pipe_path, generic_rw, 0, None, open_existing, sqos_identification, None)
+    if handle == invalid_handle and ctypes.get_last_error() == error_pipe_busy and k32.WaitNamedPipeW(pipe_path, timeout_ms):
+        handle = k32.CreateFileW(pipe_path, generic_rw, 0, None, open_existing, sqos_identification, None)
+    if handle in (None, 0, invalid_handle):
+        return None
+
+    owned_by_me = False
+    owner = ctypes.c_void_p()
+    sd = ctypes.c_void_p()
+    token = wintypes.HANDLE()
+    try:
+        # SE_KERNEL_OBJECT = 6, OWNER_SECURITY_INFORMATION = 1, TOKEN_QUERY = 0x0008, TokenUser = 1
+        if adv.GetSecurityInfo(handle, 6, 1, ctypes.byref(owner), None, None, None, ctypes.byref(sd)) == 0 \
+                and adv.OpenProcessToken(k32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+            size = wintypes.DWORD()
+            adv.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
+            buf = ctypes.create_string_buffer(max(size.value, 1))
+            if adv.GetTokenInformation(token, 1, buf, size, ctypes.byref(size)):
+                user_sid = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0]  # TOKEN_USER.User.Sid
+                owned_by_me = bool(owner.value) and bool(adv.EqualSid(owner, user_sid))
+    finally:
+        if sd.value:
+            k32.LocalFree(sd)
+        if token.value:
+            k32.CloseHandle(token)
+    if not owned_by_me:
+        k32.CloseHandle(handle)
+        return None
+
+    fd = msvcrt.open_osfhandle(handle, 0)
+    with os.fdopen(fd, "r+b", buffering=0) as pipe:
+        pipe.write((cmd + "\n").encode("utf-8"))
+        chunks: List[bytes] = []
+        total = 0
+        while total < max_reply:
+            try:
+                chunk = pipe.read(65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        return b"".join(chunks)
+
+
 def is_agent_safe_keycode(code: int) -> bool:
     """Allowlist of QMK keycodes an agent may bind: basic HID (incl. media, mouse and modifiers),
     modifier-wrapped basic, mod-tap, layer-tap, layer-mod, layer switching and macros M0-M15.
@@ -1105,11 +1193,9 @@ class KeySightStore:
             return None
         cmd = f"{verb} {query}".strip() if query else verb
         try:
-            with open(r"\\.\pipe\KeySightWin_IPC_v1", "r+b", buffering=0) as pipe:
-                pipe.write((cmd + "\n").encode("utf-8"))
-                raw = pipe.read(4096)
-                if raw:
-                    return json.loads(raw.decode("utf-8", errors="replace").strip())
+            raw = windows_pipe_request(WINDOWS_IPC_PIPE_NAME, cmd)
+            if raw:
+                return json.loads(raw.decode("utf-8", errors="replace").strip())
         except Exception:
             return None
         return None

@@ -11,6 +11,7 @@ import socket
 import sys
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -62,6 +63,10 @@ class IsolatedConfigTestCase(unittest.TestCase):
         os.environ["KEYSIGHT_CONFIG_DIR"] = str(self.tmpdir)
         # The stdio proxy probes the desktop app first: aim it at a closed port so the standalone engine answers.
         os.environ["KEYSIGHT_MCP_PORT"] = str(unused_local_port())
+        # Overlay tools try the KeySightWin named pipe on Windows: aim them at a pipe name nothing serves.
+        saved_pipe = ks.WINDOWS_IPC_PIPE_NAME
+        self.addCleanup(setattr, ks, "WINDOWS_IPC_PIPE_NAME", saved_pipe)
+        ks.WINDOWS_IPC_PIPE_NAME = r"\\.\pipe\KeySightWin_IPC_test_absent_" + uuid.uuid4().hex
         self.store = ks.KeySightStore(self.tmpdir)
         self.engine = ks.KeySightMcpEngine(self.store, port=0, mode="self_test")
 
