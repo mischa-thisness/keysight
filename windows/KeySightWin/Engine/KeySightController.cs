@@ -1290,6 +1290,7 @@ public sealed class KeySightController : IDisposable
             _saveDebounceTimer.Tick += (_, _) =>
             {
                 _saveDebounceTimer.Stop();
+                PersistenceStore.ApplyUsageRetention(State, DateTime.UtcNow);
                 string json = Persistence.SerializeState(State);
                 _ = Task.Run(() => Persistence.SaveRawJson(json));
             };
@@ -1301,6 +1302,7 @@ public sealed class KeySightController : IDisposable
     public void SaveState()
     {
         _saveDebounceTimer?.Stop();
+        PersistenceStore.ApplyUsageRetention(State, DateTime.UtcNow);
         Persistence.Save(State);
     }
     private void NotifyChanged() => StateChanged?.Invoke();

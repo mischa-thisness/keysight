@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Atomic JSON persistence for KeySight state (SM-2 cards, pins, mastery, overrides, custom shortcuts,
@@ -69,6 +70,7 @@ public final class PersistenceStore: @unchecked Sendable {
                 notice = keepCopyOfNewerState(foundVersion: loaded.schemaVersion)
             }
             Self.migrate(&loaded)
+            Self.applyUsageRetention(&loaded)
             updateDailyStreak(&loaded)
             return (loaded, notice)
         } catch {
@@ -90,6 +92,68 @@ public final class PersistenceStore: @unchecked Sendable {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return try decoder.decode(PersistedState.self, from: data)
+    }
+
+    /// Passive usage data (live-use and mouse-miss counters and their timestamps) is kept this many days.
+    public static let usageRetentionDays = 90
+
+    /// Card ID for a mouse-coach miss on a control that matches no known shortcut. The clicked title is stored
+    /// only as a short SHA-256 digest, so state.json and the agent API never hold the menu titles the user clicked.
+    public static func missedCardID(appID: String, title: String) -> String {
+        let digest = SHA256.hash(data: Data(title.lowercased().utf8))
+        let hex = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        return "missed.\(appID).sha256-\(hex)"
+    }
+
+    /// True for a `missed.*` ID in the digest form above (older versions stored the clicked title itself).
+    public static func isHashedMissedID(_ id: String) -> Bool {
+        guard id.hasPrefix("missed."), let range = id.range(of: ".sha256-", options: .backwards) else { return false }
+        let hex = id[range.upperBound...]
+        return hex.count == 16 && hex.allSatisfy { $0.isHexDigit && !$0.isUppercase }
+    }
+
+    /// Expires passive usage tracking: live-use counts last used more than `days` ago and mouse-miss counts last
+    /// seen that long ago are cleared, mouse-coach `missed.*` cards with nothing left are removed, and `missed.*`
+    /// cards from older versions that still carry a clicked title are dropped. Drill progress (SM-2 schedule,
+    /// totals, reaction times), mastery and pins are kept. A miss count from an older version without a timestamp
+    /// starts its clock now. Returns the number of cards changed or removed.
+    @discardableResult
+    public static func applyUsageRetention(_ state: inout PersistedState, now: Date = Date(),
+                                           days: Int = PersistenceStore.usageRetentionDays) -> Int {
+        guard days > 0 else { return 0 }
+        let cutoff = now.addingTimeInterval(-Double(days) * 86_400)
+        var changed = 0
+        for (id, original) in state.cards {
+            var card = original
+            if id.hasPrefix("missed.") && !isHashedMissedID(id) {
+                state.cards.removeValue(forKey: id)
+                changed += 1
+                continue
+            }
+            if let used = card.lastUsedDate, used < cutoff {
+                card.realWorldUses = 0
+                card.lastUsedDate = nil
+            }
+            if card.mouseMisses > 0 {
+                if let missed = card.lastMissDate {
+                    if missed < cutoff {
+                        card.mouseMisses = 0
+                        card.lastMissDate = nil
+                    }
+                } else {
+                    card.lastMissDate = now
+                }
+            }
+            if id.hasPrefix("missed.") && card.realWorldUses == 0 && card.mouseMisses == 0
+                && card.totalCorrect == 0 && card.totalWrong == 0 {
+                state.cards.removeValue(forKey: id)
+                changed += 1
+            } else if card != original {
+                state.cards[id] = card
+                changed += 1
+            }
+        }
+        return changed
     }
 
     /// Upgrades a decoded state to `PersistedState.currentSchemaVersion`, one version at a time.

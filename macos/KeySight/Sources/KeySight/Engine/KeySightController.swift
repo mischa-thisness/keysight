@@ -1237,7 +1237,7 @@ public final class KeySightController: ObservableObject {
         let matched = (matchID.flatMap { id in pool.first(where: { $0.id == id }) })
             ?? pool.first(where: { $0.tokens == tokens || $0.title.caseInsensitiveCompare(title) == .orderedSame })
 
-        let targetID = matched?.id ?? "missed.\(canonicalActiveAppID).\(title.lowercased())"
+        let targetID = matched?.id ?? PersistenceStore.missedCardID(appID: canonicalActiveAppID, title: title)
         var card = state.cards[targetID] ?? SM2CardState()
         card.recordMouseMiss()
         state.cards[targetID] = card
@@ -1435,7 +1435,9 @@ public final class KeySightController: ObservableObject {
         saveDebounceTimer?.invalidate()
         saveDebounceTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in
             Task { @MainActor in
-                guard let self, let data = self.persistence.serializeState(self.state) else { return }
+                guard let self else { return }
+                self.applyUsageRetention()
+                guard let data = self.persistence.serializeState(self.state) else { return }
                 let store = self.persistence
                 DispatchQueue.global(qos: .utility).async {
                     store.saveRawData(data)
@@ -1447,7 +1449,15 @@ public final class KeySightController: ObservableObject {
     public func saveState() {
         saveDebounceTimer?.invalidate()
         saveDebounceTimer = nil
+        applyUsageRetention()
         persistence.save(state)
+    }
+
+    /// Expires stale passive usage data in memory (see `PersistenceStore.applyUsageRetention`). Works on a copy
+    /// and publishes only when something changed, so a routine save does not redraw the UI.
+    private func applyUsageRetention() {
+        var copy = state
+        if PersistenceStore.applyUsageRetention(&copy) > 0 { state = copy }
     }
 
     public func writeLiveStatusSnapshot() {

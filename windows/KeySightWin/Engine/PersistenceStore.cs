@@ -85,6 +85,7 @@ public sealed class PersistenceStore
                 if (loaded.SchemaVersion > PersistedState.CurrentSchemaVersion)
                     KeepCopyOfNewerState(loaded.SchemaVersion);
                 Migrate(loaded);
+                ApplyUsageRetention(loaded, DateTime.UtcNow);
                 UpdateDailyStreak(loaded);
                 return loaded;
             }
@@ -130,6 +131,52 @@ public sealed class PersistenceStore
         if (state.SchemaVersion < 1) state.SchemaVersion = 1;
         // Future layouts: if (state.SchemaVersion == 1) { ...convert...; state.SchemaVersion = 2; }
         state.SchemaVersion = PersistedState.CurrentSchemaVersion;
+    }
+
+    /// <summary>Passive usage data (live-use and mouse-miss counters and their timestamps) is kept this many days.</summary>
+    public const int UsageRetentionDays = 90;
+
+    /// <summary>
+    /// Expires passive usage tracking: live-use counts last used more than <paramref name="days"/> ago and
+    /// mouse-miss counts last seen that long ago are cleared, and mouse-coach "missed.*" cards with nothing left
+    /// are removed. Drill progress (SM-2 schedule, totals, reaction times), mastery and pins are kept.
+    /// A miss count from an older version without a timestamp starts its clock now. Returns the cards changed.
+    /// </summary>
+    internal static int ApplyUsageRetention(PersistedState state, DateTime nowUtc, int days = UsageRetentionDays)
+    {
+        if (days <= 0 || state.Cards == null) return 0;
+        DateTime cutoff = nowUtc.AddDays(-days);
+        int changed = 0;
+        foreach (var (id, card) in state.Cards.ToList())
+        {
+            if (card == null) continue;
+            bool touched = false;
+            if (card.LastUsedUtc is DateTime used && used < cutoff)
+            {
+                card.RealWorldUses = 0;
+                card.LastUsedUtc = null;
+                touched = true;
+            }
+            if (card.MouseMisses > 0 && card.LastMissUtc == null)
+            {
+                card.LastMissUtc = nowUtc;
+                touched = true;
+            }
+            else if (card.MouseMisses > 0 && card.LastMissUtc < cutoff)
+            {
+                card.MouseMisses = 0;
+                card.LastMissUtc = null;
+                touched = true;
+            }
+            if (id.StartsWith("missed.", StringComparison.Ordinal) && card.RealWorldUses == 0 && card.MouseMisses == 0
+                && card.TotalCorrect == 0 && card.TotalWrong == 0)
+            {
+                state.Cards.Remove(id);
+                touched = true;
+            }
+            if (touched) changed++;
+        }
+        return changed;
     }
 
     /// <summary>Replaces explicit JSON nulls with the defaults the rest of the app relies on.</summary>

@@ -313,6 +313,9 @@ public sealed class SM2CardState
     public int RealWorldUses { get; set; }
     public int MouseMisses { get; set; }
     public DateTime? LastUsedUtc { get; set; }
+    /// <summary>When the mouse coach last counted a miss; passive usage data expires after
+    /// <see cref="KeySightWin.Engine.PersistenceStore.UsageRetentionDays"/> days.</summary>
+    public DateTime? LastMissUtc { get; set; }
     public double? AverageReactionMs { get; set; }
 
     public void RecordDrill(int quality, double? reactionMs = null)
@@ -362,6 +365,7 @@ public sealed class SM2CardState
         MouseMisses++;
         Streak = 0;
         NextReviewUtc = DateTime.UtcNow;
+        LastMissUtc = DateTime.UtcNow;
     }
 
     [JsonIgnore]

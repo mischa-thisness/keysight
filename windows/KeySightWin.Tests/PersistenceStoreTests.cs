@@ -139,4 +139,46 @@ public sealed class PersistenceStoreTests : IDisposable
     {
         Assert.True(PersistenceStore.RunFixtureSelfCheck(out var detail), detail);
     }
+
+    [Fact]
+    public void UsageRetention_ClearsStalePassiveDataAndKeepsDrillProgress()
+    {
+        var now = new DateTime(2026, 6, 1, 12, 0, 0, DateTimeKind.Utc);
+        var state = new PersistedState();
+        state.MasteredIds.Add("old.use");
+        state.Cards["old.use"] = new SM2CardState { RealWorldUses = 9, LastUsedUtc = now.AddDays(-91), TotalCorrect = 4, Repetitions = 2 };
+        state.Cards["recent.use"] = new SM2CardState { RealWorldUses = 3, LastUsedUtc = now.AddDays(-10) };
+        state.Cards["old.miss"] = new SM2CardState { MouseMisses = 2, LastMissUtc = now.AddDays(-120), TotalWrong = 1 };
+        state.Cards["legacy.miss"] = new SM2CardState { MouseMisses = 5 };
+        state.Cards["missed.com.example.app.sha256-0123456789abcdef"] = new SM2CardState { MouseMisses = 1, LastMissUtc = now.AddDays(-100) };
+
+        int changed = PersistenceStore.ApplyUsageRetention(state, now);
+
+        Assert.Equal(4, changed);
+        var oldUse = state.Cards["old.use"];
+        Assert.Equal(0, oldUse.RealWorldUses);
+        Assert.Null(oldUse.LastUsedUtc);
+        Assert.Equal(4, oldUse.TotalCorrect);
+        Assert.Equal(2, oldUse.Repetitions);
+        Assert.Contains("old.use", state.MasteredIds);
+        Assert.Equal(3, state.Cards["recent.use"].RealWorldUses);
+        Assert.Equal(0, state.Cards["old.miss"].MouseMisses);
+        Assert.Equal(1, state.Cards["old.miss"].TotalWrong);
+        Assert.Equal(5, state.Cards["legacy.miss"].MouseMisses);
+        Assert.Equal(now, state.Cards["legacy.miss"].LastMissUtc);
+        Assert.False(state.Cards.ContainsKey("missed.com.example.app.sha256-0123456789abcdef"));
+
+        Assert.Equal(0, PersistenceStore.ApplyUsageRetention(state, now));
+    }
+
+    [Fact]
+    public void UsageRetention_RunsWhenStateIsLoaded()
+    {
+        string path = StateFile("retention");
+        string stale = DateTime.UtcNow.AddDays(-(PersistenceStore.UsageRetentionDays + 5)).ToString("o");
+        File.WriteAllText(path, "{\"SchemaVersion\":1,\"Cards\":{\"a\":{\"RealWorldUses\":7,\"LastUsedUtc\":\"" + stale + "\"}}}");
+        var loaded = new PersistenceStore(path).Load();
+        Assert.Equal(0, loaded.Cards["a"].RealWorldUses);
+        Assert.Null(loaded.Cards["a"].LastUsedUtc);
+    }
 }

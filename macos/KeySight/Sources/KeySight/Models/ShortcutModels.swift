@@ -220,13 +220,16 @@ public struct SM2CardState: Codable, Hashable, Sendable {
     public var realWorldUses: Int = 0
     public var mouseMisses: Int = 0
     public var lastUsedDate: Date? = nil
+    /// When the mouse coach last counted a miss; passive usage data expires after
+    /// `PersistenceStore.usageRetentionDays` days.
+    public var lastMissDate: Date? = nil
     public var averageReactionMs: Double? = nil
 
     public init() {}
 
     enum CodingKeys: String, CodingKey {
         case repetitions, intervalDays, easeFactor, nextReviewDate, streak, totalCorrect, totalWrong
-        case realWorldUses, mouseMisses, lastUsedDate, averageReactionMs
+        case realWorldUses, mouseMisses, lastUsedDate, lastMissDate, averageReactionMs
     }
 
     /// Missing fields keep their defaults (see `KeyedDecodingContainer.value(_:or:)`).
@@ -243,6 +246,7 @@ public struct SM2CardState: Codable, Hashable, Sendable {
         realWorldUses = try c.value(.realWorldUses, or: d.realWorldUses)
         mouseMisses = try c.value(.mouseMisses, or: d.mouseMisses)
         lastUsedDate = try c.decodeIfPresent(Date.self, forKey: .lastUsedDate)
+        lastMissDate = (try? c.decodeIfPresent(Date.self, forKey: .lastMissDate)) ?? nil
         averageReactionMs = try c.decodeIfPresent(Double.self, forKey: .averageReactionMs)
     }
 
@@ -288,6 +292,7 @@ public struct SM2CardState: Codable, Hashable, Sendable {
         mouseMisses += 1
         streak = 0
         nextReviewDate = Date() // Due immediately for training!
+        lastMissDate = Date()
     }
 
     public var isDue: Bool {

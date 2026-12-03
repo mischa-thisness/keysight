@@ -41,6 +41,7 @@ Every route needs the per-install token, so only clients you configured can read
 - **Server-Sent Events (`GET /api/v1/events`):** the first `status` frame and any later `status` frames leave out the active app. KeySightWin sends a new `status` frame only when that reduced status changes, not on every app switch or key press; other events report tool calls made through the API (`overlay`, `config`, `custom_shortcuts`, `reload`).
 - **`keysight_overlay`** echoes only the query passed in that call, never what the user typed into the HUD.
 - **Keyboard macros** are described by slot and length only (see above).
+- **Passive usage data expires after 90 days:** live-use counts, mouse-miss counts and their timestamps that have not changed for 90 days are cleared from `state.json` (on load and on every save); trainer progress, mastery and pins are kept. Mouse-coach entries for controls that match no known shortcut store the clicked title only as a short SHA-256 digest, and entries from older versions that still carry the title are dropped.
 - **AltGr and Option typing is not tracked:** on layouts that type characters such as `@ { } [ ] \ €` with AltGr (Windows) or Option (macOS), those keypresses are treated as text. They are never counted as shortcut use, never stored in the usage counters and never echoed on screen. Catalog characters are matched against the key the current keyboard layout uses for them, not the US-ANSI position.
 
 ## Reporting a Vulnerability

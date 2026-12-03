@@ -96,4 +96,44 @@ final class PersistedStateTests: XCTestCase {
         let copies = try FileManager.default.contentsOfDirectory(atPath: folder.url.path).filter { $0.hasPrefix("state.from-v99-") }
         XCTAssertEqual(copies.count, 1)
     }
+
+    // MARK: Usage retention
+
+    func testUsageRetentionClearsStalePassiveDataAndKeepsDrillProgress() {
+        let now = Date(timeIntervalSince1970: 1_780_000_000)
+        let day: TimeInterval = 86_400
+        var state = PersistedState()
+        state.masteredIDs = ["old.use"]
+        var oldUse = SM2CardState(); oldUse.realWorldUses = 9; oldUse.lastUsedDate = now - 91 * day; oldUse.totalCorrect = 4
+        var recent = SM2CardState(); recent.realWorldUses = 3; recent.lastUsedDate = now - 10 * day
+        var oldMiss = SM2CardState(); oldMiss.mouseMisses = 2; oldMiss.lastMissDate = now - 120 * day; oldMiss.totalWrong = 1
+        var legacyMiss = SM2CardState(); legacyMiss.mouseMisses = 5
+        var hashed = SM2CardState(); hashed.mouseMisses = 1; hashed.lastMissDate = now - day
+        state.cards = [
+            "old.use": oldUse, "recent.use": recent, "old.miss": oldMiss, "legacy.miss": legacyMiss,
+            "missed.com.example.app.save as...": legacyMiss,
+            PersistenceStore.missedCardID(appID: "com.example.app", title: "Export"): hashed
+        ]
+
+        XCTAssertEqual(PersistenceStore.applyUsageRetention(&state, now: now), 4)
+        XCTAssertEqual(state.cards["old.use"]?.realWorldUses, 0)
+        XCTAssertNil(state.cards["old.use"]?.lastUsedDate)
+        XCTAssertEqual(state.cards["old.use"]?.totalCorrect, 4)
+        XCTAssertEqual(state.masteredIDs, ["old.use"])
+        XCTAssertEqual(state.cards["recent.use"]?.realWorldUses, 3)
+        XCTAssertEqual(state.cards["old.miss"]?.mouseMisses, 0)
+        XCTAssertEqual(state.cards["legacy.miss"]?.lastMissDate, now)
+        XCTAssertNil(state.cards["missed.com.example.app.save as..."])
+        XCTAssertNotNil(state.cards[PersistenceStore.missedCardID(appID: "com.example.app", title: "Export")])
+        XCTAssertEqual(PersistenceStore.applyUsageRetention(&state, now: now), 0)
+    }
+
+    func testMissedCardIDsCarryNoClickedTitle() {
+        let id = PersistenceStore.missedCardID(appID: "com.example.app", title: "Open Secret Project")
+        XCTAssertTrue(id.hasPrefix("missed.com.example.app.sha256-"))
+        XCTAssertFalse(id.lowercased().contains("secret"))
+        XCTAssertTrue(PersistenceStore.isHashedMissedID(id))
+        XCTAssertEqual(id, PersistenceStore.missedCardID(appID: "com.example.app", title: "open secret project"))
+        XCTAssertFalse(PersistenceStore.isHashedMissedID("missed.com.example.app.open secret project"))
+    }
 }
