@@ -18,7 +18,8 @@ Works with **Antigravity, Cursor, Claude Code, Codex, Windsurf, OpenAI Agents SD
 {
   "mcpServers": {
     "keysight": {
-      "url": "http://127.0.0.1:18430/mcp"
+      "url": "http://127.0.0.1:18430/mcp",
+      "headers": { "Authorization": "Bearer <your-local-token>" }
     }
   }
 }
@@ -29,11 +30,13 @@ Works with **Antigravity, Cursor, Claude Code, Codex, Windsurf, OpenAI Agents SD
   "servers": {
     "keysight": {
       "type": "http",
-      "url": "http://127.0.0.1:18430/mcp"
+      "url": "http://127.0.0.1:18430/mcp",
+      "headers": { "Authorization": "Bearer <your-local-token>" }
     }
   }
 }
 ```
+Every HTTP route requires the per-install token stored in `~/.config/keysight/agent_token` (created on first run, readable only by you). The config generators below print these snippets with your token already filled in; treat their output like a password. **Upgrading from 1.2.0 or earlier:** URL-only client entries now get `403 unauthorized_bearer_token`. Re-run a config generator and paste the new snippet, or switch to a stdio entry (Option B), which needs no token setup.
 
 ### Option B — Stdio MCP (Claude Desktop / Offline Fallback / Zero-Python Windows)
 Cross-platform Python 3.9+ stdlib (zero pip installs):
@@ -90,8 +93,8 @@ python3 mcp/keysight_mcp.py --self-test
 | `keysight_overlay` | No | `show`, `hide`, `toggle`, `filter` live HUD overlay for any target app/scope/query, plus `xray` and `strip` |
 | `keysight_custom_shortcuts` | No | `list`, `upsert`, `delete`, `import`, `export` custom user shortcuts in `~/.config/keysight/custom_shortcuts.json` |
 | `keysight_trainer` | No | Active-recall SM-2 spaced-repetition trainer: `stats`, `next_card`, `submit_answer`, `reset_deck` |
-| `keysight_keychron` | No | Keychron Q12 HE / QMK/VIA layer studio: `status`, `list_layers`, `set_layer_binding` (opt-in EEPROM flash guard), `export_profile` |
-| `keysight_config` | No | `get` (secrets automatically redacted) and `set` preferences (`hotkey_toggle_hud`, `theme`, `overlay_opacity`, `agent_mcp_enabled`, `agent_allow_hardware_flash`) |
+| `keysight_keychron` | No | Keychron Q12 HE / QMK/VIA layer studio: `status`, `list_layers`, `set_layer_binding` (allowlisted keycodes only; EEPROM flash needs the user-set opt-in plus an on-screen confirmation per flash), `export_profile` |
+| `keysight_config` | No | `get` (secrets automatically redacted) and `set` display preferences (`hotkey_toggle_hud`, `theme`, `overlay_opacity`, peek/echo toggles). `agent_*` safety keys are read-only and come back under `rejected` |
 | `keysight_reload` | No | Immediately reload live config parsers, custom shortcuts, Keychron EEPROM, and active app UI menus |
 
 ### 4 Live Resources (`resources/read`)
@@ -110,21 +113,26 @@ python3 mcp/keysight_mcp.py --self-test
 ## REST API v1 & Live SSE Examples
 
 ```bash
+# Every route needs the per-install token (PowerShell: $env:KS_TOKEN = Get-Content ~/.config/keysight/agent_token)
+KS_TOKEN="$(cat ~/.config/keysight/agent_token)"
+AUTH="Authorization: Bearer $KS_TOKEN"
+
 # Discover agent manifest & OpenAPI 3.1 schema
-curl -s http://127.0.0.1:18430/.well-known/agent.json
-curl -s http://127.0.0.1:18430/openapi.json
+curl -s -H "$AUTH" http://127.0.0.1:18430/.well-known/agent.json
+curl -s -H "$AUTH" http://127.0.0.1:18430/openapi.json
 
 # Inspect live status & search shortcuts
-curl -s http://127.0.0.1:18430/api/v1/status
-curl -s "http://127.0.0.1:18430/api/v1/shortcuts?q=command+palette&limit=10"
+curl -s -H "$AUTH" http://127.0.0.1:18430/api/v1/status
+curl -s -H "$AUTH" "http://127.0.0.1:18430/api/v1/shortcuts?q=command+palette&limit=10"
 
 # Invoke any MCP tool directly via REST POST
 curl -s -X POST http://127.0.0.1:18430/api/v1/tool/keysight_audit_conflicts \
+  -H "$AUTH" \
   -H "Content-Type: application/json" \
   -d '{"conflicts_only":true,"include_ergonomic_suggestions":true}'
 
 # Subscribe to real-time SSE state updates
-curl -N http://127.0.0.1:18430/api/v1/events
+curl -N -H "$AUTH" http://127.0.0.1:18430/api/v1/events
 ```
 
 ---
@@ -132,7 +140,8 @@ curl -N http://127.0.0.1:18430/api/v1/events
 ## Safety & Security Guardrails
 
 - **Loopback-Only by Default (`127.0.0.1:18430`):** Override port via `KEYSIGHT_MCP_PORT` or `agent_mcp_port`. Non-loopback binding is disabled unless `agent_allow_remote: true` and a non-empty `agent_remote_token` (or `KEYSIGHT_MCP_TOKEN`) are configured.
-- **Browser CSRF & DNS-Rebinding Rejection:** Every HTTP route rejects requests carrying an `Origin:` header (`403 browser_origin_forbidden`) and returns `Cache-Control: no-store`.
-- **Constant-Time Bearer Auth:** Remote requests (and loopback requests when `KEYSIGHT_MCP_TOKEN` is set) require `Authorization: Bearer <token>` verified in constant time.
+- **Browser CSRF & DNS-Rebinding Rejection:** Every HTTP route rejects requests carrying an `Origin:` header (`403 browser_origin_forbidden`), requires loopback callers to send `Host: 127.0.0.1:<port>`, `localhost:<port>` or `[::1]:<port>` (`403 host_header_forbidden`), requires `Content-Type: application/json` on `POST` (`415 unsupported_media_type`), and returns `Cache-Control: no-store`.
+- **Bearer Token on Every Route:** Every request, loopback included, requires `Authorization: Bearer <token>` verified in constant time (`403 unauthorized_bearer_token` otherwise). The token is the per-install secret in `~/.config/keysight/agent_token` (random 32 bytes, owner-only file, generated on first run; delete the file to rotate it). `KEYSIGHT_MCP_TOKEN` set in the server's environment replaces it, and `agent_remote_token` is accepted too (it is the only token accepted from non-loopback callers). The stdio servers (`mcp/keysight_mcp.py`, `KeySightWin.exe --mcp`) read the token themselves and fall back to their standalone engine if the listener on the port does not accept it (for example another user's instance).
+- **Live Proxy Never Runs a Call Twice:** The stdio servers use their standalone engine only when the desktop app cannot be reached (connection refused or no connect within 350 ms) or rejects the request before running it. Once a request has been sent they wait for the answer (60 s by default, `KEYSIGHT_MCP_LIVE_TIMEOUT=<seconds>` to change it) and otherwise return a JSON-RPC error (`-32000`); the call is not repeated against the standalone store.
 - **Master Kill Switch (`agent_mcp_enabled`):** Set `"agent_mcp_enabled": false` in `~/.config/keysight/config.json` to disable `/mcp` and `/api/v1/*` (`503`).
-- **Secret Redaction & Opt-In Hardware Flash:** Tokens are automatically redacted in config outputs, and Keychron EEPROM flashing (`flash_eeprom: true`) requires opt-in `"agent_allow_hardware_flash": true`.
+- **Secret Redaction & Opt-In Hardware Flash:** Tokens are automatically redacted in config outputs, and Keychron EEPROM flashing (`flash_eeprom: true`) requires opt-in `"agent_allow_hardware_flash": true`, which only the user can set by editing `config.json`: `keysight_config(action="set")` rejects every `agent_*` key. Each flash must then be approved in a native on-screen prompt (default deny, 30 s timeout, `hardware_flash_declined` otherwise), and `set_layer_binding` only accepts allowlisted keycodes (basic HID, modifier chords, mod-tap/layer-tap, layer switching, macros `M0`-`M15`); anything else returns `keycode_not_allowed`.

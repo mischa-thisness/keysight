@@ -49,6 +49,8 @@ public partial class App : System.Windows.Application
             else { try { Console.OutputEncoding = new System.Text.UTF8Encoding(false); } catch { } }
             string client = e.Args.Length > 1 ? e.Args[1] : "http";
             Console.WriteLine(KeySightAgentServer.FormatClientConfig(client));
+            if (client.Trim().ToLowerInvariant() is not ("stdio" or "claude"))
+                Console.Error.WriteLine("NOTE: this snippet contains your local KeySight API token. Treat it like a password.");
             Environment.Exit(0);
             return;
         }
@@ -106,6 +108,12 @@ public partial class App : System.Windows.Application
         // Defer Win32 hotkey audit probes until AFTER TrayIconHost registers KeySightWin's own 5 hotkeys!
         _ctrl = new KeySightController(Dispatcher, startLiveHooks: true, includeInitialWin32Probes: false);
         _wm = new OverlayWindowManager(_ctrl);
+        if (_ctrl.Persistence.LoadNotice is string stateNotice)
+        {
+            // The saved state was unreadable (kept aside) or came from a newer version: say so once.
+            Dispatcher.BeginInvoke(() => _ctrl?.ShowToast(
+                new CoachToast(CoachToastKind.Info, "Saved progress needs attention", stateNotice, new List<string>(), "KeySight", "State"), 15.0));
+        }
         _ipc = new KeySightIpcServer(_ctrl.HandleIpcCommandAsync);
         _agentServer = new KeySightAgentServer(_ctrl, Dispatcher);
         _agentServer.Start();
@@ -297,7 +305,7 @@ public partial class App : System.Windows.Application
                 synced_sources = _ctrl?.SyncedConfigSources,
                 audit_entries = _ctrl?.AuditEntries.Count ?? 0
             };
-            File.WriteAllText(PersistenceStore.StatusPath,
+            SafeFile.WriteAllTextAtomic(PersistenceStore.StatusPath,
                 JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }));
         }
         catch { }
@@ -377,9 +385,77 @@ public partial class App : System.Windows.Application
             for (int i = 0; i < 10_000; i++) _ = ctrl.LookupLiveChord(KeyModifiers.Alt, 0x48);
             sw.Stop();
 
-            bool ok = slashAndRangeOk && mediaNextOk && qmkOk && crossOsBackupOk
+            // 7. Agent API auth: a Bearer token is required on every request, loopback included (pure logic, no I/O)
+            const string tLocal = "local-install-token-for-selftest-0001";
+            const string tRemote = "remote-token-for-selftest-0002";
+            const string tEnv = "env-token-for-selftest-0003";
+            bool agentAuthOk = !KeySightAgentServer.IsAuthorized(true, null, "", "", tLocal)
+                            && !KeySightAgentServer.IsAuthorized(true, "", "", tRemote, tLocal)
+                            && !KeySightAgentServer.IsAuthorized(true, "wrong", "", tRemote, tLocal)
+                            && KeySightAgentServer.IsAuthorized(true, tLocal, "", "", tLocal)
+                            && KeySightAgentServer.IsAuthorized(true, tRemote, "", tRemote, tLocal)
+                            && !KeySightAgentServer.IsAuthorized(false, tLocal, "", tRemote, tLocal)
+                            && KeySightAgentServer.IsAuthorized(false, tRemote, "", tRemote, tLocal)
+                            && !KeySightAgentServer.IsAuthorized(false, null, "", "", "")
+                            && KeySightAgentServer.IsAuthorized(true, tEnv, tEnv, tRemote, tLocal)
+                            && !KeySightAgentServer.IsAuthorized(true, tLocal, tEnv, tRemote, tLocal)
+                            && !KeySightAgentServer.IsAuthorized(true, tLocal, "", "", "")
+                            && KeySightSharedConfig.IsWellFormedLocalToken(new string('a', 64))
+                            && !KeySightSharedConfig.IsWellFormedLocalToken("short")
+                            && KeySightSharedConfig.IsLoopbackUrl("http://127.0.0.1:18430")
+                            && KeySightSharedConfig.IsLoopbackUrl("http://[::1]:18430")
+                            && !KeySightSharedConfig.IsLoopbackUrl("http://192.0.2.10:18430")
+                            && !KeySightSharedConfig.IsLoopbackUrl("http://127.0.0.1.example.com:18430");
+
+            // 8. Agent API DNS-rebinding guard: Host must be this listener's loopback authority; POST must be JSON
+            bool agentHostGuardOk = KeySightAgentServer.IsAllowedLocalHost("127.0.0.1:18430", 18430)
+                                 && KeySightAgentServer.IsAllowedLocalHost("LocalHost:18430", 18430)
+                                 && KeySightAgentServer.IsAllowedLocalHost("[::1]:18430", 18430)
+                                 && !KeySightAgentServer.IsAllowedLocalHost(null, 18430)
+                                 && !KeySightAgentServer.IsAllowedLocalHost("", 18430)
+                                 && !KeySightAgentServer.IsAllowedLocalHost("127.0.0.1", 18430)
+                                 && !KeySightAgentServer.IsAllowedLocalHost("127.0.0.1:1", 18430)
+                                 && !KeySightAgentServer.IsAllowedLocalHost("rebind.attacker.example:18430", 18430)
+                                 && !KeySightAgentServer.IsAllowedLocalHost("127.0.0.1:18430.attacker.example", 18430)
+                                 && KeySightAgentServer.IsJsonContentType("application/json; charset=utf-8")
+                                 && !KeySightAgentServer.IsJsonContentType("text/plain")
+                                 && !KeySightAgentServer.IsJsonContentType(null);
+
+            // 9. Agent guardrail keys are never writable through keysight_config(action="set") (pure logic, no I/O)
+            bool agentGuardrailKeysOk = KeySightSharedConfig.DefaultConfig()
+                                            .Where(kv => kv.Key.StartsWith("agent_", StringComparison.OrdinalIgnoreCase))
+                                            .All(kv => !KeySightSharedConfig.IsAgentWritableConfigKey(kv.Key))
+                                     && !KeySightSharedConfig.IsAgentWritableConfigKey("agent_allow_hardware_flash")
+                                     && !KeySightSharedConfig.IsAgentWritableConfigKey("AGENT_ALLOW_HARDWARE_FLASH")
+                                     && !KeySightSharedConfig.IsAgentWritableConfigKey("agent_mcp_enabled")
+                                     && !KeySightSharedConfig.IsAgentWritableConfigKey("agent_mcp_port")
+                                     && !KeySightSharedConfig.IsAgentWritableConfigKey("agent_allow_remote")
+                                     && !KeySightSharedConfig.IsAgentWritableConfigKey("agent_remote_token")
+                                     && !KeySightSharedConfig.IsAgentWritableConfigKey("not_a_real_key")
+                                     && KeySightSharedConfig.IsAgentWritableConfigKey("theme")
+                                     && KeySightSharedConfig.IsAgentWritableConfigKey("overlay_opacity");
+
+            // 10. Agent keycode allowlist: firmware/bootloader/EEPROM/vendor keycodes are never agent-bindable
+            ushort[] agentBlockedCodes = { 0x7C00, 0x7C01, 0x7C03, 0x7000, 0x7820, 0x7E0E, 0x52E0, 0x5300, 0xFFFF, 0x00E8, 0x01FF, 0x7710, 0x771F };
+            ushort[] agentAllowedCodes = { 0x0000, 0x0001, 0x0004, 0x00A8, 0x00E7, 0x0D38, 0x2F29, 0x4129, 0x5021, 0x5223, 0x5264, 0x52A2, 0x7700, 0x770F };
+            bool agentKeycodeAllowlistOk = agentBlockedCodes.All(k => !QmkKeycodeCodec.IsAgentSafeKeycode(k))
+                                        && agentAllowedCodes.All(QmkKeycodeCodec.IsAgentSafeKeycode);
+
+            // 11. state.json: old layouts load intact, unreadable files are kept aside (temp-folder fixtures only)
+            bool persistenceOk = PersistenceStore.RunFixtureSelfCheck(out string persistenceDetail);
+
+            // 12. Hardened writes: random temp names, links refused when enforced (temp-folder fixtures only)
+            bool safeFileOk = SafeFile.RunFixtureSelfCheck(out string safeFileDetail);
+
+            // 13. Launch-at-logon reads Settings/Enabled from the task XML, not a trigger's Enabled
+            bool logonParseOk = LogonLaunch.ParseTaskEnabled("<Task><Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers><Settings><Enabled>false</Enabled></Settings></Task>") == false
+                             && LogonLaunch.ParseTaskEnabled("<Task><Triggers><LogonTrigger><Enabled>false</Enabled></LogonTrigger></Triggers><Settings><Priority>7</Priority></Settings></Task>")
+                             && LogonLaunch.ParseTaskEnabled("<Task><Settings>\r\n  <Enabled>true</Enabled>\r\n</Settings></Task>")
+                             && !new KeySightSettings().LaunchAtLogin;
+
+            bool ok = slashAndRangeOk && mediaNextOk && qmkOk && crossOsBackupOk && persistenceOk && safeFileOk && logonParseOk
                    && conflictDetectionOk && uniqueIdsOk && toursValidOk
-                   && plainLetterRejected && spaceWinIndexed;
+                   && plainLetterRejected && spaceWinIndexed && agentAuthOk && agentHostGuardOk && agentGuardrailKeysOk && agentKeycodeAllowlistOk;
 
             var report = new
             {
@@ -392,10 +468,19 @@ public partial class App : System.Windows.Application
                 audit_entries_count = ctrl.AuditEntries.Count,
                 audit_conflicts = ctrl.AuditEntries.Count(a => a.IsConflict),
                 slash_and_range_ok = slashAndRangeOk,
+                persistence_ok = persistenceOk,
+                persistence_detail = persistenceDetail,
+                safe_file_ok = safeFileOk,
+                safe_file_detail = safeFileDetail,
+                logon_task_parse_ok = logonParseOk,
                 media_next_vk_ok = mediaNextOk,
                 qmk_ok = qmkOk,
                 cross_os_backup_ok = crossOsBackupOk,
                 conflict_detection_ok = conflictDetectionOk,
+                agent_auth_ok = agentAuthOk,
+                agent_host_guard_ok = agentHostGuardOk,
+                agent_guardrail_keys_ok = agentGuardrailKeysOk,
+                agent_keycode_allowlist_ok = agentKeycodeAllowlistOk,
                 unique_curated_ids = uniqueIdsOk,
                 all_tours_valid = toursValidOk,
                 keychron_connected = q12Snap != null,
@@ -409,12 +494,12 @@ public partial class App : System.Windows.Application
                 spacewin_o1_indexed = spaceWinIndexed,
                 chord_lookup_10k_ms = Math.Round(sw.Elapsed.TotalMilliseconds, 3)
             };
-            File.WriteAllText(outPath, JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }));
+            SafeFile.WriteAllText(outPath, JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }));
             return ok ? 0 : 1;
         }
         catch (Exception ex)
         {
-            File.WriteAllText(outPath, JsonSerializer.Serialize(new { ok = false, error = ex.ToString() }, new JsonSerializerOptions { WriteIndented = true }));
+            SafeFile.WriteAllText(outPath, JsonSerializer.Serialize(new { ok = false, error = ex.ToString() }, new JsonSerializerOptions { WriteIndented = true }));
             return 1;
         }
     }

@@ -230,6 +230,185 @@ func runSelfTest() -> Int32 {
         check("ShortcutRebindEngine real backends resolved", b1.isRealSystemWrite && b2.isRealSystemWrite && b3.isRealSystemWrite && b4.isRealSystemWrite)
     }
 
+    // 11. Agent API auth: a Bearer token is required on every request, loopback included (pure logic, no I/O)
+    let tLocal = "local-install-token-for-selftest-0001"
+    let tRemote = "remote-token-for-selftest-0002"
+    let tEnv = "env-token-for-selftest-0003"
+    func authorized(_ loopback: Bool, _ bearer: String?, env: String = "", remote: String = "", local: String = "") -> Bool {
+        KeySightAgentServer.isAuthorized(isLoopback: loopback, bearerToken: bearer, envToken: env, remoteToken: remote, localToken: local)
+    }
+    check("Agent auth rejects loopback requests without a token",
+          !authorized(true, nil, local: tLocal) && !authorized(true, "", remote: tRemote, local: tLocal) && !authorized(true, tLocal))
+    check("Agent auth rejects a wrong token", !authorized(true, "wrong", remote: tRemote, local: tLocal))
+    check("Agent auth accepts the per-install token on loopback only",
+          authorized(true, tLocal, local: tLocal) && !authorized(false, tLocal, remote: tRemote, local: tLocal))
+    check("Agent auth accepts agent_remote_token on loopback and remote",
+          authorized(true, tRemote, remote: tRemote, local: tLocal) && authorized(false, tRemote, remote: tRemote, local: tLocal))
+    check("Agent auth: KEYSIGHT_MCP_TOKEN is the only accepted token when set",
+          authorized(true, tEnv, env: tEnv, remote: tRemote, local: tLocal) && !authorized(true, tLocal, env: tEnv, remote: tRemote, local: tLocal))
+    check("Agent token format validation",
+          KeySightSharedConfig.isWellFormedLocalToken(String(repeating: "a", count: 64)) && !KeySightSharedConfig.isWellFormedLocalToken("short"))
+
+    // 12. Agent API DNS-rebinding guard: Host must be this listener's loopback authority; POST must be JSON
+    check("Agent Host guard accepts loopback authorities for the listening port",
+          KeySightAgentServer.isAllowedLocalHost("127.0.0.1:18430", port: 18430)
+          && KeySightAgentServer.isAllowedLocalHost("LocalHost:18430", port: 18430)
+          && KeySightAgentServer.isAllowedLocalHost("[::1]:18430", port: 18430))
+    check("Agent Host guard rejects missing, portless, wrong-port and foreign hosts",
+          !KeySightAgentServer.isAllowedLocalHost(nil, port: 18430)
+          && !KeySightAgentServer.isAllowedLocalHost("", port: 18430)
+          && !KeySightAgentServer.isAllowedLocalHost("127.0.0.1", port: 18430)
+          && !KeySightAgentServer.isAllowedLocalHost("127.0.0.1:1", port: 18430)
+          && !KeySightAgentServer.isAllowedLocalHost("rebind.attacker.example:18430", port: 18430)
+          && !KeySightAgentServer.isAllowedLocalHost("127.0.0.1:18430.attacker.example", port: 18430))
+    check("Agent POST Content-Type check",
+          KeySightAgentServer.isJSONContentType("application/json; charset=utf-8")
+          && !KeySightAgentServer.isJSONContentType("text/plain") && !KeySightAgentServer.isJSONContentType(nil))
+
+    // 13. Agent guardrail keys are never writable through keysight_config(action: "set") (pure logic, no I/O)
+    let agentKeys = KeySightSharedConfig.defaultConfig().keys.filter { $0.hasPrefix("agent_") }
+    check("No agent_* guardrail key is agent-writable",
+          agentKeys.count >= 5 && agentKeys.allSatisfy { !KeySightSharedConfig.isAgentWritableConfigKey($0) }
+          && !KeySightSharedConfig.isAgentWritableConfigKey("AGENT_ALLOW_HARDWARE_FLASH")
+          && !KeySightSharedConfig.isAgentWritableConfigKey("not_a_real_key"),
+          agentKeys.sorted().joined(separator: ", "))
+    check("Display preferences stay agent-writable",
+          KeySightSharedConfig.isAgentWritableConfigKey("theme") && KeySightSharedConfig.isAgentWritableConfigKey("overlay_opacity"))
+
+    // 14. Agent keycode allowlist: firmware/bootloader/EEPROM/vendor keycodes are never agent-bindable
+    let agentBlockedCodes: [UInt16] = [0x7C00, 0x7C01, 0x7C03, 0x7000, 0x7820, 0x7E0E, 0x52E0, 0x5300, 0xFFFF, 0x00E8, 0x01FF, 0x7710, 0x771F]
+    let agentAllowedCodes: [UInt16] = [0x0000, 0x0001, 0x0004, 0x00A8, 0x00E7, 0x0D38, 0x2F29, 0x4129, 0x5021, 0x5223, 0x5264, 0x52A2, 0x7700, 0x770F]
+    check("Agent keycode allowlist rejects quantum/boot/EEPROM/vendor codes", agentBlockedCodes.allSatisfy { !QMKKeycodeCodec.isAgentSafeKeycode($0) })
+    check("Agent keycode allowlist accepts basic/modifier/layer/macro codes", agentAllowedCodes.allSatisfy { QMKKeycodeCodec.isAgentSafeKeycode($0) })
+
+    // 15. JSONC keybindings writers: tolerant parse, refuse-on-parse-failure, rotating backups (fixtures only)
+    let jsoncFixture = """
+    // Place your key bindings in this file
+    [
+      { "key": "cmd+k cmd+s", "command": "a.one" }, // inline note
+      /* block
+         comment */
+      { "key": "ctrl+/", "command": "b.two", "when": "editorTextFocus && resource =~ /a,]/" },
+    ]
+    """
+    func jsonArray(_ data: Data?) -> [[String: Any]] {
+        guard let data = data, let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
+        return arr
+    }
+    let jsoncParsed: [[String: Any]] = (JSONCText.parse(jsoncFixture) as? [[String: Any]]) ?? []
+    let jsoncWhen: String = jsoncParsed.count == 2 ? ((jsoncParsed[1]["when"] as? String) ?? "") : ""
+    let jsoncKey: String = jsoncParsed.count == 2 ? ((jsoncParsed[1]["key"] as? String) ?? "") : ""
+    check("JSONC parser accepts line, inline and block comments plus trailing commas",
+          jsoncParsed.count == 2 && jsoncWhen == "editorTextFocus && resource =~ /a,]/" && jsoncKey == "ctrl+/")
+
+    let mergedArr = jsonArray(ShortcutRebindEngine.mergedVsCodeKeybindings(existing: jsoncFixture, command: "b.two", key: "cmd+shift+7"))
+    let mergedFirstCommand: String = mergedArr.count == 2 ? ((mergedArr[0]["command"] as? String) ?? "") : ""
+    let mergedFirstKey: String = mergedArr.count == 2 ? ((mergedArr[0]["key"] as? String) ?? "") : ""
+    let mergedSecondKey: String = mergedArr.count == 2 ? ((mergedArr[1]["key"] as? String) ?? "") : ""
+    check("VS Code rebind keeps every other binding",
+          mergedFirstCommand == "a.one" && mergedFirstKey == "cmd+k cmd+s" && mergedSecondKey == "cmd+shift+7")
+
+    let appendedArr = jsonArray(ShortcutRebindEngine.mergedVsCodeKeybindings(existing: jsoncFixture, command: "c.three", key: "cmd+9"))
+    let removedArr = jsonArray(ShortcutRebindEngine.mergedVsCodeKeybindings(existing: jsoncFixture, command: "a.one", key: nil))
+    check("VS Code rebind appends new commands and removes only the named one", appendedArr.count == 3 && removedArr.count == 1)
+
+    let truncatedRefused: Bool = ShortcutRebindEngine.mergedVsCodeKeybindings(existing: "[ { \"key\": \"cmd+k\", \"command\": ", command: "x", key: "cmd+1") == nil
+    let objectRefused: Bool = ShortcutRebindEngine.mergedVsCodeKeybindings(existing: "{ \"not\": \"an array\" }", command: "x", key: "cmd+1") == nil
+    check("VS Code rebind refuses a file it cannot parse", truncatedRefused && objectRefused)
+
+    let missingOK: Bool = ShortcutRebindEngine.mergedVsCodeKeybindings(existing: nil, command: "x", key: "cmd+1") != nil
+    let emptyOK: Bool = ShortcutRebindEngine.mergedVsCodeKeybindings(existing: "  \n", command: "x", key: "cmd+1") != nil
+    let commentOnlyOK: Bool = ShortcutRebindEngine.mergedVsCodeKeybindings(existing: "// nothing yet\n", command: "x", key: "cmd+1") != nil
+    check("VS Code rebind treats missing, empty and comment-only files as an empty list", missingOK && emptyOK && commentOnlyOK)
+
+    let cliData = ShortcutRebindEngine.mergedAntigravityCLIKeybindings(
+        existing: "{ \"prompt.cancel\": [\"ctrl+c\"], \"other\": { \"kept\": true } }", command: "cli.cycle_mode", key: "ctrl+m")
+    var cliMerged: [String: Any] = [:]
+    if let cliData = cliData, let obj = try? JSONSerialization.jsonObject(with: cliData) as? [String: Any] {
+        cliMerged = obj
+    }
+    let cliNewValue: [String] = (cliMerged["cli.cycle_mode"] as? [String]) ?? []
+    let cliBrokenRefused: Bool = ShortcutRebindEngine.mergedAntigravityCLIKeybindings(existing: "{ broken", command: "x", key: "ctrl+m") == nil
+    let cliArrayRefused: Bool = ShortcutRebindEngine.mergedAntigravityCLIKeybindings(existing: "[1, 2]", command: "x", key: "ctrl+m") == nil
+    check("Antigravity CLI rebind keeps other entries and refuses unparseable files",
+          cliMerged.count == 3 && cliNewValue == ["ctrl+m"] && cliBrokenRefused && cliArrayRefused)
+
+    let backupDir = FileManager.default.temporaryDirectory.appendingPathComponent("keysight-selftest-\(UUID().uuidString)")
+    try? FileManager.default.createDirectory(at: backupDir, withIntermediateDirectories: true)
+    let backupTarget = backupDir.appendingPathComponent("keybindings.json")
+    try? jsoncFixture.write(to: backupTarget, atomically: true, encoding: .utf8)
+    var backupsOK = true
+    for n in 0..<7 {
+        if (try? ShortcutRebindEngine.backupConfigFile(backupTarget, keep: 5, now: Date(timeIntervalSince1970: 1_700_000_000 + Double(n)))) == nil {
+            backupsOK = false
+        }
+    }
+    let backupNames = ((try? FileManager.default.contentsOfDirectory(atPath: backupDir.path)) ?? []).filter { $0.hasSuffix(".bak") }
+    check("Rebind backups are timestamped and only the newest five are kept", backupsOK && backupNames.count == 5, "\(backupNames.count) backups")
+    try? FileManager.default.removeItem(at: backupDir)
+
+    // 16. state.json: older layouts load intact, unreadable files are kept aside (temp-folder fixtures only)
+    let stateDir = FileManager.default.temporaryDirectory.appendingPathComponent("keysight-state-selftest-\(UUID().uuidString)")
+    let oldDir = stateDir.appendingPathComponent("old")
+    let badDir = stateDir.appendingPathComponent("bad")
+    let newerDir = stateDir.appendingPathComponent("newer")
+    for dir in [oldDir, badDir, newerDir] {
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+    let oldLayout = """
+    {
+      "pinnedIDs": ["sys.lock_screen", "custom.one"],
+      "masteredIDs": ["agy.toggle_side_panel"],
+      "customShortcuts": [
+        { "id": "custom.one", "title": "One", "tokens": ["⌃", "1"], "source": "Removed Source Name" }
+      ],
+      "cards": { "sys.lock_screen": { "repetitions": 3, "easeFactor": 2.2, "totalCorrect": 7, "lastUsedDate": "2026-01-02T03:04:05Z" } },
+      "settings": { "hudOpacity": 0.8 },
+      "fieldFromAnotherRelease": 42
+    }
+    """
+    try? oldLayout.write(to: oldDir.appendingPathComponent("state.json"), atomically: true, encoding: .utf8)
+    let oldStore = PersistenceStore(dataDirectory: oldDir)
+    let oldResult = oldStore.loadWithNotice()
+    let oldState = oldResult.state
+    let oldCard: SM2CardState = oldState.cards["sys.lock_screen"] ?? SM2CardState()
+    let oldCustom: ShortcutItem? = oldState.customShortcuts.first
+    let oldListsOK: Bool = oldState.pinnedIDs == ["sys.lock_screen", "custom.one"] && oldState.masteredIDs == ["agy.toggle_side_panel"]
+    let oldCustomOK: Bool = oldState.customShortcuts.count == 1 && oldCustom?.source == ShortcutSource.custom && (oldCustom?.defaultTokens ?? []) == ["⌃", "1"]
+    let oldCardOK: Bool = oldCard.repetitions == 3 && oldCard.totalCorrect == 7 && oldCard.lastUsedDate != nil && oldCard.streak == 0
+    let oldSettingsOK: Bool = oldState.settings.hudOpacity == 0.8 && oldState.settings.holdLeftCmdDelay == KeySightSettings().holdLeftCmdDelay
+    let undecoratedVersion: Int = (try? PersistenceStore.decodeState(Data(oldLayout.utf8)))?.schemaVersion ?? -1
+    let oldVersionOK: Bool = oldResult.notice == nil && oldState.schemaVersion == PersistedState.currentSchemaVersion && undecoratedVersion == 1
+    check("State: a file with missing fields loads with its data and the defaults",
+          oldVersionOK && oldListsOK && oldCustomOK && oldCardOK && oldSettingsOK)
+    oldStore.save(oldResult.state)
+    let reloaded = PersistenceStore(dataDirectory: oldDir).loadWithNotice()
+    let savedText = (try? String(contentsOf: oldDir.appendingPathComponent("state.json"), encoding: .utf8)) ?? ""
+    let roundTripDataOK: Bool = reloaded.notice == nil && reloaded.state.cards.count == 1 && reloaded.state.pinnedIDs.count == 2
+    check("State: round trip writes schemaVersion and keeps the data", roundTripDataOK && savedText.contains("\"schemaVersion\""))
+
+    let badText = "{ \"pinnedIDs\": [\"keep.me\"], \"cards\": { truncated"
+    try? badText.write(to: badDir.appendingPathComponent("state.json"), atomically: true, encoding: .utf8)
+    let badStore = PersistenceStore(dataDirectory: badDir)
+    let badResult = badStore.loadWithNotice()
+    badStore.save(badResult.state)
+    let keptNames = ((try? FileManager.default.contentsOfDirectory(atPath: badDir.path)) ?? []).filter { $0.hasPrefix("state.corrupt-") }
+    var keptText = ""
+    if let keptName = keptNames.first {
+        keptText = (try? String(contentsOf: badDir.appendingPathComponent(keptName), encoding: .utf8)) ?? ""
+    }
+    let keptOK: Bool = keptNames.count == 1 && keptText == badText
+    check("State: an unreadable file is kept aside, reported, and survives the next save",
+          badResult.notice != nil && keptOK && badResult.state.cards.isEmpty)
+
+    try? "{ \"schemaVersion\": 99, \"masteredIDs\": [\"a.b\"] }".write(to: newerDir.appendingPathComponent("state.json"), atomically: true, encoding: .utf8)
+    let newerResult = PersistenceStore(dataDirectory: newerDir).loadWithNotice()
+    let newerCopies = ((try? FileManager.default.contentsOfDirectory(atPath: newerDir.path)) ?? []).filter { $0.hasPrefix("state.from-v99-") }
+    let newerDataOK: Bool = newerResult.state.masteredIDs == ["a.b"] && newerResult.state.schemaVersion == PersistedState.currentSchemaVersion
+    check("State: a file from a newer layout is copied before this build rewrites it",
+          newerResult.notice != nil && newerCopies.count == 1 && newerDataOK)
+    try? FileManager.default.removeItem(at: stateDir)
+
     print("=== Summary: \(passed) passed, \(failed) failed ===")
     return failed == 0 ? 0 : 1
 }

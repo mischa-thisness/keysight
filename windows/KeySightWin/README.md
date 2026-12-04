@@ -33,7 +33,7 @@ KeySightWin merges **271 curated shortcuts across 29 app & system profiles** plu
 When `KeySightWin.exe` is running, it automatically serves:
 - **Streamable HTTP MCP:** `POST http://127.0.0.1:18430/mcp`
 - **Native Zero-Python Stdio MCP:** `KeySightWin.exe --mcp` (proxies live `:18430/mcp` with full standalone config/catalog fallback)
-- **MCP Client Config Printer:** `KeySightWin.exe --mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]`
+- **MCP Client Config Printer:** `KeySightWin.exe --mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]` (HTTP snippets include the `Authorization: Bearer <token>` header every route requires; the per-install token is stored in `%USERPROFILE%\.config\keysight\agent_token` with a current-user-only ACL)
 - **REST API v1 + OpenAPI 3.1 + Agent Manifest + SSE:** `/api/v1/status`, `/api/v1/shortcuts`, `/api/v1/apps`, `/api/v1/conflicts`, `/api/v1/config`, `/api/v1/events`, `/api/v1/tool/<name>`, `/openapi.json`, `/.well-known/agent.json`.
 
 See [../../mcp/README.md](../../mcp/README.md) for full tool schemas and security guardrails.
@@ -56,6 +56,10 @@ KeySightWin.exe --mcp      # Run native zero-Python stdio MCP server
 KeySightWin.exe --mcp-config http
 ```
 
+## Saved State
+
+Pins, mastery, trainer cards, overrides, UI-created custom shortcuts and settings live in `%LOCALAPPDATA%\KeySightWin\state.json`, which carries a `SchemaVersion` field. Fields missing from an older file take their defaults, and unknown fields are ignored. If the file cannot be read, KeySight never overwrites it: it is renamed to `state.corrupt-<timestamp>.json` in the same folder, the app starts with defaults, and a notice is shown and logged. A file written by a newer version is copied to `state.from-v<N>-<timestamp>.json` before this version saves over it.
+
 ## Build & Self-Test
 
 ```powershell
@@ -64,3 +68,16 @@ dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile
 .\publish\KeySightWin.exe --self-test
 Get-Content "$env:TEMP\keysightwin-selftest.json"
 ```
+
+## Install & Launch at Logon
+
+```powershell
+.\windows\build.ps1
+.\windows\install.ps1             # per-user: %LOCALAPPDATA%\Programs\KeySight, normal rights
+.\windows\install.ps1 -Elevated   # from an elevated PowerShell: %ProgramFiles%\KeySight, elevated task
+.\windows\uninstall.ps1           # removes task, install folder and PATH entry; keeps your settings
+```
+
+`install.ps1` registers the `\KeySightWin-Tray` logon task from `windows\KeySightWin-Tray.xml` and adds the install folder (with `keysight.cmd`) to your user `PATH`. Elevation is opt-in: it lets KeySight see keystrokes in administrator windows, and the elevated task only ever starts the copy under Program Files, which only administrators can change.
+
+**Settings → Appearance & Startup → Launch KeySight at Windows Logon** is off by default and shows the real state, read when Settings opens: on when `\KeySightWin-Tray` is enabled or a per-user Startup entry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\KeySight`) exists. With the task installed, the toggle enables or disables it (an elevated task can only be changed from an elevated KeySight). Without the task, turning it on adds the Startup entry, which starts KeySight with normal rights; the app never creates an elevated task itself. Failures are shown and logged instead of being ignored.

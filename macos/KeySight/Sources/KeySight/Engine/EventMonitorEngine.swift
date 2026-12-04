@@ -226,8 +226,25 @@ public final class EventMonitorEngine {
         tryStartEventTap()
     }
 
+    /// DYLD_* variables in KeySight's environment (for example from a LaunchAgent's EnvironmentVariables or
+    /// `launchctl setenv`) can load foreign code into a build that lacks the hardened runtime, where it would
+    /// share KeySight's Accessibility grant. build.sh signs with the hardened runtime, under which dyld drops
+    /// them; this is the fallback for builds signed another way.
+    static let injectedLibraryVariables: [String] = ProcessInfo.processInfo.environment.keys
+        .filter { $0.hasPrefix("DYLD_") }
+        .sorted()
+    private var loggedInjectionRefusal = false
+
     public func tryStartEventTap() {
         guard AXIsProcessTrusted() else {
+            isEventTapActive = false
+            return
+        }
+        guard Self.injectedLibraryVariables.isEmpty else {
+            if !loggedInjectionRefusal {
+                loggedInjectionRefusal = true
+                NSLog("KeySight: not starting the keyboard event tap because %@ is set in the environment", Self.injectedLibraryVariables.joined(separator: ", "))
+            }
             isEventTapActive = false
             return
         }

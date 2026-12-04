@@ -8,10 +8,28 @@ public final class PersistenceStore: @unchecked Sendable {
     public let statusURL: URL
     public let shortcutCoachStateURL: URL
     private let ioLock = NSLock()
+    private let isDefaultStore: Bool
 
-    public init() {
-        let appSupport = FileManager.default.homeDirectoryForCurrentUser
+    /// State files that were unreadable and could not be moved aside. Nothing is written over them for
+    /// the rest of this run. Shared by every store instance (the controller loads through a second one).
+    private final class BlockedPaths: @unchecked Sendable {
+        private let lock = NSLock()
+        private var paths = Set<String>()
+        func insert(_ path: String) { lock.lock(); paths.insert(path); lock.unlock() }
+        func remove(_ path: String) { lock.lock(); paths.remove(path); lock.unlock() }
+        func contains(_ path: String) -> Bool { lock.lock(); defer { lock.unlock() }; return paths.contains(path) }
+    }
+    private static let saveBlocked = BlockedPaths()
+
+    /// True when the unreadable state file could not be preserved under another name.
+    public var isSaveBlocked: Bool { Self.saveBlocked.contains(stateURL.path) }
+
+    /// - Parameter dataDirectory: alternative folder (fixtures and tests). The default is
+    ///   `~/Library/Application Support/KeySight`.
+    public init(dataDirectory: URL? = nil) {
+        let appSupport = dataDirectory ?? FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/KeySight")
+        self.isDefaultStore = dataDirectory == nil
         self.dataDirectory = appSupport
         self.stateURL = appSupport.appendingPathComponent("state.json")
         self.statusURL = appSupport.appendingPathComponent("keysight-status.json")
@@ -20,20 +38,105 @@ public final class PersistenceStore: @unchecked Sendable {
     }
 
     public func load() -> PersistedState {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        loadWithNotice().state
+    }
 
-        if FileManager.default.fileExists(atPath: stateURL.path),
-           let data = try? Data(contentsOf: stateURL),
-           var loaded = try? decoder.decode(PersistedState.self, from: data) {
-            updateDailyStreak(&loaded)
-            return loaded
+    /// Loads state.json. `notice` is non-nil when the saved state could not be used as-is; it says what
+    /// happened and where the original file was kept. An unreadable file is never overwritten.
+    public func loadWithNotice() -> (state: PersistedState, notice: String?) {
+        let fm = FileManager.default
+        Self.saveBlocked.remove(stateURL.path)
+        guard fm.fileExists(atPath: stateURL.path) else {
+            return (freshState(), nil)
         }
 
+        let data: Data
+        do {
+            data = try Data(contentsOf: stateURL)
+        } catch {
+            // The file exists but cannot be read right now. It may be intact, so it is neither moved
+            // nor overwritten.
+            Self.saveBlocked.insert(stateURL.path)
+            let notice = "Your saved KeySight progress could not be read (\(error.localizedDescription)). Starting with defaults; nothing will be saved this session so the file stays untouched: \(stateURL.path)"
+            NSLog("KeySight: %@", notice)
+            return (freshState(), notice)
+        }
+
+        do {
+            var loaded = try Self.decodeState(data)
+            var notice: String? = nil
+            if loaded.schemaVersion > PersistedState.currentSchemaVersion {
+                notice = keepCopyOfNewerState(foundVersion: loaded.schemaVersion)
+            }
+            Self.migrate(&loaded)
+            updateDailyStreak(&loaded)
+            return (loaded, notice)
+        } catch {
+            // Unreadable content: keep the original under another name instead of overwriting it on the next save.
+            let notice: String
+            if let kept = moveAside(label: "corrupt") {
+                notice = "Your saved KeySight progress could not be read and was kept as \(kept.lastPathComponent) in \(dataDirectory.path). Starting with defaults."
+            } else {
+                Self.saveBlocked.insert(stateURL.path)
+                notice = "Your saved KeySight progress could not be read and could not be moved aside. Starting with defaults; nothing will be saved this session so the file stays untouched: \(stateURL.path)"
+            }
+            NSLog("KeySight: state file unreadable (%@). %@", String(describing: error), notice)
+            return (freshState(), notice)
+        }
+    }
+
+    /// Decodes state.json contents. Throws when the data is not a usable state object.
+    public static func decodeState(_ data: Data) throws -> PersistedState {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode(PersistedState.self, from: data)
+    }
+
+    /// Upgrades a decoded state to `PersistedState.currentSchemaVersion`, one version at a time.
+    public static func migrate(_ state: inout PersistedState) {
+        // Version 1 is the first versioned layout; a missing or invalid version means version 1.
+        if state.schemaVersion < 1 { state.schemaVersion = 1 }
+        // Future layouts: if state.schemaVersion == 1 { ...convert...; state.schemaVersion = 2 }
+        state.schemaVersion = PersistedState.currentSchemaVersion
+    }
+
+    private func freshState() -> PersistedState {
         var fresh = PersistedState()
-        importFromShortcutCoachIfPresent(&fresh)
+        if isDefaultStore { importFromShortcutCoachIfPresent(&fresh) }
         updateDailyStreak(&fresh)
         return fresh
+    }
+
+    private static func fileStamp() -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyyMMdd-HHmmss"
+        return fmt.string(from: Date())
+    }
+
+    /// Renames state.json to `state.<label>-<timestamp>.json` beside it (copy as a fallback).
+    /// Returns the new location, or nil when the file could not be preserved under another name.
+    private func moveAside(label: String) -> URL? {
+        let fm = FileManager.default
+        let target = dataDirectory.appendingPathComponent("state.\(label)-\(Self.fileStamp()).json")
+        try? fm.removeItem(at: target)
+        if (try? fm.moveItem(at: stateURL, to: target)) != nil { return target }
+        if (try? fm.copyItem(at: stateURL, to: target)) != nil { return target }
+        return nil
+    }
+
+    /// A newer KeySight wrote this file. This build saves only the fields it knows, so the original is copied first.
+    private func keepCopyOfNewerState(foundVersion: Int) -> String? {
+        let fm = FileManager.default
+        let copy = dataDirectory.appendingPathComponent("state.from-v\(foundVersion)-\(Self.fileStamp()).json")
+        try? fm.removeItem(at: copy)
+        guard (try? fm.copyItem(at: stateURL, to: copy)) != nil else {
+            NSLog("KeySight: could not copy newer-version state file")
+            return nil
+        }
+        let notice = "Your saved KeySight progress was written by a newer version (layout \(foundVersion)). A copy was kept as \(copy.lastPathComponent) in \(dataDirectory.path)."
+        NSLog("KeySight: %@", notice)
+        return notice
     }
 
     public func serializeState(_ state: PersistedState) -> Data? {
@@ -49,6 +152,7 @@ public final class PersistenceStore: @unchecked Sendable {
     }
 
     public func saveRawData(_ data: Data) {
+        if isSaveBlocked { return }
         ioLock.lock()
         defer { ioLock.unlock() }
         try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)

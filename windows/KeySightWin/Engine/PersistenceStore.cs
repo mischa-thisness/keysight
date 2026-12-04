@@ -27,28 +27,175 @@ public sealed class PersistenceStore
         PropertyNameCaseInsensitive = true
     };
 
+    private readonly string _statePath;
+    private readonly bool _isDefaultStore;
+    private volatile bool _saveBlocked;
+
+    /// <param name="statePath">Alternative state file (fixtures and tests). The default is <see cref="StatePath"/>.</param>
+    public PersistenceStore(string? statePath = null)
+    {
+        _statePath = statePath ?? StatePath;
+        _isDefaultStore = statePath == null;
+    }
+
+    /// <summary>Set by <see cref="Load"/> when the saved state could not be used as-is: what happened and
+    /// where the original file was kept. Null after a normal load.</summary>
+    public string? LoadNotice { get; private set; }
+
+    /// <summary>True when the unreadable state file could not be moved aside. Nothing is written over it
+    /// for the rest of this session.</summary>
+    public bool SaveBlocked => _saveBlocked;
+
     public PersistedState Load()
+    {
+        LoadNotice = null;
+        _saveBlocked = false;
+        try { Directory.CreateDirectory(Path.GetDirectoryName(_statePath) ?? DataDir); } catch { }
+
+        if (!File.Exists(_statePath))
+        {
+            var fresh = new PersistedState();
+            if (_isDefaultStore) ImportFromShortcutCoachIfPresent(fresh);
+            UpdateDailyStreak(fresh);
+            return fresh;
+        }
+
+        string text;
+        try
+        {
+            text = File.ReadAllText(_statePath);
+        }
+        catch (Exception ex)
+        {
+            // The file exists but cannot be read right now (locked, access denied). It may be intact,
+            // so it is neither moved nor overwritten.
+            _saveBlocked = true;
+            LoadNotice = $"Your saved KeySight progress could not be read ({ex.Message}). Starting with defaults; nothing will be saved this session so the file stays untouched: {_statePath}";
+            LogStore("PersistenceStore: " + LoadNotice);
+            return FreshFallback();
+        }
+
+        string reason;
+        try
+        {
+            var loaded = JsonSerializer.Deserialize<PersistedState>(text, JsonOpts);
+            if (loaded != null)
+            {
+                Normalize(loaded);
+                if (loaded.SchemaVersion > PersistedState.CurrentSchemaVersion)
+                    KeepCopyOfNewerState(loaded.SchemaVersion);
+                Migrate(loaded);
+                UpdateDailyStreak(loaded);
+                return loaded;
+            }
+            reason = "it does not contain a state object";
+        }
+        catch (Exception ex)
+        {
+            reason = ex.Message;
+        }
+
+        // Unreadable content: keep the original under another name instead of overwriting it on the next save.
+        string? kept = MoveAside(_statePath, "corrupt");
+        if (kept != null)
+        {
+            LoadNotice = $"Your saved KeySight progress could not be read and was kept as {Path.GetFileName(kept)} in {Path.GetDirectoryName(kept)}. Starting with defaults.";
+        }
+        else
+        {
+            _saveBlocked = true;
+            LoadNotice = $"Your saved KeySight progress could not be read and could not be moved aside. Starting with defaults; nothing will be saved this session so the file stays untouched: {_statePath}";
+        }
+        LogStore($"PersistenceStore: state file unreadable ({reason}). {LoadNotice}");
+        return FreshFallback();
+    }
+
+    /// <summary>Fixture stores stay out of the real log file.</summary>
+    private void LogStore(string msg)
+    {
+        if (_isDefaultStore) Log(msg);
+    }
+
+    private static PersistedState FreshFallback()
+    {
+        var fallback = new PersistedState();
+        UpdateDailyStreak(fallback);
+        return fallback;
+    }
+
+    /// <summary>Upgrades a decoded state to <see cref="PersistedState.CurrentSchemaVersion"/>, one version at a time.</summary>
+    internal static void Migrate(PersistedState state)
+    {
+        // Version 1 is the first versioned layout; a missing or invalid version means version 1.
+        if (state.SchemaVersion < 1) state.SchemaVersion = 1;
+        // Future layouts: if (state.SchemaVersion == 1) { ...convert...; state.SchemaVersion = 2; }
+        state.SchemaVersion = PersistedState.CurrentSchemaVersion;
+    }
+
+    /// <summary>Replaces explicit JSON nulls with the defaults the rest of the app relies on.</summary>
+    internal static void Normalize(PersistedState state)
+    {
+        state.PinnedIds ??= new();
+        state.MasteredIds ??= new();
+        state.Overrides ??= new();
+        state.CustomShortcuts ??= new();
+        state.Cards ??= new();
+        state.Settings ??= new();
+        state.LastActiveDay ??= "";
+        state.Settings.DefaultScope ??= nameof(HudScope.ActivePlus);
+        state.PinnedIds.RemoveAll(id => id == null);
+        state.MasteredIds.RemoveAll(id => id == null);
+        state.CustomShortcuts.RemoveAll(c => c == null || string.IsNullOrWhiteSpace(c.Id));
+        foreach (var c in state.CustomShortcuts)
+        {
+            c.DefaultTokens ??= new();
+            c.Keywords ??= new();
+        }
+        foreach (var key in state.Cards.Where(kv => kv.Value == null).Select(kv => kv.Key).ToList())
+            state.Cards.Remove(key);
+        foreach (var key in state.Overrides.Where(kv => kv.Value == null).Select(kv => kv.Key).ToList())
+            state.Overrides.Remove(key);
+    }
+
+    /// <summary>A newer KeySight wrote this file. This build saves only the fields it knows, so the
+    /// original is copied first.</summary>
+    private void KeepCopyOfNewerState(int foundVersion)
     {
         try
         {
-            Directory.CreateDirectory(DataDir);
-            if (!File.Exists(StatePath))
-            {
-                var fresh = new PersistedState();
-                ImportFromShortcutCoachIfPresent(fresh);
-                UpdateDailyStreak(fresh);
-                return fresh;
-            }
-            var loaded = JsonSerializer.Deserialize<PersistedState>(File.ReadAllText(StatePath), JsonOpts) ?? new PersistedState();
-            UpdateDailyStreak(loaded);
-            return loaded;
+            string dir = Path.GetDirectoryName(_statePath) ?? DataDir;
+            string copy = Path.Combine(dir, $"{Path.GetFileNameWithoutExtension(_statePath)}.from-v{foundVersion}-{DateTime.Now:yyyyMMdd-HHmmss}{Path.GetExtension(_statePath)}");
+            SafeFile.EnsureNotRedirected(copy);
+            File.Copy(_statePath, copy, overwrite: true);
+            LoadNotice = $"Your saved KeySight progress was written by a newer version (layout {foundVersion}). A copy was kept as {Path.GetFileName(copy)} in {dir}.";
+            LogStore("PersistenceStore: " + LoadNotice);
         }
-        catch
+        catch (Exception ex)
         {
-            var fallback = new PersistedState();
-            UpdateDailyStreak(fallback);
-            return fallback;
+            LogStore($"PersistenceStore: could not copy newer-version state file: {ex.Message}");
         }
+    }
+
+    /// <summary>Renames <paramref name="path"/> to <c>name.label-timestamp.ext</c> beside it (copy as a fallback).
+    /// Returns the new path, or null when the file could not be preserved under another name.</summary>
+    private static string? MoveAside(string path, string label)
+    {
+        string dir = Path.GetDirectoryName(path) ?? DataDir;
+        string target = Path.Combine(dir, $"{Path.GetFileNameWithoutExtension(path)}.{label}-{DateTime.Now:yyyyMMdd-HHmmss}{Path.GetExtension(path)}");
+        try
+        {
+            File.Move(path, target, overwrite: true);
+            return target;
+        }
+        catch { }
+        try
+        {
+            SafeFile.EnsureNotRedirected(target);
+            File.Copy(path, target, overwrite: true);
+            return target;
+        }
+        catch { }
+        return null;
     }
 
     private static void UpdateDailyStreak(PersistedState state)
@@ -109,20 +256,102 @@ public sealed class PersistenceStore
 
     public void SaveRawJson(string json)
     {
+        if (_saveBlocked) return;
         lock (_saveLock)
         {
             try
             {
-                Directory.CreateDirectory(DataDir);
-                string tmp = StatePath + ".tmp";
-                File.WriteAllText(tmp, json);
-                File.Move(tmp, StatePath, overwrite: true);
+                SafeFile.WriteAllTextAtomic(_statePath, json);
             }
             catch { }
         }
     }
 
     public string SerializeState(PersistedState state) => JsonSerializer.Serialize(state, JsonOpts);
+
+    /// <summary>
+    /// Fixture check used by --self-test. Works only inside a throwaway temp folder: an old-layout file
+    /// must load with its data intact, and an unreadable file must be kept under another name and survive
+    /// the next save.
+    /// </summary>
+    public static bool RunFixtureSelfCheck(out string detail)
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "keysightwin-state-selfcheck-" + Guid.NewGuid().ToString("N"));
+        var problems = new List<string>();
+        try
+        {
+            Directory.CreateDirectory(dir);
+
+            // 1. Layout from before SchemaVersion existed: missing fields, an unknown source name, an extra field.
+            string v1Path = Path.Combine(dir, "state.json");
+            File.WriteAllText(v1Path, """
+                {
+                  "PinnedIds": ["sys.display_off", "custom.one"],
+                  "MasteredIds": ["agy.toggle_side_panel"],
+                  "Overrides": { "pt.fancyzones_editor": ["Win", "Shift", "Z"] },
+                  "CustomShortcuts": [
+                    { "Id": "custom.one", "AppId": "layer.custom", "AppName": "Custom", "Title": "One", "Tokens": ["Ctrl", "1"], "Source": "RemovedSourceName" }
+                  ],
+                  "Cards": { "sys.display_off": { "Repetitions": 3, "EaseFactor": 2.2, "TotalCorrect": 7 } },
+                  "Settings": { "HudOpacity": 0.8, "SomeFutureSetting": true },
+                  "FieldFromAnotherRelease": 42
+                }
+                """);
+            if (JsonSerializer.Deserialize<PersistedState>(File.ReadAllText(v1Path), JsonOpts)?.SchemaVersion != 1)
+                problems.Add("missing SchemaVersion not read as version 1");
+            var store = new PersistenceStore(v1Path);
+            var old = store.Load();
+            if (store.LoadNotice != null) problems.Add("old layout raised a notice");
+            if (old.SchemaVersion != PersistedState.CurrentSchemaVersion) problems.Add("schema version not stamped");
+            if (old.PinnedIds.Count != 2 || old.MasteredIds.Count != 1 || !old.Overrides.ContainsKey("pt.fancyzones_editor")) problems.Add("pins/mastered/overrides lost");
+            if (old.CustomShortcuts.Count != 1 || old.CustomShortcuts[0].Source != ShortcutSource.Custom || old.CustomShortcuts[0].Tokens.Count != 2) problems.Add("custom shortcut lost");
+            if (!old.Cards.TryGetValue("sys.display_off", out var card) || card.Repetitions != 3 || card.TotalCorrect != 7) problems.Add("card lost");
+            if (Math.Abs(old.Settings.HudOpacity - 0.8) > 1e-9 || old.Settings.DefaultScope != nameof(HudScope.ActivePlus)) problems.Add("settings defaults wrong");
+            store.Save(old);
+            var again = new PersistenceStore(v1Path).Load();
+            if (again.PinnedIds.Count != 2 || again.Cards.Count != 1 || !File.ReadAllText(v1Path).Contains("\"SchemaVersion\": 1")) problems.Add("round trip failed");
+
+            // 2. Unreadable file: kept under another name, never overwritten.
+            string badPath = Path.Combine(dir, "bad", "state.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(badPath)!);
+            const string badText = "{ \"PinnedIds\": [\"keep.me\"], \"Cards\": { truncated";
+            File.WriteAllText(badPath, badText);
+            var badStore = new PersistenceStore(badPath);
+            var fresh = badStore.Load();
+            badStore.Save(fresh);
+            var kept = Directory.GetFiles(Path.GetDirectoryName(badPath)!, "state.corrupt-*.json");
+            if (badStore.LoadNotice == null) problems.Add("no notice for unreadable file");
+            if (kept.Length != 1 || File.ReadAllText(kept[0]) != badText) problems.Add("unreadable file not preserved");
+            if (fresh.PinnedIds.Count == 0 || fresh.Cards.Count != 0) problems.Add("fallback state not default");
+
+            // 3. JSON null where an object is expected counts as unreadable too.
+            string nullPath = Path.Combine(dir, "null", "state.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(nullPath)!);
+            File.WriteAllText(nullPath, "null");
+            var nullStore = new PersistenceStore(nullPath);
+            nullStore.Load();
+            if (nullStore.LoadNotice == null || Directory.GetFiles(Path.GetDirectoryName(nullPath)!, "state.corrupt-*.json").Length != 1) problems.Add("null state not preserved");
+
+            // 4. File from a newer layout: a copy is kept before this build rewrites it.
+            string newPath = Path.Combine(dir, "newer", "state.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(newPath)!);
+            File.WriteAllText(newPath, "{ \"SchemaVersion\": 99, \"MasteredIds\": [\"a.b\"], \"Cards\": null }");
+            var newStore = new PersistenceStore(newPath);
+            var newer = newStore.Load();
+            if (newer.MasteredIds.Count != 1 || newer.Cards == null || newStore.LoadNotice == null
+                || Directory.GetFiles(Path.GetDirectoryName(newPath)!, "state.from-v99-*.json").Length != 1) problems.Add("newer layout not copied");
+        }
+        catch (Exception ex)
+        {
+            problems.Add(ex.GetType().Name + ": " + ex.Message);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+        detail = problems.Count == 0 ? "ok" : string.Join("; ", problems);
+        return problems.Count == 0;
+    }
 
     public static void Log(string msg)
     {
@@ -131,6 +360,7 @@ public sealed class PersistenceStore
             try
             {
                 Directory.CreateDirectory(DataDir);
+                SafeFile.EnsureNotRedirected(LogPath);
                 if (File.Exists(LogPath) && new FileInfo(LogPath).Length > MaxLogBytes)
                 {
                     string rotated = LogPath + ".1";

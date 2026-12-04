@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Windows;
 
@@ -86,7 +87,7 @@ public sealed record KeyChord(KeyModifiers Modifiers, string Key, int? VirtualKe
     }
 }
 
-[JsonConverter(typeof(JsonStringEnumConverter))]
+[JsonConverter(typeof(TolerantShortcutSourceConverter))]
 public enum ShortcutSource
 {
     Curated,
@@ -105,6 +106,39 @@ public enum ShortcutSource
     Keychron,
     UserOverride,
     Custom
+}
+
+/// <summary>
+/// Writes ShortcutSource as its name (as before) and reads names case-insensitively. A name this build
+/// does not know (a source renamed or removed in another release) becomes Custom, so one stale value
+/// cannot make the whole state file unreadable.
+/// </summary>
+public sealed class TolerantShortcutSourceConverter : JsonConverter<ShortcutSource>
+{
+    public override ShortcutSource Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.String)
+            return Parse(reader.GetString());
+        if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out int n))
+            return Enum.IsDefined(typeof(ShortcutSource), n) ? (ShortcutSource)n : ShortcutSource.Custom;
+        reader.Skip();
+        return ShortcutSource.Custom;
+    }
+
+    public override void Write(Utf8JsonWriter writer, ShortcutSource value, JsonSerializerOptions options) =>
+        writer.WriteStringValue(value.ToString());
+
+    public override ShortcutSource ReadAsPropertyName(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+        Parse(reader.GetString());
+
+    public override void WriteAsPropertyName(Utf8JsonWriter writer, ShortcutSource value, JsonSerializerOptions options) =>
+        writer.WritePropertyName(value.ToString());
+
+    private static ShortcutSource Parse(string? raw) =>
+        !string.IsNullOrWhiteSpace(raw) && !char.IsDigit(raw.Trim()[0]) && raw.Trim()[0] != '-'
+        && Enum.TryParse(raw.Trim(), ignoreCase: true, out ShortcutSource parsed) && Enum.IsDefined(parsed)
+            ? parsed
+            : ShortcutSource.Custom;
 }
 
 public static class ShortcutSourceExtensions
@@ -441,12 +475,24 @@ public sealed class KeySightSettings
     public bool OnlyEssentialsInPeek { get; set; } = false;
     public double HudOpacity { get; set; } = 0.94;
     public int AutoMasterAfterUses { get; set; } = 5;
-    public bool LaunchAtLogin { get; set; } = true;
+    public bool LaunchAtLogin { get; set; } = false;
     public string DefaultScope { get; set; } = nameof(HudScope.ActivePlus);
 }
 
-public sealed class PersistedState
+public sealed class PersistedState : IJsonOnDeserializing
 {
+    /// <summary>Version of the state.json layout this build writes. Raise it together with a step in
+    /// <c>PersistenceStore.Migrate</c> whenever a field changes meaning.</summary>
+    public const int CurrentSchemaVersion = 1;
+
+    /// <summary>Files written before this field existed have the version 1 layout.</summary>
+    public int SchemaVersion { get; set; } = CurrentSchemaVersion;
+
+    /// <summary>A file without SchemaVersion predates versioning: it has the version 1 layout, whatever
+    /// <see cref="CurrentSchemaVersion"/> is by now, so <c>PersistenceStore.Migrate</c> still upgrades it.
+    /// A SchemaVersion present in the file replaces this value.</summary>
+    void IJsonOnDeserializing.OnDeserializing() => SchemaVersion = 1;
+
     public List<string> PinnedIds { get; set; } = new()
     {
         "agy.prev_next_conversation",

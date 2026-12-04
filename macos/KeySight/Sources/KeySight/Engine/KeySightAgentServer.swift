@@ -23,6 +23,11 @@ public enum KeySightSharedConfig {
     public static var keychronProfilesURL: URL { configDir.appendingPathComponent("keychron_profiles.json") }
     public static var keychronBackupsDir: URL { configDir.appendingPathComponent("keychron-backups", isDirectory: true) }
 
+    /// Per-install local API token file (mode 0600). Shared with the Python and Windows servers.
+    public static let localTokenFileName = "agent_token"
+    public static let localTokenMinLength = 32
+    public static var localTokenURL: URL { configDir.appendingPathComponent(localTokenFileName) }
+
     public static func defaultConfig() -> [String: Any] {
         [
             "hotkey_toggle_hud": "Ctrl+Alt+Win+/",
@@ -100,6 +105,78 @@ public enum KeySightSharedConfig {
         }
         let c = cfg ?? loadConfig()
         return (c["agent_remote_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    /// The user-configured `agent_remote_token` only (no environment override); "" when unset.
+    public static func configuredRemoteToken(cfg: [String: Any]? = nil) -> String {
+        let c = cfg ?? loadConfig()
+        return (c["agent_remote_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    public static func isWellFormedLocalToken(_ tok: String) -> Bool {
+        let bytes = Array(tok.utf8)
+        guard bytes.count >= localTokenMinLength else { return false }
+        return bytes.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 90) || ($0 >= 97 && $0 <= 122) }
+    }
+
+    /// Returns the per-install random token every loopback request must present, creating it on first
+    /// use (32 random bytes, hex) in an owner-only (0600) file. Returns "" only when the file can be
+    /// neither read nor created.
+    public static func loadOrCreateLocalToken() -> String {
+        fileLock.lock()
+        defer { fileLock.unlock() }
+        let url = localTokenURL
+        let path = url.path
+        for attempt in 0..<4 {
+            if let data = try? Data(contentsOf: url) {
+                let tok = (String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if isWellFormedLocalToken(tok) {
+                    if let perms = (try? FileManager.default.attributesOfItem(atPath: path))?[.posixPermissions] as? NSNumber,
+                       perms.intValue & 0o077 != 0 {
+                        try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: path)
+                    }
+                    return tok
+                }
+                if attempt < 2 {
+                    Thread.sleep(forTimeInterval: 0.05) // possibly mid-write by another process: look again
+                    continue
+                }
+                try? FileManager.default.removeItem(at: url) // empty or corrupt: regenerate
+            }
+            try? FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
+            let fd = Darwin.open(path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+            if fd < 0 {
+                if errno == EEXIST { continue } // another KeySight process just created it
+                return ""
+            }
+            var rng = SystemRandomNumberGenerator()
+            let fresh = (0..<32).map { _ in String(format: "%02x", UInt8.random(in: 0...255, using: &rng)) }.joined()
+            let line = Array((fresh + "\n").utf8)
+            let written = line.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+            Darwin.close(fd)
+            guard written == line.count else {
+                Darwin.unlink(path)
+                return ""
+            }
+            return fresh
+        }
+        return ""
+    }
+
+    /// The only config keys `keysight_config(action: "set")` may change. The `agent_*` keys that guard the
+    /// agent API itself (kill switch, port, remote access, tokens, hardware-flash opt-in) are deliberately
+    /// absent: only the user can change them, by editing config.json by hand.
+    private static let agentWritableConfigKeys: Set<String> = [
+        "hotkey_toggle_hud", "hotkey_toggle_hud_macos", "theme", "overlay_opacity", "default_scope",
+        "hold_left_cmd_peek_enabled", "hold_left_cmd_delay", "hold_left_opt_peek_enabled", "hold_left_opt_delay",
+        "live_modifier_ribbon_enabled", "mouse_to_shortcut_coach_enabled", "keystroke_echo_enabled",
+        "keystroke_echo_only_known_shortcuts", "hide_mastered_in_hud", "only_essentials_in_peek",
+        "auto_master_after_uses"
+    ]
+
+    public static func isAgentWritableConfigKey(_ key: String) -> Bool {
+        let k = key.lowercased()
+        return !k.hasPrefix("agent_") && agentWritableConfigKeys.contains(k)
     }
 
     public static func isMcpEnabled(cfg: [String: Any]? = nil) -> Bool {
@@ -256,6 +333,9 @@ public final class KeySightAgentServer: @unchecked Sendable {
     private var listenFD: Int32 = -1
     private var running = false
     private let sseLock = NSLock()
+    /// How long the on-screen flash confirmation waits before it denies on its own.
+    public static let flashConfirmTimeout: TimeInterval = 30
+    private let flashConfirmLock = NSLock()
     private var sseClients: [Int32] = []
     public private(set) var port: UInt16
 
@@ -288,6 +368,9 @@ public final class KeySightAgentServer: @unchecked Sendable {
         if running { stateLock.unlock(); return }
         running = true
         stateLock.unlock()
+
+        // Make sure the per-install token exists (owner-only) before the first request arrives.
+        _ = KeySightSharedConfig.loadOrCreateLocalToken()
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
             self?.serveLoop()
@@ -333,29 +416,43 @@ public final class KeySightAgentServer: @unchecked Sendable {
         return diff == 0
     }
 
+    /// Pure authorization decision. A Bearer token is required on every request, loopback included.
+    /// `KEYSIGHT_MCP_TOKEN` (when set) is the only accepted token; otherwise loopback callers may present
+    /// the per-install token or `agent_remote_token`, and non-loopback callers must present `agent_remote_token`.
+    public static func isAuthorized(isLoopback: Bool, bearerToken: String?, envToken: String, remoteToken: String, localToken: String) -> Bool {
+        let presented = bearerToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !presented.isEmpty else { return false }
+        if !envToken.isEmpty { return constantTimeEquals(presented, envToken) }
+
+        var ok = false
+        if !remoteToken.isEmpty && constantTimeEquals(presented, remoteToken) { ok = true }
+        if isLoopback && !localToken.isEmpty && constantTimeEquals(presented, localToken) { ok = true }
+        return ok
+    }
+
+    /// DNS-rebinding guard: true only for the exact loopback authorities a local client uses to reach this
+    /// listener. A page that reached the port through DNS rebinding sends its own hostname instead.
+    public static func isAllowedLocalHost(_ hostHeader: String?, port: UInt16) -> Bool {
+        let h = (hostHeader ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+        return h == "127.0.0.1:\(port)" || h == "localhost:\(port)" || h == "[::1]:\(port)"
+    }
+
+    public static func isJSONContentType(_ value: String?) -> Bool {
+        let main = (value ?? "").split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first.map { String($0) } ?? ""
+        return main.trimmingCharacters(in: .whitespaces).lowercased() == "application/json"
+    }
+
+    public static func isLoopbackPeer(_ remoteIP: String) -> Bool {
+        remoteIP == "127.0.0.1" || remoteIP == "::1"
+    }
+
     public static func authorizeRequest(remoteIP: String, bearerToken: String?) -> Bool {
+        let isLoopback = isLoopbackPeer(remoteIP)
         let cfg = KeySightSharedConfig.loadConfig()
         let envTok = ProcessInfo.processInfo.environment["KEYSIGHT_MCP_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let expected = KeySightSharedConfig.resolveEffectiveToken(cfg: cfg)
-        let isLoopback = (remoteIP == "127.0.0.1" || remoteIP == "::1")
-
-        if !isLoopback {
-            guard !expected.isEmpty, let tok = bearerToken?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty else {
-                return false
-            }
-            return constantTimeEquals(tok, expected)
-        }
-
-        if !envTok.isEmpty {
-            guard let tok = bearerToken?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty else {
-                return false
-            }
-            return constantTimeEquals(tok, envTok)
-        }
-        if !expected.isEmpty, let tok = bearerToken?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty {
-            return constantTimeEquals(tok, expected)
-        }
-        return true
+        let localTok = (isLoopback && envTok.isEmpty) ? KeySightSharedConfig.loadOrCreateLocalToken() : ""
+        return isAuthorized(isLoopback: isLoopback, bearerToken: bearerToken, envToken: envTok,
+                            remoteToken: KeySightSharedConfig.configuredRemoteToken(cfg: cfg), localToken: localTok)
     }
 
     // MARK: - POSIX TCP HTTP Server (127.0.0.1:18430 by default)
@@ -493,10 +590,16 @@ public final class KeySightAgentServer: @unchecked Sendable {
 
         var hasOrigin = false
         var bearerToken: String? = nil
+        var hostHeader: String? = nil
+        var contentTypeHeader: String? = nil
         for line in lines.dropFirst() where !line.isEmpty {
             let low = line.lowercased()
             if low.hasPrefix("origin:") {
                 hasOrigin = true
+            } else if low.hasPrefix("host:") {
+                hostHeader = line.dropFirst("host:".count).trimmingCharacters(in: .whitespaces)
+            } else if low.hasPrefix("content-type:") {
+                contentTypeHeader = line.dropFirst("content-type:".count).trimmingCharacters(in: .whitespaces)
             } else if low.hasPrefix("authorization:") {
                 let val = line.dropFirst("authorization:".count).trimmingCharacters(in: .whitespaces)
                 if val.lowercased().hasPrefix("bearer ") {
@@ -512,10 +615,30 @@ public final class KeySightAgentServer: @unchecked Sendable {
             return
         }
 
-        if !Self.authorizeRequest(remoteIP: remoteIP, bearerToken: bearerToken) {
+        // DNS-rebinding guard: a loopback caller must address this listener by a loopback name
+        if Self.isLoopbackPeer(remoteIP) && !Self.isAllowedLocalHost(hostHeader, port: port) {
             sendHTTP(fd: fd, status: 403, contentType: "application/json",
-                     body: Data("{\"ok\":false,\"error\":\"unauthorized_or_loopback_required\"}".utf8),
+                     body: Data("{\"ok\":false,\"error\":\"host_header_forbidden\"}".utf8),
                      extraHeaders: [:], isHead: method == "HEAD")
+            return
+        }
+
+        // Bearer token guard: required on every route, loopback included
+        if !Self.authorizeRequest(remoteIP: remoteIP, bearerToken: bearerToken) {
+            let denyBody = Self.isLoopbackPeer(remoteIP)
+                ? "{\"ok\":false,\"error\":\"unauthorized_bearer_token\",\"hint\":\"Send 'Authorization: Bearer <token>'. Run 'keysight mcp-config' to get a client snippet with the local token.\"}"
+                : "{\"ok\":false,\"error\":\"unauthorized_or_loopback_required\"}"
+            sendHTTP(fd: fd, status: 403, contentType: "application/json",
+                     body: Data(denyBody.utf8),
+                     extraHeaders: [:], isHead: method == "HEAD")
+            return
+        }
+
+        // POST bodies must be declared as JSON
+        if method == "POST" && !Self.isJSONContentType(contentTypeHeader) {
+            sendHTTP(fd: fd, status: 415, contentType: "application/json",
+                     body: Data("{\"ok\":false,\"error\":\"unsupported_media_type\",\"hint\":\"Use Content-Type: application/json.\"}".utf8),
+                     extraHeaders: [:], isHead: false)
             return
         }
 
@@ -558,6 +681,7 @@ public final class KeySightAgentServer: @unchecked Sendable {
         case 403: reason = "Forbidden"
         case 404: reason = "Not Found"
         case 405: reason = "Method Not Allowed"
+        case 415: reason = "Unsupported Media Type"
         case 503: reason = "Service Unavailable"
         default: reason = "OK"
         }
@@ -880,7 +1004,8 @@ public final class KeySightAgentServer: @unchecked Sendable {
                     "endpoint": "http://127.0.0.1:\(p)/mcp",
                     "sse_endpoint": "http://127.0.0.1:\(p)/api/v1/events",
                     "openapi_endpoint": "http://127.0.0.1:\(p)/openapi.json",
-                    "auth_configured": !KeySightSharedConfig.resolveEffectiveToken(cfg: cfg).isEmpty
+                    "auth_required": true,
+                    "auth_configured": true
                 ],
                 "config_dir": KeySightSharedConfig.configDir.path
             ]
@@ -1433,13 +1558,21 @@ public final class KeySightAgentServer: @unchecked Sendable {
                 if let first = chords.first { codeOpt = QMKKeycodeCodec.encode(chord: first) }
             }
             guard let code = codeOpt else { return (false, ["ok": false, "error": "invalid_keycode", "raw": rawKc]) }
+            guard QMKKeycodeCodec.isAgentSafeKeycode(code) else {
+                return (false, [
+                    "ok": false,
+                    "error": "keycode_not_allowed",
+                    "keycode": String(format: "0x%04X", code),
+                    "hint": "Agents may bind basic HID keys (incl. media and modifiers), modifier chords, mod-tap/layer-tap, layer switching and macros M0-M15 only. Bootloader, EEPROM, lighting, wireless and vendor keycodes must be set by the user in Keychron Studio."
+                ])
+            }
             let dec = QMKKeycodeCodec.decode(code)
             let flashEeprom = (args["flash_eeprom"] as? Bool) ?? false
             if flashEeprom && !flashAllowed {
                 return (false, [
                     "ok": false,
                     "error": "hardware_flash_disabled",
-                    "hint": "Set agent_allow_hardware_flash=true in ~/.config/keysight/config.json to allow direct USB EEPROM flashing, or omit flash_eeprom to save cleanly to keychron_profiles.json."
+                    "hint": "USB EEPROM writes are off. Only the user can turn them on, by editing agent_allow_hardware_flash in ~/.config/keysight/config.json (this API cannot change it); each flash is then confirmed on screen. Omit flash_eeprom to save to keychron_profiles.json."
                 ])
             }
 
@@ -1453,6 +1586,24 @@ public final class KeySightAgentServer: @unchecked Sendable {
                 }
                 guard row >= 0, row < QMKKeycodeCodec.matrixRows, col >= 0, col < QMKKeycodeCodec.matrixCols else {
                     return (false, ["ok": false, "error": "invalid_key_position"])
+                }
+            }
+
+            // Every EEPROM write needs the user's on-screen approval (default deny, auto-deny on timeout).
+            // Asked before anything is saved, so a declined request changes nothing.
+            if flashEeprom && controller != nil {
+                let flashTarget: String
+                if let ed = encDir {
+                    flashTarget = "Layer \(layer), rotary encoder \(ed == "cw" ? "clockwise" : "counter-clockwise")"
+                } else {
+                    flashTarget = "Layer \(layer), key r\(row)c\(col)"
+                }
+                if let denyReason = confirmHardwareFlash(target: flashTarget, keycodeHex: String(format: "0x%04X", code), keycodeName: dec.fullName) {
+                    return (false, [
+                        "ok": false,
+                        "error": denyReason,
+                        "hint": "The user did not approve this EEPROM write on screen, so nothing was saved or flashed. Omit flash_eeprom to save to keychron_profiles.json only."
+                    ])
                 }
             }
 
@@ -1478,7 +1629,7 @@ public final class KeySightAgentServer: @unchecked Sendable {
             KeySightSharedConfig.saveJSONObject(profile, to: KeySightSharedConfig.keychronProfilesURL)
 
             var flashed = false
-            var msg = "Saved to keychron_profiles.json."
+            var msg = "Saved to keychron_profiles.json (EEPROM flashing needs flash_eeprom=true, the user-set agent_allow_hardware_flash opt-in and an on-screen confirmation)."
             if flashEeprom, let ctrl = controller {
                 let sem = DispatchSemaphore(value: 0)
                 if let ed = encDir {
@@ -1520,6 +1671,39 @@ public final class KeySightAgentServer: @unchecked Sendable {
         }
     }
 
+    /// Shows a modal, floating alert on the main thread and returns `nil` only when the user explicitly
+    /// clicks "Allow This Flash". Return (default button) and the timeout deny; a second request while
+    /// one prompt is open is refused instead of stacking alerts. Returns the deny reason otherwise.
+    private func confirmHardwareFlash(target: String, keycodeHex: String, keycodeName: String) -> String? {
+        guard controller != nil else { return "hardware_flash_confirmation_unavailable" }
+        guard flashConfirmLock.try() else { return "hardware_flash_confirmation_pending" }
+        defer { flashConfirmLock.unlock() }
+
+        let ask: () -> Bool = {
+            MainActor.assumeIsolated { () -> Bool in
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Allow an AI agent to flash your keyboard?"
+                alert.informativeText = "Target: \(target)\nNew binding: \(keycodeName) (\(keycodeHex))\n\nThe change is stored on the keyboard itself and follows it to every computer. Allow it only if you asked for this change. This prompt closes without flashing after \(Int(Self.flashConfirmTimeout)) seconds."
+                alert.addButton(withTitle: "Don't Allow")      // first button: default (Return)
+                let allowButton = alert.addButton(withTitle: "Allow This Flash")
+                allowButton.keyEquivalent = ""                  // never triggered from the keyboard by accident
+                alert.window.level = .floating
+
+                let timer = Timer(timeInterval: Self.flashConfirmTimeout, repeats: false) { _ in
+                    MainActor.assumeIsolated { NSApp.abortModal() }
+                }
+                RunLoop.main.add(timer, forMode: .modalPanel)
+                NSApp.activate(ignoringOtherApps: true)
+                let response = alert.runModal()
+                timer.invalidate()
+                return response == .alertSecondButtonReturn
+            }
+        }
+        let approved = Thread.isMainThread ? ask() : DispatchQueue.main.sync(execute: ask)
+        return approved ? nil : "hardware_flash_declined"
+    }
+
     private func executeConfig(_ args: [String: Any]) -> (Bool, [String: Any]) {
         let action = ((args["action"] as? String) ?? "get").lowercased()
         var cfg = KeySightSharedConfig.loadConfig()
@@ -1542,17 +1726,16 @@ public final class KeySightAgentServer: @unchecked Sendable {
 
         if action == "set" {
             let values = (args["values"] as? [String: Any]) ?? args
-            let allowed: Set<String> = [
-                "hotkey_toggle_hud", "hotkey_toggle_hud_macos", "theme", "overlay_opacity", "default_scope",
-                "hold_left_cmd_peek_enabled", "hold_left_cmd_delay", "hold_left_opt_peek_enabled", "hold_left_opt_delay",
-                "live_modifier_ribbon_enabled", "mouse_to_shortcut_coach_enabled", "keystroke_echo_enabled",
-                "keystroke_echo_only_known_shortcuts", "hide_mastered_in_hud", "only_essentials_in_peek",
-                "auto_master_after_uses", "agent_mcp_enabled", "agent_mcp_port", "agent_allow_hardware_flash"
-            ]
             var applied: [String: Any] = [:]
+            var rejected: Set<String> = []
             for (k, v) in values {
                 let kl = k.lowercased()
-                guard allowed.contains(kl) else { continue }
+                if kl == "action" || kl == "values" { continue }
+                // agent_* guardrails (and unknown keys) are never writable through the agent API
+                guard KeySightSharedConfig.isAgentWritableConfigKey(kl) else {
+                    rejected.insert(kl)
+                    continue
+                }
                 if kl == "overlay_opacity", let d = v as? Double {
                     let cl = max(0.4, min(1.0, d)); cfg[kl] = cl; applied[kl] = cl
                 } else if kl == "auto_master_after_uses", let i = v as? Int {
@@ -1561,22 +1744,29 @@ public final class KeySightAgentServer: @unchecked Sendable {
                     cfg[kl] = v; applied[kl] = v
                 }
             }
-            KeySightSharedConfig.saveConfig(cfg)
-            runOnMain { ctrl in
-                ctrl.updateSettings { s in
-                    if let d = cfg["overlay_opacity"] as? Double { s.hudOpacity = max(0.4, min(1.0, d)) }
-                    if let ds = cfg["default_scope"] as? String { s.defaultScope = ds }
-                    if let b = cfg["hold_left_cmd_peek_enabled"] as? Bool { s.holdLeftCmdPeekEnabled = b }
-                    if let b = cfg["hold_left_opt_peek_enabled"] as? Bool { s.holdLeftOptPeekEnabled = b }
-                    if let b = cfg["live_modifier_ribbon_enabled"] as? Bool { s.liveModifierRibbonEnabled = b }
-                    if let b = cfg["mouse_to_shortcut_coach_enabled"] as? Bool { s.mouseToShortcutCoachEnabled = b }
-                    if let b = cfg["keystroke_echo_enabled"] as? Bool { s.keystrokeEchoEnabled = b }
-                    if let b = cfg["hide_mastered_in_hud"] as? Bool { s.hideMasteredInHUD = b }
-                    if let i = cfg["auto_master_after_uses"] as? Int { s.autoMasterAfterUses = max(1, min(50, i)) }
+            if !applied.isEmpty {
+                let savedCfg = cfg
+                KeySightSharedConfig.saveConfig(savedCfg)
+                runOnMain { ctrl in
+                    ctrl.updateSettings { s in
+                        if let d = savedCfg["overlay_opacity"] as? Double { s.hudOpacity = max(0.4, min(1.0, d)) }
+                        if let ds = savedCfg["default_scope"] as? String { s.defaultScope = ds }
+                        if let b = savedCfg["hold_left_cmd_peek_enabled"] as? Bool { s.holdLeftCmdPeekEnabled = b }
+                        if let b = savedCfg["hold_left_opt_peek_enabled"] as? Bool { s.holdLeftOptPeekEnabled = b }
+                        if let b = savedCfg["live_modifier_ribbon_enabled"] as? Bool { s.liveModifierRibbonEnabled = b }
+                        if let b = savedCfg["mouse_to_shortcut_coach_enabled"] as? Bool { s.mouseToShortcutCoachEnabled = b }
+                        if let b = savedCfg["keystroke_echo_enabled"] as? Bool { s.keystrokeEchoEnabled = b }
+                        if let b = savedCfg["hide_mastered_in_hud"] as? Bool { s.hideMasteredInHUD = b }
+                        if let i = savedCfg["auto_master_after_uses"] as? Int { s.autoMasterAfterUses = max(1, min(50, i)) }
+                    }
                 }
+                broadcastSSE(event: "config", payload: ["applied": applied])
             }
-            broadcastSSE(event: "config", payload: ["applied": applied])
-            return (true, ["ok": true, "applied": applied, "config": KeySightSharedConfig.redactConfig(cfg)])
+            var result: [String: Any] = ["ok": true, "applied": applied, "rejected": rejected.sorted(), "config": KeySightSharedConfig.redactConfig(cfg)]
+            if !rejected.isEmpty {
+                result["hint"] = "agent_* safety keys and unknown keys cannot be changed through this API; the user must edit ~/.config/keysight/config.json by hand."
+            }
+            return (true, result)
         }
 
         return (false, ["ok": false, "error": "invalid_action", "action": action])
@@ -1659,9 +1849,14 @@ public final class KeySightAgentServer: @unchecked Sendable {
             "security": [
                 "loopback_only_default": true,
                 "browser_origin_csrf_rejected": true,
+                "host_header_validated": true,
                 "bearer_auth_supported": true,
+                "bearer_auth_required": true,
                 "secret_redaction": true,
-                "hardware_flash_opt_in": true
+                "hardware_flash_opt_in": true,
+                "agent_guardrail_keys_read_only": true,
+                "hardware_flash_user_confirmation": true,
+                "hardware_keycode_allowlist": true
             ]
         ]
     }
@@ -1672,9 +1867,11 @@ public final class KeySightAgentServer: @unchecked Sendable {
             "info": [
                 "title": "KeySight Local Agent & MCP API",
                 "version": Self.serverVersion,
-                "description": "Loopback-only REST, SSE, and Streamable HTTP MCP API for KeySight macOS."
+                "description": "Loopback-only REST, SSE, and Streamable HTTP MCP API for KeySight macOS. Every route requires Authorization: Bearer <token>."
             ],
             "servers": [["url": "http://127.0.0.1:\(port)"]],
+            "components": ["securitySchemes": ["bearerAuth": ["type": "http", "scheme": "bearer"]]],
+            "security": [["bearerAuth": [String]()]],
             "paths": [
                 "/mcp": ["post": ["summary": "Streamable HTTP MCP JSON-RPC 2.0 endpoint"], "get": ["summary": "MCP transport metadata"]],
                 "/api/v1/status": ["get": ["summary": "Unified live KeySight status snapshot"]],
@@ -1729,13 +1926,13 @@ public final class KeySightAgentServer: @unchecked Sendable {
             "app": ["type": "string"], "shortcut_id": ["type": "string"], "answer": ["type": "string"],
             "correct": ["type": "boolean"], "quality": ["type": "integer"], "reaction_ms": ["type": "number"]
         ], required: ["action"], idempotent: false),
-        toolSpec("keysight_keychron", "Keychron Q12 HE / QMK/VIA Layer Studio", "Inspect live/saved Keychron QMK/VIA layers, update bindings (opt-in EEPROM flash), and export profiles.", [
+        toolSpec("keysight_keychron", "Keychron Q12 HE / QMK/VIA Layer Studio", "Inspect live/saved Keychron QMK/VIA layers, update layer or rotary encoder bindings (allowlisted keycodes only; EEPROM flashing needs the user-set agent_allow_hardware_flash opt-in plus an on-screen confirmation for every flash), and export cross-OS JSON profiles.", [
             "action": ["type": "string", "enum": ["status", "list_layers", "set_layer_binding", "export_profile"]],
             "layer": ["type": "integer"], "row": ["type": "integer"], "col": ["type": "integer"],
             "key": ["type": "string"], "keycode": ["type": "string"],
             "encoder_direction": ["type": "string", "enum": ["cw", "ccw"]], "flash_eeprom": ["type": "boolean"]
         ], required: ["action"], idempotent: false),
-        toolSpec("keysight_config", "Get or Update KeySight Configuration", "Read ~/.config/keysight/config.json (secrets redacted) or update preferences.", [
+        toolSpec("keysight_config", "Get or Update KeySight Configuration", "Read ~/.config/keysight/config.json (secrets redacted) or update display preferences (hotkey, theme, overlay_opacity, peek/echo toggles). The agent_* safety keys are read-only here; only the user can change them, by editing config.json.", [
             "action": ["type": "string", "enum": ["get", "set"]], "values": ["type": "object"]
         ], required: ["action"]),
         toolSpec("keysight_reload", "Reload Live Config Parsers & Custom Shortcuts", "Immediately rescan live OS/app configs, custom shortcuts, Keychron EEPROM, and live menus.", [

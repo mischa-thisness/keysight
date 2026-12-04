@@ -505,6 +505,36 @@ public sealed class SettingsWindow : Window
         _ctrl.StateChanged += _onStateChanged;
         Closed += (_, _) => _ctrl.StateChanged -= _onStateChanged;
         RefreshView();
+        _ = RefreshLogonLaunchAsync();
+    }
+
+    private LogonLaunch.Status? _logonStatus;
+
+    private async Task RefreshLogonLaunchAsync()
+    {
+        var status = await Task.Run(LogonLaunch.Query);
+        ApplyLogonStatus(status);
+    }
+
+    private async Task SetLogonLaunchAsync(bool enable)
+    {
+        var status = await Task.Run(() => LogonLaunch.SetEnabled(enable));
+        ApplyLogonStatus(status);
+    }
+
+    /// <summary>Stores the real logon state, keeps the saved setting in line with it and reports failures.</summary>
+    private void ApplyLogonStatus(LogonLaunch.Status status)
+    {
+        _logonStatus = status;
+        if (_ctrl.State.Settings.LaunchAtLogin != status.Enabled)
+            _ctrl.UpdateSettings(x => x.LaunchAtLogin = status.Enabled);
+        if (!_isDraggingSlider && !_suppressEvents) RefreshView();
+        if (status.Error != null)
+        {
+            PersistenceStore.Log("[settings] launch at logon: " + status.Error);
+            if (IsVisible)
+                System.Windows.MessageBox.Show(this, status.Error, "Launch at Logon", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
     }
 
     public void RefreshView()
@@ -553,7 +583,7 @@ public sealed class SettingsWindow : Window
             {
                 c1.Children.Add(new TextBlock
                 {
-                    Text = "Tip: Launch via elevated scheduled task \\KeySightWin-Tray (or Run as Administrator) so shortcuts work even inside elevated/Admin windows.",
+                    Text = "Tip: install with windows\\install.ps1 -Elevated from an elevated PowerShell so shortcuts also work inside elevated/Admin windows. It installs KeySight under Program Files and starts it at logon via the \\KeySightWin-Tray task.",
                     FontSize = 10.8,
                     Foreground = UiTheme.Brush("#FFD699"),
                     TextWrapping = TextWrapping.Wrap,
@@ -658,24 +688,17 @@ public sealed class SettingsWindow : Window
             var c4 = new StackPanel();
             c4.Children.Add(Toggle("Hide Mastered shortcuts in HUD", s.HideMasteredInHud, v => _ctrl.UpdateSettings(x => x.HideMasteredInHud = v)));
             c4.Children.Add(SliderRow("HUD Glass Opacity", s.HudOpacity, 0.72, 0.99, 0.01, v => $"{(int)Math.Round(v * 100)}%", v => _ctrl.UpdateSettings(x => x.HudOpacity = v)));
-            c4.Children.Add(Toggle("Launch KeySight at Windows Logon (\\KeySightWin-Tray elevated task)", s.LaunchAtLogin, v =>
+            // Shows the real logon mechanism (scheduled task or Run entry) once it has been read; the saved
+            // setting is only a fallback until then.
+            c4.Children.Add(Toggle("Launch KeySight at Windows Logon", _logonStatus?.Enabled ?? s.LaunchAtLogin, v => _ = SetLogonLaunchAsync(v)));
+            c4.Children.Add(new TextBlock
             {
-                _ctrl.UpdateSettings(x => x.LaunchAtLogin = v);
-                _ = Task.Run(() =>
-                {
-                    try
-                    {
-                        var psi = new ProcessStartInfo("schtasks.exe", $"/change /tn \"\\KeySightWin-Tray\" {(v ? "/enable" : "/disable")}")
-                        {
-                            CreateNoWindow = true,
-                            UseShellExecute = false
-                        };
-                        using var p = Process.Start(psi);
-                        p?.WaitForExit(2000);
-                    }
-                    catch { }
-                });
-            }));
+                Text = _logonStatus?.Describe() ?? "Checking the current logon setup…",
+                FontSize = 10.5,
+                Foreground = UiTheme.Brush("#8EFFFFFF"),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(24, -4, 0, 8)
+            });
             _bodyPanel.Children.Add(Card("APPEARANCE & STARTUP", "#B57BFF", c4));
         }
         finally

@@ -5,10 +5,13 @@
 # @raycast.icon ⌨️
 # @raycast.packageName KeySightWin
 
+# Installed copies (windows/install.ps1, per-user or -Elevated) first, then repository builds.
+# %LOCALAPPDATA%\KeySightWin is the app's data folder, not an install location.
 $candidates = @(
-    (Join-Path $env:LOCALAPPDATA "KeySightWin\KeySightWin.exe"),
+    (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) "Programs\KeySight\KeySightWin.exe"),
+    (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) "KeySight\KeySightWin.exe"),
     (Join-Path $PSScriptRoot "..\KeySightWin\publish\KeySightWin.exe"),
-    (Join-Path $PSScriptRoot "..\KeySightWin\bin\Release\net8.0-windows10.0.19041.0\KeySightWin.exe")
+    (Join-Path $PSScriptRoot "..\KeySightWin\bin\Release\net8.0-windows\KeySightWin.exe")
 )
 $exe = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 if ($exe) {

@@ -303,6 +303,21 @@ public static class QmkKeycodeCodec
             $"Firmware keycode 0x{code:X4}.", new() { $"0x{code:X4}" }, "Keychron", false);
     }
 
+    /// <summary>
+    /// Allowlist of QMK keycodes the agent API may bind: basic HID (incl. media, mouse and modifiers),
+    /// modifier-wrapped basic, mod-tap, layer-tap, layer-mod, layer switching and macros M0-M15.
+    /// Everything else is rejected: persistent default layer, magic, lighting, the quantum range
+    /// (bootloader, reboot, EEPROM clear) and the keyboard- and user-defined ranges.
+    /// The Studio UI is not restricted by this list.
+    /// </summary>
+    public static bool IsAgentSafeKeycode(ushort code)
+    {
+        if (code <= 0x00E7) return true;
+        if (code is >= 0x0100 and <= 0x4FFF) return (code & 0xFF) <= 0xE7;
+        if (code is >= 0x5000 and <= 0x52DF) return true;
+        return code is >= 0x7700 and <= 0x770F;
+    }
+
     public static ushort? Encode(KeyChord chord)
     {
         ushort modBits = 0;

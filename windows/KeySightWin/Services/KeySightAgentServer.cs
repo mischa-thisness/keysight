@@ -4,6 +4,9 @@ using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -12,12 +15,13 @@ using System.Windows.Threading;
 using KeySightWin.Catalog;
 using KeySightWin.Engine;
 using KeySightWin.Models;
+using KeySightWin.UI;
 
 namespace KeySightWin.Services;
 
 /// <summary>
 /// Shared cross-OS configuration and portable state files in ~/.config/keysight/
-/// (overridable via KEYSIGHT_CONFIG_DIR for isolated testing).
+/// (overridable via KEYSIGHT_CONFIG_DIR for isolated testing, except in an elevated process).
 /// </summary>
 public static class KeySightSharedConfig
 {
@@ -34,7 +38,9 @@ public static class KeySightSharedConfig
     {
         get
         {
-            var envDir = Environment.GetEnvironmentVariable("KEYSIGHT_CONFIG_DIR");
+            // Any program running as the user can set this variable, so an elevated KeySight ignores it
+            // rather than let it choose where administrator writes go.
+            var envDir = SafeFile.ProcessIsElevated ? null : Environment.GetEnvironmentVariable("KEYSIGHT_CONFIG_DIR");
             if (!string.IsNullOrWhiteSpace(envDir))
                 return Path.GetFullPath(envDir.Trim());
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config", "keysight");
@@ -46,6 +52,11 @@ public static class KeySightSharedConfig
     public static string TrainerStatsPath => Path.Combine(ConfigDir, "trainer_stats.json");
     public static string KeychronProfilesPath => Path.Combine(ConfigDir, "keychron_profiles.json");
     public static string KeychronBackupsDir => Path.Combine(ConfigDir, "keychron-backups");
+
+    /// <summary>Per-install local API token file (current-user-only ACL). Shared with the Python and macOS servers.</summary>
+    public const string LocalTokenFileName = "agent_token";
+    public const int LocalTokenMinLength = 32;
+    public static string LocalTokenPath => Path.Combine(ConfigDir, LocalTokenFileName);
 
     public static JsonObject DefaultConfig() => new()
     {
@@ -99,10 +110,7 @@ public static class KeySightSharedConfig
         {
             try
             {
-                Directory.CreateDirectory(ConfigDir);
-                string tmp = ConfigPath + ".tmp";
-                File.WriteAllText(tmp, cfg.ToJsonString(PrettyOpts) + Environment.NewLine, new UTF8Encoding(false));
-                File.Move(tmp, ConfigPath, overwrite: true);
+                SafeFile.WriteAllTextAtomic(ConfigPath, cfg.ToJsonString(PrettyOpts) + Environment.NewLine, new UTF8Encoding(false));
             }
             catch { }
         }
@@ -126,6 +134,115 @@ public static class KeySightSharedConfig
         cfg ??= LoadConfig();
         return cfg["agent_remote_token"]?.GetValue<string>()?.Trim() ?? "";
     }
+
+    /// <summary>The user-configured agent_remote_token only (no environment override); "" when unset.</summary>
+    public static string ConfiguredRemoteToken(JsonObject? cfg = null)
+    {
+        cfg ??= LoadConfig();
+        try { return cfg["agent_remote_token"]?.GetValue<string>()?.Trim() ?? ""; }
+        catch { return ""; }
+    }
+
+    public static bool IsWellFormedLocalToken(string? tok)
+    {
+        if (tok == null || tok.Length < LocalTokenMinLength) return false;
+        foreach (char c in tok)
+            if (!char.IsAsciiLetterOrDigit(c)) return false;
+        return true;
+    }
+
+    /// <summary>
+    /// Returns the per-install random token every loopback request must present, creating it on first use
+    /// (32 random bytes, hex) in a file only the current user (plus SYSTEM/Administrators) can read.
+    /// Returns "" only when the file can be neither read nor created.
+    /// </summary>
+    public static string LoadOrCreateLocalToken()
+    {
+        lock (FileLock)
+        {
+            string path = LocalTokenPath;
+            for (int attempt = 0; attempt < 4; attempt++)
+            {
+                try
+                {
+                    if (File.Exists(path))
+                    {
+                        string tok = File.ReadAllText(path).Trim();
+                        if (IsWellFormedLocalToken(tok)) return tok;
+                        if (attempt < 2) { Thread.Sleep(50); continue; } // possibly mid-write by another process
+                        File.Delete(path); // empty or corrupt: regenerate
+                    }
+                    Directory.CreateDirectory(ConfigDir);
+                    SafeFile.EnsureNotRedirected(path);
+                    string fresh =Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+                    using (var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    {
+                        var bytes = Encoding.ASCII.GetBytes(fresh + "\n");
+                        fs.Write(bytes, 0, bytes.Length);
+                    }
+                    RestrictFileToCurrentUser(path);
+                    return fresh;
+                }
+                catch (IOException) { Thread.Sleep(50); } // created or locked by another KeySight process: retry
+                catch { return ""; }
+            }
+            return "";
+        }
+    }
+
+    /// <summary>Replaces inherited permissions on the token file with current user + SYSTEM + Administrators only.</summary>
+    public static void RestrictFileToCurrentUser(string path)
+    {
+        try
+        {
+            using var id = WindowsIdentity.GetCurrent();
+            if (id.User == null || !File.Exists(path)) return;
+            var sec = new FileSecurity();
+            sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            sec.AddAccessRule(new FileSystemAccessRule(id.User, FileSystemRights.FullControl, AccessControlType.Allow));
+            sec.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), FileSystemRights.FullControl, AccessControlType.Allow));
+            sec.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), FileSystemRights.FullControl, AccessControlType.Allow));
+            new FileInfo(path).SetAccessControl(sec);
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// Token a local client (stdio proxy, --mcp-config) should send: KEYSIGHT_MCP_TOKEN, else agent_remote_token,
+    /// else the per-install token. The per-install token is only ever offered to loopback URLs.
+    /// </summary>
+    public static string ResolveClientToken(JsonObject? cfg = null, bool forLoopback = true)
+    {
+        string explicitTok = ResolveEffectiveToken(cfg);
+        if (!string.IsNullOrEmpty(explicitTok)) return explicitTok;
+        return forLoopback ? LoadOrCreateLocalToken() : "";
+    }
+
+    public static bool IsLoopbackUrl(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var u)) return false;
+        string h = u.Host.Trim('[', ']').ToLowerInvariant();
+        return h is "127.0.0.1" or "localhost" or "::1";
+    }
+
+    /// <summary>
+    /// The only config keys keysight_config(action="set") may change. The agent_* keys that guard the agent
+    /// API itself (kill switch, port, remote access, tokens, hardware-flash opt-in) are deliberately absent:
+    /// only the user can change them, by editing config.json by hand.
+    /// </summary>
+    private static readonly HashSet<string> AgentWritableConfigKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "hotkey_toggle_hud", "hotkey_toggle_hud_macos", "theme", "overlay_opacity", "default_scope",
+        "hold_left_ctrl_peek_enabled", "hold_left_ctrl_delay", "hold_left_alt_peek_enabled", "hold_left_alt_delay",
+        "live_modifier_ribbon_enabled", "mouse_to_shortcut_coach_enabled", "keystroke_echo_enabled",
+        "keystroke_echo_only_known_shortcuts", "hide_mastered_in_hud", "only_essentials_in_peek",
+        "auto_master_after_uses"
+    };
+
+    public static bool IsAgentWritableConfigKey(string? key) =>
+        !string.IsNullOrEmpty(key)
+        && !key.StartsWith("agent_", StringComparison.OrdinalIgnoreCase)
+        && AgentWritableConfigKeys.Contains(key);
 
     public static bool IsMcpEnabled(JsonObject? cfg = null)
     {
@@ -257,9 +374,7 @@ public static class KeySightSharedConfig
                     ["updated_utc"] = DateTime.UtcNow.ToString("O"),
                     ["shortcuts"] = arr
                 };
-                string tmp = CustomShortcutsPath + ".tmp";
-                File.WriteAllText(tmp, root.ToJsonString(PrettyOpts) + Environment.NewLine, new UTF8Encoding(false));
-                File.Move(tmp, CustomShortcutsPath, overwrite: true);
+                SafeFile.WriteAllTextAtomic(CustomShortcutsPath, root.ToJsonString(PrettyOpts) + Environment.NewLine, new UTF8Encoding(false));
             }
             catch { }
         }
@@ -373,10 +488,7 @@ public static class KeySightSharedConfig
         {
             try
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                string tmp = path + ".tmp";
-                File.WriteAllText(tmp, obj.ToJsonString(PrettyOpts) + Environment.NewLine, new UTF8Encoding(false));
-                File.Move(tmp, path, overwrite: true);
+                SafeFile.WriteAllTextAtomic(path, obj.ToJsonString(PrettyOpts) + Environment.NewLine, new UTF8Encoding(false));
             }
             catch { }
         }
@@ -413,6 +525,10 @@ public sealed class KeySightAgentServer : IDisposable
     private readonly ConcurrentDictionary<long, (NetworkStream Stream, SemaphoreSlim WriteLock)> _sseClients = new();
     private long _sseSeq;
     private long _lastSseBroadcastTick;
+
+    /// <summary>How long the on-screen flash confirmation waits before it denies on its own.</summary>
+    public static readonly TimeSpan FlashConfirmTimeout = TimeSpan.FromSeconds(30);
+    private static readonly SemaphoreSlim FlashConfirmGate = new(1, 1);
 
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
@@ -506,6 +622,10 @@ public sealed class KeySightAgentServer : IDisposable
             }
         }
 
+        // Make sure the per-install token exists (and is private to this user) before the first request.
+        if (!string.IsNullOrEmpty(KeySightSharedConfig.LoadOrCreateLocalToken()))
+            KeySightSharedConfig.RestrictFileToCurrentUser(KeySightSharedConfig.LocalTokenPath);
+
         PersistenceStore.Log($"[mcp] KeySightAgentServer listening on http://{(bindAddr.Equals(IPAddress.Any) ? "0.0.0.0" : "127.0.0.1")}:{Port}/mcp");
         _ = Task.Run(() => AcceptLoopAsync(_cts.Token));
     }
@@ -539,30 +659,48 @@ public sealed class KeySightAgentServer : IDisposable
         return diff == 0;
     }
 
+    /// <summary>
+    /// Pure authorization decision. A Bearer token is required on every request, loopback included.
+    /// KEYSIGHT_MCP_TOKEN (when set) is the only accepted token; otherwise loopback callers may present
+    /// the per-install token or agent_remote_token, and non-loopback callers must present agent_remote_token.
+    /// </summary>
+    public static bool IsAuthorized(bool isLoopback, string? bearerToken, string envToken, string remoteToken, string localToken)
+    {
+        string presented = bearerToken?.Trim() ?? "";
+        if (presented.Length == 0) return false;
+        if (!string.IsNullOrEmpty(envToken)) return ConstantTimeEquals(presented, envToken);
+
+        bool ok = false;
+        if (!string.IsNullOrEmpty(remoteToken)) ok |= ConstantTimeEquals(presented, remoteToken);
+        if (isLoopback && !string.IsNullOrEmpty(localToken)) ok |= ConstantTimeEquals(presented, localToken);
+        return ok;
+    }
+
+    /// <summary>
+    /// DNS-rebinding guard: true only for the exact loopback authorities a local client uses to reach this
+    /// listener. A page that reached the port through DNS rebinding sends its own hostname instead.
+    /// </summary>
+    public static bool IsAllowedLocalHost(string? hostHeader, int port)
+    {
+        string h = (hostHeader ?? "").Trim().ToLowerInvariant();
+        return h == $"127.0.0.1:{port}" || h == $"localhost:{port}" || h == $"[::1]:{port}";
+    }
+
+    public static bool IsJsonContentType(string? value)
+    {
+        string v = value ?? "";
+        int semi = v.IndexOf(';');
+        if (semi >= 0) v = v[..semi];
+        return v.Trim().Equals("application/json", StringComparison.OrdinalIgnoreCase);
+    }
+
     public static bool AuthorizeRequest(IPAddress? remoteIp, string? bearerToken)
     {
+        bool isLoopback = remoteIp != null && IPAddress.IsLoopback(remoteIp);
         var cfg = KeySightSharedConfig.LoadConfig();
         var envToken = Environment.GetEnvironmentVariable("KEYSIGHT_MCP_TOKEN")?.Trim() ?? "";
-        var expected = KeySightSharedConfig.ResolveEffectiveToken(cfg);
-        bool isLoopback = remoteIp != null && IPAddress.IsLoopback(remoteIp);
-
-        if (!isLoopback)
-        {
-            if (string.IsNullOrEmpty(expected) || string.IsNullOrEmpty(bearerToken)) return false;
-            return ConstantTimeEquals(bearerToken.Trim(), expected);
-        }
-
-        // On loopback: require Bearer token if KEYSIGHT_MCP_TOKEN env var is explicitly set,
-        // or validate it if the caller supplied an Authorization header while a token is configured.
-        if (!string.IsNullOrEmpty(envToken))
-        {
-            if (string.IsNullOrEmpty(bearerToken)) return false;
-            return ConstantTimeEquals(bearerToken.Trim(), envToken);
-        }
-        if (!string.IsNullOrEmpty(expected) && !string.IsNullOrEmpty(bearerToken))
-            return ConstantTimeEquals(bearerToken.Trim(), expected);
-
-        return true;
+        string localToken = isLoopback && string.IsNullOrEmpty(envToken) ? KeySightSharedConfig.LoadOrCreateLocalToken() : "";
+        return IsAuthorized(isLoopback, bearerToken, envToken, KeySightSharedConfig.ConfiguredRemoteToken(cfg), localToken);
     }
 
     // -----------------------------------------------------------------------
@@ -685,17 +823,41 @@ public sealed class KeySightAgentServer : IDisposable
                     return;
                 }
 
-                // 2. Loopback / Bearer Token Guard
+                // 2. DNS-Rebinding Guard: a loopback caller must address this listener by a loopback name
                 var remoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
-                if (!AuthorizeRequest(remoteIp, bearerToken))
+                bool loopbackPeer = remoteIp != null && IPAddress.IsLoopback(remoteIp);
+                reqHeaders.TryGetValue("Host", out var hostHeader);
+                if (loopbackPeer && !IsAllowedLocalHost(hostHeader, Port))
                 {
                     await WriteHttpResponseAsync(stream, 403, "application/json",
-                        Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"unauthorized_or_loopback_required\"}"),
+                        Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"host_header_forbidden\"}"),
                         null, method == "HEAD", ct).ConfigureAwait(false);
                     return;
                 }
 
-                // 3. Live SSE stream: GET /api/v1/events
+                // 3. Bearer Token Guard: required on every route, loopback included
+                if (!AuthorizeRequest(remoteIp, bearerToken))
+                {
+                    string denyBody = loopbackPeer
+                        ? "{\"ok\":false,\"error\":\"unauthorized_bearer_token\",\"hint\":\"Send 'Authorization: Bearer <token>'. Run KeySightWin.exe --mcp-config to get a client snippet with the local token.\"}"
+                        : "{\"ok\":false,\"error\":\"unauthorized_or_loopback_required\"}";
+                    await WriteHttpResponseAsync(stream, 403, "application/json",
+                        Encoding.UTF8.GetBytes(denyBody),
+                        null, method == "HEAD", ct).ConfigureAwait(false);
+                    return;
+                }
+
+                // 4. POST bodies must be declared as JSON
+                reqHeaders.TryGetValue("Content-Type", out var contentTypeHeader);
+                if (method == "POST" && !IsJsonContentType(contentTypeHeader))
+                {
+                    await WriteHttpResponseAsync(stream, 415, "application/json",
+                        Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"unsupported_media_type\",\"hint\":\"Use Content-Type: application/json.\"}"),
+                        null, false, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                // 5. Live SSE stream: GET /api/v1/events
                 if (string.Equals(routeKey, "api/v1/events", StringComparison.OrdinalIgnoreCase) && method == "GET")
                 {
                     if (!KeySightSharedConfig.IsMcpEnabled())
@@ -735,6 +897,7 @@ public sealed class KeySightAgentServer : IDisposable
             403 => "Forbidden",
             404 => "Not Found",
             405 => "Method Not Allowed",
+            415 => "Unsupported Media Type",
             503 => "Service Unavailable",
             _ => "OK"
         };
@@ -1249,7 +1412,8 @@ public sealed class KeySightAgentServer : IDisposable
                         endpoint = $"http://127.0.0.1:{Port}/mcp",
                         sse_endpoint = $"http://127.0.0.1:{Port}/api/v1/events",
                         openapi_endpoint = $"http://127.0.0.1:{Port}/openapi.json",
-                        auth_configured = !string.IsNullOrEmpty(KeySightSharedConfig.ResolveEffectiveToken(cfg))
+                        auth_required = true,
+                        auth_configured = true
                     },
                     config_dir = KeySightSharedConfig.ConfigDir
                 };
@@ -1287,7 +1451,8 @@ public sealed class KeySightAgentServer : IDisposable
                 enabled = KeySightSharedConfig.IsMcpEnabled(cfg),
                 port = Port,
                 endpoint = $"http://127.0.0.1:{Port}/mcp",
-                auth_configured = !string.IsNullOrEmpty(KeySightSharedConfig.ResolveEffectiveToken(cfg))
+                auth_required = true,
+                auth_configured = true
             },
             config_dir = KeySightSharedConfig.ConfigDir,
             hint = "Start KeySightWin.exe --tray for live HUD overlay, active-window UIA scraping, and Keychron USB HID."
@@ -2142,6 +2307,16 @@ public sealed class KeySightAgentServer : IDisposable
                     return (false, new { ok = false, error = "invalid_keycode", raw = rawKeycode });
 
                 ushort code = codeOpt.Value;
+                if (!QmkKeycodeCodec.IsAgentSafeKeycode(code))
+                {
+                    return (false, new
+                    {
+                        ok = false,
+                        error = "keycode_not_allowed",
+                        keycode = $"0x{code:X4}",
+                        hint = "Agents may bind basic HID keys (incl. media and modifiers), modifier chords, mod-tap/layer-tap, layer switching and macros M0-M15 only. Bootloader, EEPROM, lighting, wireless and vendor keycodes must be set by the user in Keychron Studio."
+                    });
+                }
                 var decoded = QmkKeycodeCodec.Decode(code);
                 bool flashEeprom = GetBool(args, "flash_eeprom", false);
 
@@ -2151,7 +2326,7 @@ public sealed class KeySightAgentServer : IDisposable
                     {
                         ok = false,
                         error = "hardware_flash_disabled",
-                        hint = "Direct USB EEPROM flashing is opt-in for safety. Set agent_allow_hardware_flash=true in ~/.config/keysight/config.json (or omit flash_eeprom to save to keychron_profiles.json safely)."
+                        hint = "USB EEPROM writes are off. Only the user can turn them on, by editing agent_allow_hardware_flash in ~/.config/keysight/config.json (this API cannot change it); each flash is then confirmed on screen. Omit flash_eeprom to save to keychron_profiles.json."
                     });
                 }
 
@@ -2170,6 +2345,25 @@ public sealed class KeySightAgentServer : IDisposable
                     }
                     if (row is < 0 or >= QmkKeycodeCodec.MatrixRows || col is < 0 or >= QmkKeycodeCodec.MatrixCols)
                         return (false, new { ok = false, error = "invalid_key_position", hint = "Provide valid row (0..5) & col (0..18), or key ('r0c1' / 'F13'), or encoder_direction ('cw'|'ccw')." });
+                }
+
+                // Every EEPROM write needs the user's on-screen approval (default deny, auto-deny on timeout).
+                // Asked before anything is saved, so a declined request changes nothing.
+                if (flashEeprom && _ctrl != null)
+                {
+                    string flashTarget = !string.IsNullOrEmpty(encDir)
+                        ? $"Layer {layer}, rotary encoder {(encDir == "cw" ? "clockwise" : "counter-clockwise")}"
+                        : $"Layer {layer}, key r{row}c{col}";
+                    var (approved, denyReason) = await ConfirmHardwareFlashAsync(flashTarget, code, decoded.FullName).ConfigureAwait(false);
+                    if (!approved)
+                    {
+                        return (false, new
+                        {
+                            ok = false,
+                            error = denyReason,
+                            hint = "The user did not approve this EEPROM write on screen, so nothing was saved or flashed. Omit flash_eeprom to save to keychron_profiles.json only."
+                        });
+                    }
                 }
 
                 // Always persist cleanly in ~/.config/keysight/keychron_profiles.json
@@ -2206,7 +2400,7 @@ public sealed class KeySightAgentServer : IDisposable
                 KeySightSharedConfig.SaveJsonObject(KeySightSharedConfig.KeychronProfilesPath, profile);
 
                 bool flashed = false;
-                string flashMsg = "Saved to keychron_profiles.json (pass flash_eeprom=true with agent_allow_hardware_flash=true to flash live USB EEPROM).";
+                string flashMsg = "Saved to keychron_profiles.json (EEPROM flashing needs flash_eeprom=true, the user-set agent_allow_hardware_flash opt-in and an on-screen confirmation).";
                 if (flashEeprom && _ctrl != null)
                 {
                     if (!string.IsNullOrEmpty(encDir))
@@ -2243,7 +2437,7 @@ public sealed class KeySightAgentServer : IDisposable
                 string fileName = $"keychron_profile_{DateTime.UtcNow:yyyy-MM-dd_HH-mm-ss}.json";
                 string exportPath = Path.Combine(KeySightSharedConfig.KeychronBackupsDir, fileName);
                 object exportObj = liveSnap != null ? liveSnap : profile;
-                File.WriteAllText(exportPath, JsonSerializer.Serialize(exportObj, PrettyJson) + Environment.NewLine, new UTF8Encoding(false));
+                SafeFile.WriteAllTextAtomic(exportPath, JsonSerializer.Serialize(exportObj, PrettyJson) + Environment.NewLine, new UTF8Encoding(false));
                 return (true, new
                 {
                     ok = true,
@@ -2255,6 +2449,31 @@ public sealed class KeySightAgentServer : IDisposable
 
             default:
                 return (false, new { ok = false, error = "invalid_action", action, supported = new[] { "status", "list_layers", "set_layer_binding", "export_profile" } });
+        }
+    }
+
+    /// <summary>
+    /// Shows the modal flash confirmation on the UI thread. Only an explicit click on "Allow" approves;
+    /// a second request while one prompt is open is refused instead of stacking dialogs.
+    /// </summary>
+    private async Task<(bool Approved, string DenyReason)> ConfirmHardwareFlashAsync(string target, ushort code, string keycodeName)
+    {
+        if (_dispatcher == null) return (false, "hardware_flash_confirmation_unavailable");
+        if (!await FlashConfirmGate.WaitAsync(0).ConfigureAwait(false))
+            return (false, "hardware_flash_confirmation_pending");
+        try
+        {
+            bool approved = await _dispatcher.InvokeAsync(() =>
+                AgentFlashConfirmDialog.Show(target, $"0x{code:X4}", keycodeName, FlashConfirmTimeout)).Task.ConfigureAwait(false);
+            return approved ? (true, "") : (false, "hardware_flash_declined");
+        }
+        catch
+        {
+            return (false, "hardware_flash_confirmation_unavailable");
+        }
+        finally
+        {
+            FlashConfirmGate.Release();
         }
     }
 
@@ -2292,21 +2511,19 @@ public sealed class KeySightAgentServer : IDisposable
         if (action == "set")
         {
             var valuesObj = args["values"] as JsonObject ?? args;
-            var allowedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-            {
-                "hotkey_toggle_hud", "hotkey_toggle_hud_macos", "theme", "overlay_opacity", "default_scope",
-                "hold_left_ctrl_peek_enabled", "hold_left_ctrl_delay", "hold_left_alt_peek_enabled", "hold_left_alt_delay",
-                "live_modifier_ribbon_enabled", "mouse_to_shortcut_coach_enabled", "keystroke_echo_enabled",
-                "keystroke_echo_only_known_shortcuts", "hide_mastered_in_hud", "only_essentials_in_peek",
-                "auto_master_after_uses", "agent_mcp_enabled", "agent_mcp_port", "agent_allow_hardware_flash"
-            };
 
             var applied = new Dictionary<string, object?>();
+            var rejected = new SortedSet<string>(StringComparer.Ordinal);
             foreach (var kv in valuesObj)
             {
                 if (kv.Key.Equals("action", StringComparison.OrdinalIgnoreCase) || kv.Key.Equals("values", StringComparison.OrdinalIgnoreCase))
                     continue;
-                if (!allowedKeys.Contains(kv.Key)) continue;
+                // agent_* guardrails (and unknown keys) are never writable through the agent API
+                if (!KeySightSharedConfig.IsAgentWritableConfigKey(kv.Key))
+                {
+                    rejected.Add(kv.Key.ToLowerInvariant());
+                    continue;
+                }
                 string key = kv.Key.ToLowerInvariant();
                 if (key == "overlay_opacity" && double.TryParse(kv.Value?.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out double op))
                 {
@@ -2320,12 +2537,6 @@ public sealed class KeySightAgentServer : IDisposable
                     cfg[key] = clamped;
                     applied[key] = clamped;
                 }
-                else if (key == "agent_mcp_port" && int.TryParse(kv.Value?.ToString(), out int prt))
-                {
-                    int clamped = Math.Clamp(prt, 1024, 65535);
-                    cfg[key] = clamped;
-                    applied[key] = clamped;
-                }
                 else if (kv.Value != null)
                 {
                     cfg[key] = kv.Value.DeepClone();
@@ -2333,9 +2544,10 @@ public sealed class KeySightAgentServer : IDisposable
                 }
             }
 
-            KeySightSharedConfig.SaveConfig(cfg);
+            if (applied.Count > 0)
+                KeySightSharedConfig.SaveConfig(cfg);
 
-            if (_ctrl != null)
+            if (_ctrl != null && applied.Count > 0)
             {
                 await RunOnUiAsync(() =>
                 {
@@ -2359,8 +2571,20 @@ public sealed class KeySightAgentServer : IDisposable
                 }).ConfigureAwait(false);
             }
 
-            BroadcastSseEvent("config", JsonSerializer.Serialize(new { applied }, CompactJson));
-            return (true, new { ok = true, applied, config = KeySightSharedConfig.RedactConfig(cfg) });
+            if (applied.Count > 0)
+                BroadcastSseEvent("config", JsonSerializer.Serialize(new { applied }, CompactJson));
+            if (rejected.Count > 0)
+            {
+                return (true, new
+                {
+                    ok = true,
+                    applied,
+                    rejected,
+                    hint = "agent_* safety keys and unknown keys cannot be changed through this API; the user must edit ~/.config/keysight/config.json by hand.",
+                    config = KeySightSharedConfig.RedactConfig(cfg)
+                });
+            }
+            return (true, new { ok = true, applied, rejected, config = KeySightSharedConfig.RedactConfig(cfg) });
         }
 
         return (false, new { ok = false, error = "invalid_action", action, supported = new[] { "get", "set" } });
@@ -2520,7 +2744,7 @@ public sealed class KeySightAgentServer : IDisposable
             }, required: new[] { "action" }, idempotent: false),
 
         ToolDef("keysight_keychron", "Keychron Q12 HE / QMK/VIA Layer Studio",
-            "Inspect live/saved Keychron QMK/VIA layers, update layer or rotary encoder bindings (with opt-in EEPROM flash guard), and export cross-OS JSON profiles.",
+            "Inspect live/saved Keychron QMK/VIA layers, update layer or rotary encoder bindings (allowlisted keycodes only; EEPROM flashing needs the user-set agent_allow_hardware_flash opt-in plus an on-screen confirmation for every flash), and export cross-OS JSON profiles.",
             new JsonObject
             {
                 ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("status", "list_layers", "set_layer_binding", "export_profile") },
@@ -2534,7 +2758,7 @@ public sealed class KeySightAgentServer : IDisposable
             }, required: new[] { "action" }, idempotent: false),
 
         ToolDef("keysight_config", "Get or Update KeySight Configuration",
-            "Read ~/.config/keysight/config.json (secrets automatically redacted) or update preferences (hotkey, theme, overlay_opacity, agent_mcp_enabled, agent_allow_hardware_flash).",
+            "Read ~/.config/keysight/config.json (secrets redacted) or update display preferences (hotkey, theme, overlay_opacity, peek/echo toggles). The agent_* safety keys are read-only here; only the user can change them, by editing config.json.",
             new JsonObject
             {
                 ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("get", "set") },
@@ -2653,9 +2877,14 @@ public sealed class KeySightAgentServer : IDisposable
         {
             loopback_only_default = true,
             browser_origin_csrf_rejected = true,
+            host_header_validated = true,
             bearer_auth_supported = true,
+            bearer_auth_required = true,
             secret_redaction = true,
-            hardware_flash_opt_in = true
+            hardware_flash_opt_in = true,
+            agent_guardrail_keys_read_only = true,
+            hardware_flash_user_confirmation = true,
+            hardware_keycode_allowlist = true
         }
     };
 
@@ -2679,9 +2908,11 @@ public sealed class KeySightAgentServer : IDisposable
             {
                 title = "KeySight Local Agent & MCP API",
                 version = ServerVersion,
-                description = "Loopback-only REST, SSE, and Streamable HTTP MCP API for KeySight shortcut overlay, auditor, SM-2 trainer, and Keychron QMK/VIA studio."
+                description = "Loopback-only REST, SSE, and Streamable HTTP MCP API for KeySight shortcut overlay, auditor, SM-2 trainer, and Keychron QMK/VIA studio. Every route requires Authorization: Bearer <token>."
             },
             servers = new[] { new { url = $"http://127.0.0.1:{Port}" } },
+            components = new { securitySchemes = new { bearerAuth = new { type = "http", scheme = "bearer" } } },
+            security = new[] { new Dictionary<string, string[]> { ["bearerAuth"] = Array.Empty<string>() } },
             paths = toolPaths
         };
     }
@@ -2696,22 +2927,133 @@ public sealed class KeySightAgentServer : IDisposable
         string url = $"http://127.0.0.1:{port}/mcp";
         string exePath = Environment.ProcessPath ?? "KeySightWin.exe";
         string c = (client ?? "http").Trim().ToLowerInvariant();
-        object obj = c switch
+        if (c is "stdio" or "claude")
         {
-            "vscode" => new { servers = new Dictionary<string, object> { ["keysight"] = new { type = "http", url } } },
-            "stdio" or "claude" => new { mcpServers = new Dictionary<string, object> { ["keysight"] = new { command = exePath, args = new[] { "--mcp" } } } },
-            _ => new { mcpServers = new Dictionary<string, object> { ["keysight"] = new { url } } }
-        };
+            // The stdio server reads the local token itself; nothing secret goes into the client config.
+            return JsonSerializer.Serialize(
+                new { mcpServers = new Dictionary<string, object> { ["keysight"] = new { command = exePath, args = new[] { "--mcp" } } } },
+                PrettyJson);
+        }
+
+        // HTTP clients must send the token on every request. The printed snippet contains it: treat it like a password.
+        var entry = new Dictionary<string, object>();
+        if (c == "vscode") entry["type"] = "http";
+        entry["url"] = url;
+        string token = KeySightSharedConfig.ResolveClientToken();
+        if (!string.IsNullOrEmpty(token))
+            entry["headers"] = new Dictionary<string, string> { ["Authorization"] = $"Bearer {token}" };
+        object obj = c == "vscode"
+            ? new { servers = new Dictionary<string, object> { ["keysight"] = entry } }
+            : new { mcpServers = new Dictionary<string, object> { ["keysight"] = entry } };
         return JsonSerializer.Serialize(obj, PrettyJson);
+    }
+
+    private enum LiveForwardOutcome { NotDelivered, Answered, Failed }
+
+    /// <summary>Connecting to the live app is quick or it is not running.</summary>
+    private static readonly TimeSpan LiveConnectTimeout = TimeSpan.FromMilliseconds(350);
+
+    /// <summary>How long a forwarded call may take (a flash waits for an on-screen confirmation).
+    /// KEYSIGHT_MCP_LIVE_TIMEOUT (seconds) overrides the 60 s default.</summary>
+    private static TimeSpan ResolveLiveCallTimeout()
+    {
+        string? raw = Environment.GetEnvironmentVariable("KEYSIGHT_MCP_LIVE_TIMEOUT");
+        if (!string.IsNullOrWhiteSpace(raw)
+            && double.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double secs)
+            && !double.IsNaN(secs))
+            return TimeSpan.FromSeconds(Math.Clamp(secs, 1.0, 3600.0));
+        return TimeSpan.FromSeconds(60);
+    }
+
+    /// <summary>
+    /// Forwards one JSON-RPC line to the running app. NotDelivered is returned only when the request was
+    /// certainly not executed there (no TCP connection, or the listener rejected it before running it);
+    /// only then may the caller use the standalone engine. Failed means the request was sent but no usable
+    /// answer came back: it may have run, so it must not be repeated locally.
+    /// </summary>
+    private static (LiveForwardOutcome Outcome, string Text) ForwardToLiveApp(
+        string baseUrl, string token, string line, TimeSpan connectTimeout, TimeSpan callTimeout)
+    {
+        // One handler per call, so "a connection was opened" always refers to this request.
+        int connected = 0;
+        using var handler = new SocketsHttpHandler
+        {
+            ConnectTimeout = connectTimeout,
+            UseProxy = false,
+            AllowAutoRedirect = false,
+            ConnectCallback = async (ctx, ct) =>
+            {
+                var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+                try
+                {
+                    await socket.ConnectAsync(ctx.DnsEndPoint, ct).ConfigureAwait(false);
+                    Interlocked.Exchange(ref connected, 1);
+                    return new NetworkStream(socket, ownsSocket: true);
+                }
+                catch
+                {
+                    socket.Dispose();
+                    throw;
+                }
+            }
+        };
+        using var http = new HttpClient(handler) { Timeout = callTimeout };
+        try
+        {
+            using var reqMsg = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/mcp")
+            {
+                Content = new StringContent(line, Encoding.UTF8, "application/json")
+            };
+            if (!string.IsNullOrEmpty(token))
+                reqMsg.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
+            using var respMsg = http.SendAsync(reqMsg).GetAwaiter().GetResult();
+            int status = (int)respMsg.StatusCode;
+            var respBody = respMsg.Content.ReadAsStringAsync().GetAwaiter().GetResult().Trim();
+            if (respMsg.IsSuccessStatusCode || status is 400 or 503)
+                return (LiveForwardOutcome.Answered, status == 202 ? "" : respBody);
+            if (status < 500)
+            {
+                // 401/403/404 and the like: whatever listens there rejected the request before running it
+                // (another user's instance, a different config dir, or not KeySight at all).
+                return (LiveForwardOutcome.NotDelivered, "");
+            }
+            return (LiveForwardOutcome.Failed,
+                $"The KeySight app answered HTTP {status}. The request may have run there; it was not retried.");
+        }
+        catch (Exception ex)
+        {
+            if (Volatile.Read(ref connected) == 0)
+                return (LiveForwardOutcome.NotDelivered, "");
+            bool timedOut = ex is OperationCanceledException;
+            return (LiveForwardOutcome.Failed, timedOut
+                ? $"The KeySight app did not answer within {callTimeout.TotalSeconds.ToString("0.#", CultureInfo.InvariantCulture)} s. The request may still complete there; it was not retried."
+                : $"The connection to the KeySight app failed after the request was sent ({ex.GetBaseException().Message}). The request may have run there; it was not retried.");
+        }
+    }
+
+    /// <summary>JSON-RPC error line for a forwarded call that failed after it was sent (null for notifications).</summary>
+    private static string? LiveErrorResponse(string line, string message)
+    {
+        JsonNode? id = null;
+        try
+        {
+            if (JsonNode.Parse(line) is JsonObject obj)
+            {
+                if (!obj.ContainsKey("id")) return null;
+                id = obj["id"]?.DeepClone();
+            }
+        }
+        catch { }
+        return Encoding.UTF8.GetString(JsonRpcErrorBytes(id, -32000, message));
     }
 
     public static int RunStdioMcp()
     {
         int port = KeySightSharedConfig.ResolvePort();
         string baseUrl = (Environment.GetEnvironmentVariable("KEYSIGHT_MCP_URL") ?? $"http://127.0.0.1:{port}").TrimEnd('/');
-        string token = KeySightSharedConfig.ResolveEffectiveToken();
-        using var handler = new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromMilliseconds(350) };
-        using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) };
+        // The per-install token is only ever sent to a loopback URL.
+        string token = KeySightSharedConfig.ResolveClientToken(forLoopback: KeySightSharedConfig.IsLoopbackUrl(baseUrl));
+        TimeSpan callTimeout = ResolveLiveCallTimeout();
         using var standalone = new KeySightAgentServer(ctrl: null, dispatcher: null, preferredPort: port);
         DateTime nextLiveProbeUtc = DateTime.MinValue;
 
@@ -2721,38 +3063,33 @@ public sealed class KeySightAgentServer : IDisposable
             line = line.Trim();
             if (string.IsNullOrEmpty(line)) continue;
 
-            // Fast path: proxy to running KeySightWin embedded HTTP MCP server (with 5s offline backoff)
-            bool handledLive = false;
+            // Fast path: proxy to the running KeySightWin embedded HTTP MCP server. The standalone engine
+            // below serves the request only when it was certainly not executed there (5 s offline backoff).
             if (DateTime.UtcNow >= nextLiveProbeUtc)
             {
-                try
+                var (outcome, text) = ForwardToLiveApp(baseUrl, token, line, LiveConnectTimeout, callTimeout);
+                if (outcome == LiveForwardOutcome.Answered)
                 {
-                    using var reqMsg = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/mcp")
+                    if (!string.IsNullOrEmpty(text))
                     {
-                        Content = new StringContent(line, Encoding.UTF8, "application/json")
-                    };
-                    if (!string.IsNullOrEmpty(token))
-                        reqMsg.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
-                    using var respMsg = http.Send(reqMsg);
-                    var respBody = respMsg.Content.ReadAsStringAsync().GetAwaiter().GetResult().Trim();
-                    if ((int)respMsg.StatusCode == 202 || string.IsNullOrEmpty(respBody))
-                    {
-                        handledLive = true;
-                    }
-                    else if (respMsg.IsSuccessStatusCode || (int)respMsg.StatusCode is 400 or 403 or 503)
-                    {
-                        Console.WriteLine(respBody);
+                        Console.WriteLine(text);
                         Console.Out.Flush();
-                        handledLive = true;
                     }
+                    continue;
                 }
-                catch
+                if (outcome == LiveForwardOutcome.Failed)
                 {
-                    nextLiveProbeUtc = DateTime.UtcNow.AddSeconds(5);
+                    // The live app received the request: never run it a second time locally.
+                    string? err = LiveErrorResponse(line, text);
+                    if (err != null)
+                    {
+                        Console.WriteLine(err);
+                        Console.Out.Flush();
+                    }
+                    continue;
                 }
+                nextLiveProbeUtc = DateTime.UtcNow.AddSeconds(5);
             }
-
-            if (handledLive) continue;
 
             // Full real offline/standalone fallback
             try

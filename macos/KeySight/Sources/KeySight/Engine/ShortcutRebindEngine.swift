@@ -542,29 +542,21 @@ public final class ShortcutRebindEngine: Sendable {
 
         let path = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/\(appFolder)/User/keybindings.json")
-        var arr: [[String: Any]] = []
-        if let raw = try? String(contentsOf: path, encoding: .utf8) {
-            try? raw.write(to: path.appendingPathExtension("keysight.bak"), atomically: true, encoding: .utf8)
-            let stripped = raw.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }.joined(separator: "\n")
-            if let d = stripped.data(using: .utf8),
-               let parsed = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] {
-                arr = parsed
+        let fm = FileManager.default
+        var existing: String? = nil
+        if fm.fileExists(atPath: path.path) {
+            guard let raw = try? String(contentsOf: path, encoding: .utf8) else {
+                return .failure(RebindError.validationFailed("Could not read \(appFolder) keybindings.json, so it was left untouched."))
             }
+            existing = raw
         }
-        var updated = false
-        for i in 0..<arr.count {
-            if (arr[i]["command"] as? String) == command {
-                arr[i]["key"] = formatted
-                updated = true
-                break
-            }
-        }
-        if !updated {
-            arr.append(["key": formatted, "command": command])
+        // Never replace a file that exists but cannot be parsed: that would drop every other binding.
+        guard let out = Self.mergedVsCodeKeybindings(existing: existing, command: command, key: formatted) else {
+            return .failure(RebindError.validationFailed("\(appFolder) keybindings.json could not be parsed, so it was left untouched. Fix the file or change this shortcut inside \(appFolder)."))
         }
         do {
-            try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let out = try JSONSerialization.data(withJSONObject: arr, options: [.prettyPrinted, .sortedKeys])
+            try fm.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if existing != nil { try Self.backupConfigFile(path) }
             try out.write(to: path, options: .atomic)
             return .success("Updated \(command) → \(formatted) in \(appFolder) keybindings.json.")
         } catch {
@@ -578,16 +570,77 @@ public final class ShortcutRebindEngine: Sendable {
         guard let raw = try? String(contentsOf: path, encoding: .utf8) else {
             return .success("No \(appFolder) keybinding override to remove.")
         }
-        let stripped = raw.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }.joined(separator: "\n")
-        guard let d = stripped.data(using: .utf8),
-              var arr = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] else {
-            return .success("No \(appFolder) keybinding override to remove.")
+        guard let out = Self.mergedVsCodeKeybindings(existing: raw, command: command, key: nil) else {
+            return .failure(RebindError.validationFailed("\(appFolder) keybindings.json could not be parsed, so it was left untouched."))
         }
-        arr.removeAll { ($0["command"] as? String) == command }
-        if let out = try? JSONSerialization.data(withJSONObject: arr, options: [.prettyPrinted, .sortedKeys]) {
-            try? out.write(to: path, options: .atomic)
+        do {
+            try Self.backupConfigFile(path)
+            try out.write(to: path, options: .atomic)
+            return .success("Removed custom \(appFolder) binding for \(command).")
+        } catch {
+            return .failure(error)
         }
-        return .success("Removed custom \(appFolder) binding for \(command).")
+    }
+
+    /// New keybindings.json contents with `command` bound to `key` (`key == nil` removes the command's
+    /// entries). Returns nil when `existing` is not a JSONC array of objects; the caller must then leave
+    /// the file untouched. Missing, empty and comment-only files count as an empty list.
+    static func mergedVsCodeKeybindings(existing: String?, command: String, key: String?) -> Data? {
+        var arr: [[String: Any]] = []
+        if let raw = existing, !JSONCText.isBlank(raw) {
+            guard let parsed = JSONCText.parse(raw) as? [[String: Any]] else { return nil }
+            arr = parsed
+        }
+        if let key = key {
+            if let idx = arr.firstIndex(where: { ($0["command"] as? String) == command }) {
+                arr[idx]["key"] = key
+            } else {
+                arr.append(["key": key, "command": command])
+            }
+        } else {
+            arr.removeAll { ($0["command"] as? String) == command }
+        }
+        return try? JSONSerialization.data(withJSONObject: arr, options: [.prettyPrinted, .sortedKeys])
+    }
+
+    /// New Antigravity CLI keybindings.json contents (`key == nil` removes the override). Returns nil when
+    /// `existing` is not a JSON object; the caller must then leave the file untouched.
+    static func mergedAntigravityCLIKeybindings(existing: String?, command: String, key: String?) -> Data? {
+        var dict: [String: Any] = [:]
+        if let raw = existing, !JSONCText.isBlank(raw) {
+            guard let parsed = JSONCText.parse(raw) as? [String: Any] else { return nil }
+            dict = parsed
+        }
+        if let key = key {
+            dict[command] = [key]
+        } else {
+            dict.removeValue(forKey: command)
+        }
+        return try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys])
+    }
+
+    /// Copies `path` to `<name>.keysight.<timestamp>.bak` beside it and keeps only the newest `keep` copies.
+    @discardableResult
+    static func backupConfigFile(_ path: URL, keep: Int = 5, now: Date = Date()) throws -> URL {
+        let fm = FileManager.default
+        let stamp = DateFormatter()
+        stamp.locale = Locale(identifier: "en_US_POSIX")
+        stamp.dateFormat = "yyyyMMdd-HHmmss-SSS"
+        let prefix = path.lastPathComponent + ".keysight."
+        let suffix = ".bak"
+        let dir = path.deletingLastPathComponent()
+        let dest = dir.appendingPathComponent(prefix + stamp.string(from: now) + suffix)
+        if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
+        try fm.copyItem(at: path, to: dest)
+        let backups = ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? [])
+            .filter { $0.hasPrefix(prefix) && $0.hasSuffix(suffix) && $0.count > prefix.count + suffix.count }
+            .sorted()
+        if backups.count > keep {
+            for old in backups.prefix(backups.count - keep) {
+                try? fm.removeItem(at: dir.appendingPathComponent(old))
+            }
+        }
+        return dest
     }
 
     // MARK: - Backend 7: Antigravity CLI keybindings.json
@@ -604,17 +657,23 @@ public final class ShortcutRebindEngine: Sendable {
         parts.append(chord.key.lowercased())
 
         let path = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/antigravity-cli/keybindings.json")
-        var dict: [String: [String]] = [:]
-        if let data = try? Data(contentsOf: path),
-           let loaded = try? JSONSerialization.jsonObject(with: data) as? [String: [String]] {
-            dict = loaded
+        let formatted = parts.joined(separator: "+")
+        let fm = FileManager.default
+        var existing: String? = nil
+        if fm.fileExists(atPath: path.path) {
+            guard let raw = try? String(contentsOf: path, encoding: .utf8) else {
+                return .failure(RebindError.validationFailed("Could not read the Antigravity CLI keybindings.json, so it was left untouched."))
+            }
+            existing = raw
         }
-        dict[command] = [parts.joined(separator: "+")]
+        guard let out = Self.mergedAntigravityCLIKeybindings(existing: existing, command: command, key: formatted) else {
+            return .failure(RebindError.validationFailed("The Antigravity CLI keybindings.json could not be parsed, so it was left untouched."))
+        }
         do {
-            try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let out = try JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys])
+            try fm.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if existing != nil { try Self.backupConfigFile(path) }
             try out.write(to: path, options: .atomic)
-            return .success("Saved \(command) → \(parts.joined(separator: "+")) in ~/.gemini/antigravity-cli/keybindings.json.")
+            return .success("Saved \(command) → \(formatted) in ~/.gemini/antigravity-cli/keybindings.json.")
         } catch {
             return .failure(error)
         }
@@ -622,15 +681,19 @@ public final class ShortcutRebindEngine: Sendable {
 
     private func removeAntigravityCLIBinding(command: String) -> Result<String, Error> {
         let path = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/antigravity-cli/keybindings.json")
-        guard let data = try? Data(contentsOf: path),
-              var dict = try? JSONSerialization.jsonObject(with: data) as? [String: [String]] else {
+        guard let raw = try? String(contentsOf: path, encoding: .utf8) else {
             return .success("No CLI override to remove.")
         }
-        dict.removeValue(forKey: command)
-        if let out = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]) {
-            try? out.write(to: path, options: .atomic)
+        guard let out = Self.mergedAntigravityCLIKeybindings(existing: raw, command: command, key: nil) else {
+            return .failure(RebindError.validationFailed("The Antigravity CLI keybindings.json could not be parsed, so it was left untouched."))
         }
-        return .success("Reset Antigravity CLI binding for \(command).")
+        do {
+            try Self.backupConfigFile(path)
+            try out.write(to: path, options: .atomic)
+            return .success("Reset Antigravity CLI binding for \(command).")
+        } catch {
+            return .failure(error)
+        }
     }
 
     // MARK: - Open Native App Shortcut Settings Helpers

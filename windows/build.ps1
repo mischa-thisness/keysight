@@ -3,6 +3,8 @@
 .SYNOPSIS
     Build and publish KeySightWin (.NET 8 WPF single-file) into windows/KeySightWin/publish.
     Supports live hot-redeploy via publish_stage when -RestartTray is passed.
+    This is a development build inside the repository. To install it (and to run it at logon,
+    optionally elevated) use windows/install.ps1, which copies it out of the repository first.
 #>
 param(
     [switch]$RestartTray
@@ -21,6 +23,15 @@ Write-Host "==> Publishing KeySightWin to $stageDir ..."
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
 
 if ($RestartTray) {
+    . (Join-Path $PSScriptRoot 'install-helpers.ps1')
+    $task = Get-KeySightTask
+    $taskExe = Get-KeySightTaskExe $task
+    if ($taskExe -and -not (Test-SameDir $taskExe (Join-Path $publishDir 'KeySightWin.exe'))) {
+        Write-Warning "\KeySightWin-Tray starts $taskExe, not this build. Run .\windows\install.ps1 (add -Elevated if it was installed elevated) to update the installed copy."
+    }
+    elseif ($task -and $task.Principal.RunLevel -eq 'Highest') {
+        Write-Warning "\KeySightWin-Tray runs elevated from the repository's publish folder, which any program running as you can modify. Re-install with .\windows\install.ps1 -Elevated from an elevated PowerShell."
+    }
     Write-Host "==> Stopping \KeySightWin-Tray ..."
     schtasks /End /TN "\KeySightWin-Tray" 2>$null | Out-Null
     Get-Process KeySightWin -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue

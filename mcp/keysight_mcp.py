@@ -5,7 +5,9 @@ keysight_mcp.py — Universal Zero-Dependency Stdio & Streamable HTTP MCP Server
 Pure Python 3.9+ stdlib (zero pip packages required). Works on macOS, Windows 11, and Linux:
   1. Fast Path (Live Desktop App): Proxies MCP JSON-RPC 2.0 to the embedded Streamable HTTP MCP
      endpoint inside KeySight.app (macOS) or KeySightWin.exe (Windows) at http://127.0.0.1:18430/mcp
-     (override via KEYSIGHT_MCP_URL / KEYSIGHT_MCP_PORT and optional KEYSIGHT_MCP_TOKEN).
+     (override via KEYSIGHT_MCP_URL / KEYSIGHT_MCP_PORT and optional KEYSIGHT_MCP_TOKEN). Every HTTP route
+     requires "Authorization: Bearer <token>"; the per-install token in ~/.config/keysight/agent_token is
+     created on first run and picked up automatically by this proxy and by --print-config.
   2. Standalone / Headless Mode (App Closed or --http): Full real catalog, live config parsers,
      conflict auditor, custom shortcuts CRUD, SM-2 spaced-repetition trainer, Keychron QMK/VIA
      profile studio, and config store backed by ~/.config/keysight/ (override via KEYSIGHT_CONFIG_DIR).
@@ -22,11 +24,15 @@ import argparse
 import copy
 import datetime
 import hmac
+import http.client
+import io
 import json
 import os
 import platform
 import re
+import secrets
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -84,6 +90,73 @@ HID_LABELS: Dict[int, str] = {
 }
 LABEL_TO_HID: Dict[str, int] = {v.upper(): k for k, v in HID_LABELS.items()}
 LABEL_TO_HID.update({"SLASH": 0x38, "RETURN": 0x28, "ESCAPE": 0x29, "KC_MUTE": 0xA8, "KC_VOLU": 0xA9, "KC_VOLD": 0xAA, "KC_NO": 0x00, "KC_TRNS": 0x01})
+
+# Per-install local API token file (inside the KeySight config directory, owner-only permissions).
+LOCAL_TOKEN_FILENAME = "agent_token"
+LOCAL_TOKEN_MIN_LENGTH = 32
+
+
+def is_well_formed_local_token(tok: str) -> bool:
+    return len(tok) >= LOCAL_TOKEN_MIN_LENGTH and tok.isascii() and tok.isalnum()
+
+
+# Config keys that guard the agent API itself (kill switch, port, remote access, tokens, hardware
+# flash opt-in). They are never writable through keysight_config(action="set"): only the user can
+# change them, by editing config.json by hand.
+AGENT_GUARDED_CONFIG_PREFIX = "agent_"
+
+
+def is_agent_writable_config_key(key: str) -> bool:
+    k = str(key).lower()
+    return k in DEFAULT_CONFIG and not k.startswith(AGENT_GUARDED_CONFIG_PREFIX)
+
+
+def is_agent_safe_keycode(code: int) -> bool:
+    """Allowlist of QMK keycodes an agent may bind: basic HID (incl. media, mouse and modifiers),
+    modifier-wrapped basic, mod-tap, layer-tap, layer-mod, layer switching and macros M0-M15.
+    Everything else is rejected: persistent default layer, magic, lighting, the quantum range
+    (bootloader, reboot, EEPROM clear) and the keyboard- and user-defined ranges."""
+    if not (0 <= code <= 0xFFFF):
+        return False
+    if code <= 0x00E7:
+        return True
+    if 0x0100 <= code <= 0x4FFF:
+        return (code & 0xFF) <= 0xE7
+    if 0x5000 <= code <= 0x52DF:
+        return True
+    return 0x7700 <= code <= 0x770F
+
+
+def is_allowed_local_host(host_header: Optional[str], port: int) -> bool:
+    """True only for the exact loopback authorities a local client uses to reach this listener.
+    A page that reached the port through DNS rebinding sends its own hostname here instead."""
+    h = (host_header or "").strip().lower()
+    return h in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}")
+
+
+def is_json_content_type(value: Optional[str]) -> bool:
+    return (value or "").split(";", 1)[0].strip().lower() == "application/json"
+
+
+def is_loopback_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def token_matches(presented: str, accepted: List[str]) -> bool:
+    """Constant-time comparison of a presented bearer token against every accepted token."""
+    if not presented:
+        return False
+    ok = False
+    pb = presented.encode("utf-8")
+    for cand in accepted:
+        if cand and hmac.compare_digest(pb, cand.encode("utf-8")):
+            ok = True
+    return ok
+
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "hotkey_toggle_hud": "Ctrl+Alt+Win+/",
@@ -408,11 +481,88 @@ class KeySightStore:
             return DEFAULT_PORT
 
     def resolve_token(self, cfg: Optional[Dict[str, Any]] = None) -> str:
+        """Explicitly configured token (KEYSIGHT_MCP_TOKEN, else agent_remote_token); '' when unset."""
         env_t = os.environ.get("KEYSIGHT_MCP_TOKEN", "").strip()
         if env_t:
             return env_t
         c = cfg if cfg is not None else self.load_config()
         return str(c.get("agent_remote_token", "") or "").strip()
+
+    @property
+    def local_token_path(self) -> Path:
+        return self.config_dir / LOCAL_TOKEN_FILENAME
+
+    def load_or_create_local_token(self) -> str:
+        """Per-install random token required on every loopback request. Stored in an owner-only
+        file (0600 on POSIX; on Windows it inherits the user-profile ACL and the native app
+        re-applies a current-user-only ACL). Returns '' only if the file cannot be read or written."""
+        path = self.local_token_path
+        with self._lock:
+            for attempt in range(4):
+                try:
+                    tok = path.read_text(encoding="utf-8").strip()
+                except FileNotFoundError:
+                    tok = None
+                except OSError:
+                    time.sleep(0.05)  # locked by another KeySight process that is writing it
+                    continue
+                if tok is not None:
+                    if is_well_formed_local_token(tok):
+                        if os.name == "posix":
+                            try:
+                                if stat.S_IMODE(os.stat(path).st_mode) & 0o077:
+                                    os.chmod(path, 0o600)
+                            except OSError:
+                                pass
+                        return tok
+                    if attempt < 2:
+                        time.sleep(0.05)  # possibly mid-write by another process: look again
+                        continue
+                    try:
+                        os.remove(path)  # empty or corrupt: regenerate
+                    except OSError:
+                        return ""
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                except FileExistsError:
+                    continue
+                except OSError:
+                    return ""
+                try:
+                    fresh = secrets.token_hex(32)
+                    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                        fh.write(fresh + "\n")
+                    return fresh
+                except OSError:
+                    return ""
+            return ""
+
+    def accepted_tokens(self, cfg: Optional[Dict[str, Any]], is_loopback: bool) -> List[str]:
+        """Tokens the HTTP server accepts. KEYSIGHT_MCP_TOKEN (when set) is the only accepted token.
+        Otherwise loopback callers may present the per-install token or agent_remote_token, and
+        non-loopback callers must present agent_remote_token."""
+        env_t = os.environ.get("KEYSIGHT_MCP_TOKEN", "").strip()
+        if env_t:
+            return [env_t]
+        c = cfg if cfg is not None else self.load_config()
+        out: List[str] = []
+        remote = str(c.get("agent_remote_token", "") or "").strip()
+        if remote:
+            out.append(remote)
+        if is_loopback:
+            local = self.load_or_create_local_token()
+            if local:
+                out.append(local)
+        return out
+
+    def resolve_client_token(self, cfg: Optional[Dict[str, Any]] = None, for_loopback: bool = True) -> str:
+        """Token a local client (stdio proxy, --print-config) should send. The per-install token is
+        only ever offered to loopback URLs."""
+        explicit = self.resolve_token(cfg)
+        if explicit:
+            return explicit
+        return self.load_or_create_local_token() if for_loopback else ""
 
     def redact_config(self, cfg: Dict[str, Any]) -> Dict[str, Any]:
         out = copy.deepcopy(cfg)
@@ -760,7 +910,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
               "reaction_ms": {"type": "number"},
           }, required=["action"], idempotent=False),
     _tool("keysight_keychron", "Keychron Q12 HE / QMK/VIA Layer Studio",
-          "Inspect Keychron QMK/VIA layers, update layer/encoder bindings (opt-in EEPROM flash guard), and export cross-OS JSON profiles.",
+          "Inspect live/saved Keychron QMK/VIA layers, update layer or rotary encoder bindings (allowlisted keycodes only; EEPROM flashing needs the user-set agent_allow_hardware_flash opt-in plus an on-screen confirmation for every flash), and export cross-OS JSON profiles.",
           {
               "action": {"type": "string", "enum": ["status", "list_layers", "set_layer_binding", "export_profile"]},
               "layer": {"type": "integer", "minimum": 0, "maximum": 7},
@@ -772,7 +922,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
               "flash_eeprom": {"type": "boolean"},
           }, required=["action"], idempotent=False),
     _tool("keysight_config", "Get or Update KeySight Configuration",
-          "Read ~/.config/keysight/config.json (secrets redacted) or update preferences (hotkey, theme, overlay_opacity, agent_mcp_enabled, agent_allow_hardware_flash).",
+          "Read ~/.config/keysight/config.json (secrets redacted) or update display preferences (hotkey, theme, overlay_opacity, peek/echo toggles). The agent_* safety keys are read-only here; only the user can change them, by editing config.json.",
           {"action": {"type": "string", "enum": ["get", "set"]}, "values": {"type": "object"}}, required=["action"]),
     _tool("keysight_reload", "Reload Live Config Parsers & Custom Shortcuts",
           "Immediately reload live config parsers and custom shortcuts.",
@@ -848,7 +998,8 @@ class KeySightMcpEngine:
                 "endpoint": f"http://127.0.0.1:{self.port}/mcp",
                 "sse_endpoint": f"http://127.0.0.1:{self.port}/api/v1/events",
                 "openapi_endpoint": f"http://127.0.0.1:{self.port}/openapi.json",
-                "auth_configured": bool(self.store.resolve_token(cfg)),
+                "auth_required": True,
+                "auth_configured": True,
             },
             "config_dir": str(self.store.config_dir),
         }
@@ -1296,11 +1447,18 @@ class KeySightMcpEngine:
                 code = encode_qmk_keycode(raw_kc)
                 if code is None:
                     return False, {"ok": False, "error": "invalid_or_missing_keycode", "raw": raw_kc}
+                if not is_agent_safe_keycode(code):
+                    return False, {
+                        "ok": False,
+                        "error": "keycode_not_allowed",
+                        "keycode": f"0x{code:04X}",
+                        "hint": "Agents may bind basic HID keys (incl. media and modifiers), modifier chords, mod-tap/layer-tap, layer switching and macros M0-M15 only. Bootloader, EEPROM, lighting, wireless and vendor keycodes must be set by the user in Keychron Studio.",
+                    }
                 if bool(args.get("flash_eeprom", False)) and not flash_allowed:
                     return False, {
                         "ok": False,
                         "error": "hardware_flash_disabled",
-                        "hint": "Set agent_allow_hardware_flash=true in ~/.config/keysight/config.json to allow USB EEPROM writes, or omit flash_eeprom to save cleanly to keychron_profiles.json.",
+                        "hint": "USB EEPROM writes are off. Only the user can turn them on, by editing agent_allow_hardware_flash in ~/.config/keysight/config.json (this API cannot change it); each flash is then confirmed on screen. Omit flash_eeprom to save to keychron_profiles.json.",
                     }
 
                 layers = prof.setdefault("layers", [])
@@ -1352,25 +1510,33 @@ class KeySightMcpEngine:
                 return True, {"ok": True, "config": self.store.redact_config(cfg)}
             if action == "set":
                 values = args.get("values") if isinstance(args.get("values"), dict) else args
-                allowed = set(DEFAULT_CONFIG.keys()) - {"agent_remote_token", "agent_allow_remote"}
                 applied: Dict[str, Any] = {}
+                rejected: List[str] = []
                 for k, v in values.items():
                     if k in ("action", "values"):
                         continue
-                    kl = k.lower()
-                    if kl not in allowed:
+                    kl = str(k).lower()
+                    if not is_agent_writable_config_key(kl):
+                        # agent_* guardrails (and unknown keys) are never writable through the agent API
+                        rejected.append(kl)
                         continue
-                    if kl == "overlay_opacity":
-                        v = max(0.4, min(1.0, float(v)))
-                    elif kl == "auto_master_after_uses":
-                        v = max(1, min(50, int(v)))
-                    elif kl == "agent_mcp_port":
-                        v = max(1024, min(65535, int(v)))
+                    try:
+                        if kl == "overlay_opacity":
+                            v = max(0.4, min(1.0, float(v)))
+                        elif kl == "auto_master_after_uses":
+                            v = max(1, min(50, int(v)))
+                    except (TypeError, ValueError):
+                        rejected.append(kl)
+                        continue
                     cfg[kl] = v
                     applied[kl] = v
-                self.store.save_config(cfg)
-                self.store.emit_sse("config", {"applied": applied})
-                return True, {"ok": True, "applied": applied, "config": self.store.redact_config(cfg)}
+                if applied:
+                    self.store.save_config(cfg)
+                    self.store.emit_sse("config", {"applied": applied})
+                res: Dict[str, Any] = {"ok": True, "applied": applied, "rejected": sorted(rejected), "config": self.store.redact_config(cfg)}
+                if rejected:
+                    res["hint"] = "agent_* safety keys and unknown keys cannot be changed through this API; the user must edit ~/.config/keysight/config.json by hand."
+                return True, res
             return False, {"ok": False, "error": "invalid_action", "action": action}
 
         if name == "keysight_reload":
@@ -1514,9 +1680,14 @@ class KeySightMcpEngine:
             "security": {
                 "loopback_only_default": True,
                 "browser_origin_csrf_rejected": True,
+                "host_header_validated": True,
                 "bearer_auth_supported": True,
+                "bearer_auth_required": True,
                 "secret_redaction": True,
                 "hardware_flash_opt_in": True,
+                "agent_guardrail_keys_read_only": True,
+                "hardware_flash_user_confirmation": True,
+                "hardware_keycode_allowlist": True,
             },
         }
 
@@ -1526,9 +1697,11 @@ class KeySightMcpEngine:
             "info": {
                 "title": "KeySight Local Agent & MCP API",
                 "version": SERVER_VERSION,
-                "description": "Loopback-only REST, SSE, and Streamable HTTP MCP API for KeySight.",
+                "description": "Loopback-only REST, SSE, and Streamable HTTP MCP API for KeySight. Every route requires Authorization: Bearer <token>.",
             },
             "servers": [{"url": f"http://127.0.0.1:{self.port}"}],
+            "components": {"securitySchemes": {"bearerAuth": {"type": "http", "scheme": "bearer"}}},
+            "security": [{"bearerAuth": []}],
             "paths": {
                 "/mcp": {"post": {"summary": "Streamable HTTP MCP JSON-RPC 2.0 endpoint"}, "get": {"summary": "MCP transport metadata"}},
                 "/api/v1/status": {"get": {"summary": "Unified KeySight status snapshot"}},
@@ -1575,25 +1748,32 @@ def make_http_server(host: str, port: int, engine: KeySightMcpEngine) -> Threadi
                 self._send_json(403, {"ok": False, "error": "browser_origin_forbidden"})
                 return False
 
-            # 2. Loopback / constant-time Bearer token enforcement
             remote_ip = self.client_address[0] if self.client_address else ""
             is_loopback = remote_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+            # 2. DNS-rebinding guard: a loopback caller must address this listener by a loopback name
+            if is_loopback and not is_allowed_local_host(self.headers.get("Host"), self.server.server_address[1]):
+                self._send_json(403, {"ok": False, "error": "host_header_forbidden"})
+                return False
+
+            # 3. Bearer token on every route (constant-time), loopback included
             auth_hdr = (self.headers.get("Authorization") or "").strip()
             bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
-            cfg = engine.store.load_config()
-            env_tok = os.environ.get("KEYSIGHT_MCP_TOKEN", "").strip()
-            expected = engine.store.resolve_token(cfg)
-
-            if not is_loopback:
-                if not expected or not bearer or not hmac.compare_digest(bearer, expected):
+            accepted = engine.store.accepted_tokens(engine.store.load_config(), is_loopback)
+            if not token_matches(bearer, accepted):
+                if is_loopback:
+                    self._send_json(403, {
+                        "ok": False,
+                        "error": "unauthorized_bearer_token",
+                        "hint": "Send 'Authorization: Bearer <token>'. Run --print-config to get a client snippet with the local token.",
+                    })
+                else:
                     self._send_json(403, {"ok": False, "error": "unauthorized_or_loopback_required"})
-                    return False
-            elif env_tok:
-                if not bearer or not hmac.compare_digest(bearer, env_tok):
-                    self._send_json(403, {"ok": False, "error": "unauthorized_bearer_token"})
-                    return False
-            elif expected and bearer and not hmac.compare_digest(bearer, expected):
-                self._send_json(403, {"ok": False, "error": "unauthorized_bearer_token"})
+                return False
+
+            # 4. POST bodies must be declared as JSON
+            if self.command == "POST" and not is_json_content_type(self.headers.get("Content-Type")):
+                self._send_json(415, {"ok": False, "error": "unsupported_media_type", "hint": "Use Content-Type: application/json."})
                 return False
             return True
 
@@ -1773,72 +1953,157 @@ def make_http_server(host: str, port: int, engine: KeySightMcpEngine) -> Threadi
 # Live Desktop Proxy + Stdio Transport + CLI Config Printer + Self-Test
 # ---------------------------------------------------------------------------
 
-def proxy_to_desktop_mcp(raw_line: str, timeout: float = 0.6) -> Optional[Tuple[int, str]]:
-    port = os.environ.get("KEYSIGHT_MCP_PORT", str(DEFAULT_PORT)).strip()
+# Connecting to the desktop app is quick or it is not running: a short connect timeout decides
+# whether the standalone engine serves the request. Once the request has been sent the call is
+# never re-run locally; it waits (a flash waits for an on-screen confirmation) or fails with an error.
+LIVE_CONNECT_TIMEOUT = 0.35
+LIVE_CALL_TIMEOUT = 60.0
+
+
+class LiveCallError(Exception):
+    """The desktop app accepted the connection but the call did not complete. It may still have run."""
+
+
+def live_call_timeout() -> float:
+    """Seconds to wait for the desktop app's answer (KEYSIGHT_MCP_LIVE_TIMEOUT overrides the default)."""
+    raw = os.environ.get("KEYSIGHT_MCP_LIVE_TIMEOUT", "").strip()
+    if raw:
+        try:
+            return min(max(float(raw), 1.0), 3600.0)
+        except ValueError:
+            pass
+    return LIVE_CALL_TIMEOUT
+
+
+def proxy_to_desktop_mcp(raw_line: str, timeout: Optional[float] = None, store: Optional["KeySightStore"] = None,
+                         connect_timeout: float = LIVE_CONNECT_TIMEOUT) -> Optional[Tuple[int, str]]:
+    """Forward one JSON-RPC line to the running desktop app.
+
+    Returns None only when the request was certainly not executed there (nothing is listening, or
+    the listener rejected it before running it), so the caller may serve it from the standalone
+    engine. Raises LiveCallError when the request was sent but no usable answer came back.
+    """
+    st = store if store is not None else KeySightStore()
+    read_timeout = timeout if timeout is not None else live_call_timeout()
+    env_port = os.environ.get("KEYSIGHT_MCP_PORT", "").strip()
+    port = env_port or str(st.resolve_port())
     base_url = os.environ.get("KEYSIGHT_MCP_URL", f"http://127.0.0.1:{port}").rstrip("/")
-    token = os.environ.get("KEYSIGHT_MCP_TOKEN", "").strip()
+    # The per-install token is only ever sent to a loopback URL.
+    token = st.resolve_client_token(for_loopback=is_loopback_url(base_url))
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(f"{base_url}/mcp", data=raw_line.encode("utf-8"), headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
-        if e.code in (400, 403, 503):
-            return e.code, body
-        return None
+        parsed = urllib.parse.urlsplit(base_url)
+        conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+        conn = conn_cls(parsed.hostname or "127.0.0.1", parsed.port, timeout=connect_timeout)
     except Exception:
         return None
+    try:
+        try:
+            conn.connect()
+        except Exception:
+            return None  # refused or connect timed out: nothing was delivered
+        try:
+            if conn.sock is not None:
+                conn.sock.settimeout(read_timeout)
+            conn.request("POST", parsed.path.rstrip("/") + "/mcp", body=raw_line.encode("utf-8"), headers=headers)
+            resp = conn.getresponse()
+            status = resp.status
+            body = resp.read().decode("utf-8", errors="replace")
+        except (socket.timeout, TimeoutError) as e:
+            raise LiveCallError(f"The KeySight desktop app did not answer within {read_timeout:g} s. "
+                                "The request may still complete there; it was not retried.") from e
+        except Exception as e:
+            raise LiveCallError(f"The connection to the KeySight desktop app failed after the request was sent ({e}). "
+                                "The request may have run there; it was not retried.") from e
+    finally:
+        conn.close()
+    if 200 <= status < 300 or status in (400, 503):
+        return status, body
+    if status < 500:
+        # 401/403/404 and the like: whatever listens there rejected the request before running it
+        # (another user's instance, a different config dir, or not KeySight at all), so this
+        # request is served by the standalone engine instead.
+        return None
+    raise LiveCallError(f"The KeySight desktop app answered HTTP {status}. The request may have run there; it was not retried.")
+
+
+def live_error_response(raw_line: str, err: Exception) -> Optional[Dict[str, Any]]:
+    """JSON-RPC error for a live call that failed after it was sent (None for notifications)."""
+    try:
+        req = json.loads(raw_line)
+    except Exception:
+        req = None
+    if isinstance(req, dict) and "id" not in req:
+        return None
+    req_id = req.get("id") if isinstance(req, dict) else None
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(err)}}
 
 
 def print_client_config(client: str) -> None:
     script_path = str(Path(__file__).resolve())
-    port = os.environ.get("KEYSIGHT_MCP_PORT", str(DEFAULT_PORT)).strip()
+    store = KeySightStore()
+    env_port = os.environ.get("KEYSIGHT_MCP_PORT", "").strip()
+    port = env_port or str(store.resolve_port())
     url = f"http://127.0.0.1:{port}/mcp"
     c = client.lower()
-    if c == "vscode":
-        out = {"servers": {"keysight": {"type": "http", "url": url}}}
-    elif c in ("claude", "stdio"):
-        out = {"mcpServers": {"keysight": {"command": "python3", "args": [script_path]}}}
+    if c in ("claude", "stdio"):
+        # The stdio server reads the local token itself; nothing secret goes into the client config.
+        out: Dict[str, Any] = {"mcpServers": {"keysight": {"command": "python3", "args": [script_path]}}}
     else:
-        out = {"mcpServers": {"keysight": {"url": url}}}
+        token = store.resolve_client_token()
+        entry: Dict[str, Any] = {"type": "http", "url": url} if c == "vscode" else {"url": url}
+        if token:
+            entry["headers"] = {"Authorization": f"Bearer {token}"}
+            print("NOTE: this snippet contains your local KeySight API token. Treat it like a password.", file=sys.stderr)
+        out = {"servers": {"keysight": entry}} if c == "vscode" else {"mcpServers": {"keysight": entry}}
     print(json.dumps(out, indent=2))
 
 
-def serve_stdio() -> int:
-    store = KeySightStore()
+def serve_stdio(stdin: Any = None, stdout: Any = None, store: Optional["KeySightStore"] = None) -> int:
+    stdin = stdin if stdin is not None else sys.stdin
+    stdout = stdout if stdout is not None else sys.stdout
+    store = store if store is not None else KeySightStore()
     engine = KeySightMcpEngine(store, port=store.resolve_port(), mode="standalone_stdio")
     next_live_probe = 0.0
-    for raw in sys.stdin:
+    for raw in stdin:
         line = raw.strip()
         if not line:
             continue
         proxied = None
         if time.monotonic() >= next_live_probe:
-            proxied = proxy_to_desktop_mcp(line)
+            try:
+                proxied = proxy_to_desktop_mcp(line, store=store)
+            except LiveCallError as e:
+                # The desktop app received the request: never run it a second time locally.
+                err = live_error_response(line, e)
+                if err is not None:
+                    stdout.write(json.dumps(err) + "\n")
+                    stdout.flush()
+                continue
             if proxied is None:
+                # Not reachable (or not ours): use the standalone engine and re-probe in 5 s.
                 next_live_probe = time.monotonic() + 5.0
         if proxied is not None:
             status, body = proxied
             if status == 202 or not body.strip():
                 continue
-            sys.stdout.write(body.strip() + "\n")
-            sys.stdout.flush()
+            stdout.write(body.strip() + "\n")
+            stdout.flush()
             continue
 
         try:
             req = json.loads(line)
         except Exception as e:
-            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(e)}}) + "\n")
-            sys.stdout.flush()
+            stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(e)}}) + "\n")
+            stdout.flush()
             continue
 
         resp = engine.handle_jsonrpc(req)
         if resp is not None:
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
+            stdout.write(json.dumps(resp) + "\n")
+            stdout.flush()
     return 0
 
 
@@ -1935,6 +2200,19 @@ def run_self_test() -> int:
         check("Tool keysight_keychron(set_layer_binding profile)", ok_kc1 and kc1["slot"] == "r0c1" and kc1["keycode"] == "0x0D38")
         ok_kc_guard, kc_guard = engine.execute_tool("keysight_keychron", {"action": "set_layer_binding", "layer": 2, "key": "F13", "keycode": "0x0D38", "flash_eeprom": True})
         check("Keychron opt-in EEPROM flash guard blocks by default", (not ok_kc_guard) and kc_guard.get("error") == "hardware_flash_disabled")
+        # Keycode allowlist: firmware/bootloader/EEPROM/vendor keycodes can never be bound through the agent API
+        blocked_codes = ["0x7C00", "0x7C01", "0x7C03", "0x7000", "0x7820", "0x7E0E", "0x52E0", "0x5300", "0xFFFF", "0x00E8", "0x01FF", "0x7710", "0x771F", 31744]
+        allowed_codes = ["0x0000", "0x0001", "0x0004", "0x00A8", "0x00E7", "0x0D38", "0x2F29", "0x4129", "0x5021", "0x5223", "0x5264", "0x52A2", "0x7700", "0x770F", "Ctrl+Alt+K"]
+        blocked_res = [engine.execute_tool("keysight_keychron", {"action": "set_layer_binding", "layer": 4, "key": "F14", "keycode": c}) for c in blocked_codes]
+        allowed_res = [engine.execute_tool("keysight_keychron", {"action": "set_layer_binding", "layer": 4, "key": "F14", "keycode": c}) for c in allowed_codes]
+        check("Keychron keycode allowlist rejects quantum/boot/EEPROM/vendor codes",
+              all((not ok) and out.get("error") == "keycode_not_allowed" for ok, out in blocked_res),
+              ", ".join(str(out.get("error")) for _, out in blocked_res if out.get("error") != "keycode_not_allowed"))
+        check("Keychron keycode allowlist accepts basic/modifier/layer/macro codes", all(ok for ok, _ in allowed_res),
+              ", ".join(str(c) for c, (ok, _) in zip(allowed_codes, allowed_res) if not ok))
+        saved_f14 = store.load_keychron_profiles()["layers"][4]["bindings"].get("r0c2")
+        check("Keychron rejected keycodes never reach keychron_profiles.json", saved_f14 == f"0x{encode_qmk_keycode('Ctrl+Alt+K'):04X}", str(saved_f14))
+
         ok_kc_exp, kc_exp = engine.execute_tool("keysight_keychron", {"action": "export_profile"})
         check("Tool keysight_keychron(export_profile)", ok_kc_exp and Path(kc_exp["export_path"]).exists())
 
@@ -1946,6 +2224,24 @@ def run_self_test() -> int:
         check("Tool keysight_config(get) redacts secret", ok_cg and cg_out["config"]["agent_remote_token"] == "***REDACTED***")
         ok_cs, cs_out = engine.execute_tool("keysight_config", {"action": "set", "values": {"theme": "midnight", "overlay_opacity": 0.88}})
         check("Tool keysight_config(set)", ok_cs and cs_out["config"]["theme"] == "midnight" and cs_out["config"]["overlay_opacity"] == 0.88)
+        # Guardrail keys can never be changed through the agent API (regression: agents enabling their own opt-ins)
+        guard_values = {"agent_allow_hardware_flash": True, "agent_mcp_enabled": False, "agent_mcp_port": 20000,
+                        "agent_allow_remote": True, "agent_remote_token": "agent-chosen", "AGENT_ALLOW_HARDWARE_FLASH": True}
+        before_cfg = store.load_config()
+        ok_g1, g1 = engine.execute_tool("keysight_config", {"action": "set", "values": dict(guard_values, theme="aurora")})
+        ok_g2, g2 = engine.execute_tool("keysight_config", dict(guard_values, action="set"))  # flat-args form
+        after_cfg = store.load_config()
+        check("Guardrail: keysight_config(set) rejects every agent_* key",
+              ok_g1 and ok_g2 and g1["applied"] == {"theme": "aurora"} and g2["applied"] == {}
+              and set(g1["rejected"]) == {k.lower() for k in guard_values}
+              and all(after_cfg[k] == before_cfg[k] for k in DEFAULT_CONFIG if k.startswith("agent_")),
+              ", ".join(g1.get("rejected", [])))
+        check("Guardrail: no agent_* key is agent-writable",
+              not any(is_agent_writable_config_key(k) for k in DEFAULT_CONFIG if k.startswith("agent_"))
+              and is_agent_writable_config_key("theme") and not is_agent_writable_config_key("not_a_real_key"))
+        ok_g3, g3 = engine.execute_tool("keysight_keychron", {"action": "set_layer_binding", "layer": 2, "key": "F13", "keycode": "0x0D38", "flash_eeprom": True})
+        check("Guardrail: flash stays disabled after the agent tried to enable it", (not ok_g3) and g3.get("error") == "hardware_flash_disabled")
+
         ok_rl, rl_out = engine.execute_tool("keysight_reload", {})
         check("Tool keysight_reload", ok_rl and rl_out["reloaded"] is True)
 
@@ -1955,8 +2251,16 @@ def run_self_test() -> int:
         t.start()
         base = f"http://127.0.0.1:{engine.port}"
         try:
-            def http_req(method: str, path: str, body: Optional[dict] = None, headers: Optional[dict] = None) -> Tuple[int, Dict[str, str], str]:
+            local_tok = store.load_or_create_local_token()
+            check("Security: per-install token created (64 hex chars)", len(local_tok) == 64 and store.local_token_path.exists())
+            if os.name == "posix":
+                check("Security: token file is owner-only (0600)", stat.S_IMODE(os.stat(store.local_token_path).st_mode) == 0o600)
+            check("Security: token is stable across reads", store.load_or_create_local_token() == local_tok)
+
+            def http_req(method: str, path: str, body: Optional[dict] = None, headers: Optional[dict] = None, auth: bool = True) -> Tuple[int, Dict[str, str], str]:
                 hdrs = dict(headers or {})
+                if auth and "Authorization" not in hdrs:
+                    hdrs["Authorization"] = f"Bearer {local_tok}"
                 data = None
                 if body is not None:
                     data = json.dumps(body).encode("utf-8")
@@ -1985,15 +2289,128 @@ def run_self_test() -> int:
             o_code, _, o_txt = http_req("POST", "/mcp", {"jsonrpc": "2.0", "id": 100, "method": "ping"}, {"Origin": "https://evil.example"})
             check("Security: browser Origin: header rejected (403)", o_code == 403 and "browser_origin_forbidden" in o_txt)
 
-            # Security checks: Bearer token auth when KEYSIGHT_MCP_TOKEN is set
+            # Security checks: Host header must be this listener's loopback authority (DNS-rebinding guard)
+            rb_get, _, rb_txt = http_req("GET", "/api/v1/status", headers={"Host": f"rebind.attacker.example:{engine.port}"})
+            rb_sse, _, _ = http_req("GET", "/api/v1/events?once=1", headers={"Host": f"rebind.attacker.example:{engine.port}"})
+            rb_port, _, _ = http_req("GET", "/api/v1/status", headers={"Host": "127.0.0.1:1"})
+            rb_bare, _, _ = http_req("GET", "/api/v1/shortcuts?limit=5", headers={"Host": "127.0.0.1"})
+            lh_code, _, _ = http_req("GET", "/api/v1/status", headers={"Host": f"LocalHost:{engine.port}"})
+            check("Security: foreign Host header rejected on GET and SSE (403)",
+                  rb_get == 403 and "host_header_forbidden" in rb_txt and rb_sse == 403 and rb_port == 403 and rb_bare == 403, f"{rb_get}/{rb_sse}/{rb_port}/{rb_bare}")
+            check("Security: localhost:<port> Host accepted", lh_code == 200)
+            check("Security: Host allowlist logic",
+                  is_allowed_local_host("127.0.0.1:18430", 18430) and is_allowed_local_host("[::1]:18430", 18430)
+                  and not is_allowed_local_host(None, 18430) and not is_allowed_local_host("", 18430)
+                  and not is_allowed_local_host("127.0.0.1:18430.attacker.example", 18430)
+                  and not is_allowed_local_host("attacker.example", 18430))
+
+            # Security checks: POST must declare a JSON body
+            def raw_post(ctype: str) -> int:
+                hdrs = {"Authorization": f"Bearer {local_tok}", "Content-Type": ctype}
+                r = urllib.request.Request(base + "/api/v1/tool/keysight_status", data=b"{}", headers=hdrs, method="POST")
+                try:
+                    with urllib.request.urlopen(r, timeout=5.0) as resp:
+                        return resp.status
+                except urllib.error.HTTPError as e:
+                    return e.code
+            ct_codes = [raw_post("text/plain"), raw_post("application/x-www-form-urlencoded"), raw_post("application/json; charset=utf-8")]
+            check("Security: POST without Content-Type: application/json rejected (415)", ct_codes == [415, 415, 200], str(ct_codes))
+
+            # Security checks: every route needs the Bearer token, loopback included
+            anon = [
+                http_req("GET", "/api/v1/status", auth=False)[0],
+                http_req("GET", "/api/v1/shortcuts?limit=5", auth=False)[0],
+                http_req("GET", "/api/v1/events?once=1", auth=False)[0],
+                http_req("GET", "/.well-known/agent.json", auth=False)[0],
+                http_req("GET", "/openapi.json", auth=False)[0],
+                http_req("POST", "/mcp", {"jsonrpc": "2.0", "id": 102, "method": "ping"}, auth=False)[0],
+                http_req("POST", "/api/v1/tool/keysight_reload", {}, auth=False)[0],
+                http_req("DELETE", "/mcp", auth=False)[0],
+            ]
+            check("Security: loopback requests without a token are rejected on every route (403)", all(c == 403 for c in anon), str(anon))
+            wrong_code, _, wrong_txt = http_req("GET", "/api/v1/status", headers={"Authorization": "Bearer wrong"})
+            check("Security: wrong Bearer token rejected (403)", wrong_code == 403 and "unauthorized_bearer_token" in wrong_txt)
+
+            # agent_remote_token (configured in step 2) is also accepted on loopback
+            rt_code, _, _ = http_req("GET", "/api/v1/status", headers={"Authorization": "Bearer test-secret-token-value"})
+            check("Security: configured agent_remote_token accepted", rt_code == 200)
+
+            # KEYSIGHT_MCP_TOKEN, when set, is the only accepted token
             os.environ["KEYSIGHT_MCP_TOKEN"] = "unit-test-bearer-42"
             bad_code, _, _ = http_req("GET", "/api/v1/status", headers={"Authorization": "Bearer wrong"})
             good_code, _, _ = http_req("GET", "/api/v1/status", headers={"Authorization": "Bearer unit-test-bearer-42"})
-            check("Security: constant-time Bearer token auth", bad_code == 403 and good_code == 200)
+            shadowed_code, _, _ = http_req("GET", "/api/v1/status")
+            check("Security: constant-time Bearer token auth (KEYSIGHT_MCP_TOKEN override)", bad_code == 403 and good_code == 200 and shadowed_code == 403)
             os.environ.pop("KEYSIGHT_MCP_TOKEN", None)
 
+            # Client helpers pick the token up automatically
+            check("Client: resolve_client_token never offers the local token to non-loopback URLs",
+                  store.resolve_client_token({"agent_remote_token": ""}, for_loopback=False) == ""
+                  and store.resolve_client_token({"agent_remote_token": ""}) == local_tok
+                  and is_loopback_url("http://127.0.0.1:18430") and is_loopback_url("http://[::1]:18430")
+                  and not is_loopback_url("http://192.0.2.10:18430") and not is_loopback_url("http://127.0.0.1.example.com"))
+            old_port = os.environ.get("KEYSIGHT_MCP_PORT")
+            os.environ["KEYSIGHT_MCP_PORT"] = str(engine.port)
+            try:
+                prox = proxy_to_desktop_mcp(json.dumps({"jsonrpc": "2.0", "id": 103, "method": "ping"}), timeout=5.0, store=store)
+                check("Client: stdio proxy authenticates with the local token", bool(prox and prox[0] == 200 and json.loads(prox[1]).get("result") == {}))
+                other = KeySightStore(Path(tmpdir) / "other-user")  # separate config dir -> different token
+                prox_bad = proxy_to_desktop_mcp(json.dumps({"jsonrpc": "2.0", "id": 104, "method": "ping"}), timeout=5.0, store=other)
+                check("Client: stdio proxy falls back to standalone when its token is not accepted", prox_bad is None)
+
+                # A listener that accepts the request but never answers: the call must fail with an
+                # error and must NOT be re-run by the standalone engine.
+                stall = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                stall.bind(("127.0.0.1", 0))
+                stall.listen(4)
+                os.environ["KEYSIGHT_MCP_PORT"] = str(stall.getsockname()[1])
+                os.environ["KEYSIGHT_MCP_LIVE_TIMEOUT"] = "1"
+                try:
+                    timed_out = False
+                    try:
+                        proxy_to_desktop_mcp(json.dumps({"jsonrpc": "2.0", "id": 105, "method": "ping"}), timeout=0.4, store=store)
+                    except LiveCallError:
+                        timed_out = True
+                    check("Client: stdio proxy raises (no fallback) when a sent request gets no answer", timed_out)
+                    stall_store = KeySightStore(Path(tmpdir) / "stall-user")
+                    write_call = {"jsonrpc": "2.0", "id": 106, "method": "tools/call", "params": {
+                        "name": "keysight_custom_shortcuts", "arguments": {
+                            "action": "upsert", "id": "stall.probe", "title": "Stall Probe", "tokens": ["Ctrl", "Alt", "9"]}}}
+                    out = io.StringIO()
+                    serve_stdio(io.StringIO(json.dumps(write_call) + "\n" + json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n"),
+                                out, stall_store)
+                    lines = [json.loads(x) for x in out.getvalue().splitlines() if x.strip()]
+                    check("Client: stdio answers a timed-out live call with a JSON-RPC error and does not re-run it locally",
+                          len(lines) == 1 and lines[0].get("id") == 106 and lines[0].get("error", {}).get("code") == -32000
+                          and not stall_store.custom_shortcuts_path.exists(),
+                          f"lines={len(lines)}")
+                finally:
+                    os.environ.pop("KEYSIGHT_MCP_LIVE_TIMEOUT", None)
+                    stall.close()
+
+                # Nothing listening: connect fails fast and the standalone engine serves the request.
+                free = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                free.bind(("127.0.0.1", 0))
+                free_port = free.getsockname()[1]
+                free.close()
+                os.environ["KEYSIGHT_MCP_PORT"] = str(free_port)
+                t0 = time.monotonic()
+                prox_down = proxy_to_desktop_mcp(json.dumps({"jsonrpc": "2.0", "id": 107, "method": "ping"}), store=store)
+                out = io.StringIO()
+                serve_stdio(io.StringIO(json.dumps({"jsonrpc": "2.0", "id": 108, "method": "ping"}) + "\n"), out, KeySightStore(Path(tmpdir) / "stall-user"))
+                check("Client: stdio falls back to the standalone engine only when the connect fails",
+                      prox_down is None and json.loads(out.getvalue()).get("result") == {} and time.monotonic() - t0 < 5.0)
+            finally:
+                if old_port is None:
+                    os.environ.pop("KEYSIGHT_MCP_PORT", None)
+                else:
+                    os.environ["KEYSIGHT_MCP_PORT"] = old_port
+
             # Security checks: master kill switch agent_mcp_enabled=false
-            engine.execute_tool("keysight_config", {"action": "set", "values": {"agent_mcp_enabled": False}})
+            # (set directly in config.json: the kill switch is not writable through the agent API)
+            ks_cfg = store.load_config()
+            ks_cfg["agent_mcp_enabled"] = False
+            store.save_config(ks_cfg)
             ks_mcp, _, _ = http_req("POST", "/mcp", {"jsonrpc": "2.0", "id": 101, "method": "ping"})
             ks_man, _, _ = http_req("GET", "/.well-known/agent.json")
             check("Security: agent_mcp_enabled=false returns 503 on /mcp (manifest 200)", ks_mcp == 503 and ks_man == 200)

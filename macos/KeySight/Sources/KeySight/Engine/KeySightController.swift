@@ -102,6 +102,8 @@ public final class KeySightController: ObservableObject {
         let keyCode: UInt16
     }
 
+    /// Set when state.json was unreadable (kept aside) or came from a newer version; shown once.
+    private var stateLoadNotice: String?
     private var toastHideTimer: Timer?
     private var saveDebounceTimer: Timer?
     private var cardPresentedAt: Date = Date()
@@ -115,8 +117,9 @@ public final class KeySightController: ObservableObject {
     private var trustPollTimer: Timer?
 
     public init() {
-        let loaded = PersistenceStore().load()
+        let (loaded, loadNotice) = PersistenceStore().loadWithNotice()
         self.state = loaded
+        self.stateLoadNotice = loadNotice
         self.isPinnedStripVisible = loaded.settings.pinnedStripVisible
         if let savedScope = HUDScope(rawValue: loaded.settings.defaultScope) {
             self.hudScope = savedScope
@@ -136,6 +139,17 @@ public final class KeySightController: ObservableObject {
         self.windowManager = wm
         if state.settings.pinnedStripVisible {
             wm.showPinnedStrip()
+        }
+        if let notice = stateLoadNotice {
+            stateLoadNotice = nil
+            showToast(CoachToast(
+                kind: .info,
+                title: "Saved progress needs attention",
+                subtitle: notice,
+                tokens: [],
+                appName: "KeySight",
+                badge: "State"
+            ), duration: 15.0)
         }
     }
 
