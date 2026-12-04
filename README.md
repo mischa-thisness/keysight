@@ -270,6 +270,7 @@ This project — including its native platform implementations, embedded & stdio
 - [macos/KeySight/README.md](macos/KeySight/README.md) — macOS `KeySight.app` triggers, live sources & CLI reference.
 - [windows/KeySightWin/README.md](windows/KeySightWin/README.md) — Windows `KeySightWin` tray applet, live parsers & CLI reference.
 - [config/config.example.json](config/config.example.json) — Shared `~/.config/keysight/config.json` schema.
+- [CHANGELOG.md](CHANGELOG.md) — Release history and notable changes.
 - [SECURITY.md](SECURITY.md) — Security architecture, EEPROM flash guardrails & vulnerability reporting.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Contribution workflow & parity verification checklist.
 - [LICENSE](LICENSE) — MIT License.
