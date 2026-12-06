@@ -6,10 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Documentation Alignment (`2026-12-05`):** Updated `README.md` heading version to `v1.2.1` to match the latest release.
+
 ## [v1.2.1] — 2026-12-04
 
 ### Highlights
 - **Audit PR #1 Agent API & Data Safety (`cb56747`):** Per-install bearer token & `Host` validation across all three servers, read-only `agent_*` guardrails, Keychron `M0–M15` allowlist + flash confirmation, safe non-destructive `keybindings.json` / `state.json` writes, macOS hardened runtime, and opt-in Windows logon task.
+- **CI & Repo Hygiene (`305d339`):** Upgraded CI to Node 24-compatible Actions (`@v7`/`@v6`) with concurrency/timeouts, normalized `.gitattributes`, and added Dependabot & Issue/PR templates.
 
 ### Changed
 - **Documentation & Sovereign Studio Visuals (`f2f2fe4`, `e0aa412`):** Added Sovereign Studio hero art, hardware icons, architecture schematics, cross-OS screenshots, and an evergreen README hero banner.

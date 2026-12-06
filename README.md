@@ -4,7 +4,7 @@
 </p>
 <!-- sovereign-studio:hero:end -->
 
-# KeySight — Cross-OS Native Shortcut Overlay, Auditor, Trainer & Keychron Studio (v1.2.0)
+# KeySight — Cross-OS Native Shortcut Overlay, Auditor, Trainer & Keychron Studio (v1.2.1)
 
 [![Release](https://img.shields.io/github/v/release/mischa-thisness/keysight?style=flat-square)](https://github.com/mischa-thisness/keysight/releases)
 [![CI](https://github.com/mischa-thisness/keysight/actions/workflows/ci.yml/badge.svg)](https://github.com/mischa-thisness/keysight/actions/workflows/ci.yml)
