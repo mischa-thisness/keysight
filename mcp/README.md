@@ -1,6 +1,6 @@
 # MCP & AI Agent Integration (`keysight` v1.2.0)
 
-`keysight` ships as a **first-class, AI-agent-native shortcut, conflict-auditing, SM-2 training, and Keychron QMK/VIA platform** with zero cloud dependencies. Whenever `KeySight.app` (macOS), `KeySightWin.exe` (Windows 11), or `python3 mcp/keysight_mcp.py --http` is running, it exposes:
+`keysight` ships with an embedded **Streamable HTTP MCP, REST v1, OpenAPI 3.1, and SSE server** (`127.0.0.1:18430`) for shortcut search, conflict audits, SM-2 drills, and Keychron VIA v12 HID. Whenever `KeySight.app` (macOS), `KeySightWin.exe` (Windows 11), or `python3 mcp/keysight_mcp.py --http` is running, it exposes:
 
 - **Embedded Streamable HTTP MCP:** `POST http://127.0.0.1:18430/mcp` (zero runtime dependencies; protocols `2024-11-05`–`2026-01-26`)
 - **Universal Stdio & Standalone HTTP MCP:** `python3 mcp/keysight_mcp.py` (macOS / Windows / Linux, pure Python 3.9+ stdlib, zero pip packages, with full standalone catalog/config/trainer/Keychron fallback when the GUI app is closed) or native `KeySightWin.exe --mcp` (Windows, zero Python required)

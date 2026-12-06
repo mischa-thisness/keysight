@@ -1,8 +1,8 @@
-<!-- sovereign-studio:hero:start -->
+<!-- oled-neon:hero:start -->
 <p align="center">
   <img src="docs/assets/hero-banner.png" alt="KeySight — SHORTCUT INTELLIGENCE & HID" width="100%" />
 </p>
-<!-- sovereign-studio:hero:end -->
+<!-- oled-neon:hero:end -->
 
 # KeySight — Cross-OS Native Shortcut Overlay, Auditor, Trainer & Keychron Studio (v1.2.1)
 
@@ -11,9 +11,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%2011%20%7C%20Linux%20MCP-222222?style=flat-square)](#quick-start)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20Stdio-6E56CF?style=flat-square)](#ai-agent--mcp-integration)
-[![Zero Cloud](https://img.shields.io/badge/Cloud-Zero%20Cloud%20Local-16A34A?style=flat-square)](#security-model)
+[![HID Studio](https://img.shields.io/badge/Hardware-Keychron_VIA_v12_Raw_HID-2979FF?style=flat-square)](#highlights)
 
-Zero-cloud, ultra-responsive cross-platform keyboard shortcut HUD overlay, live menu & UI Automation scraper, cross-layer conflict auditor, SM-2 muscle-memory trainer, spatial X-Ray overlay, **Keychron Q12 HE USB Raw HID (VIA v12) studio**, and **native embedded MCP / REST / OpenAPI 3.1 / SSE AI-agent server** across **macOS** and **Windows 11**.
+Native Swift and C# WPF keyboard shortcut HUD overlay, live menu & UI Automation scraper, cross-layer conflict auditor, SM-2 muscle-memory trainer, spatial X-Ray overlay, **Keychron Q12 HE USB Raw HID (VIA v12) studio**, and **native embedded MCP / REST / OpenAPI 3.1 / SSE AI-agent server** across **macOS** and **Windows 11**.
 
 [Highlights](#highlights) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Zero-Conflict Triggers](#zero-conflict-triggers) · [Quick Start](#quick-start) · [Configuration](#configuration-configkeysight) · [Security Model](#security-model) · [Repository Layout](#repository-layout) · [Documentation](#documentation)
 
@@ -21,13 +21,13 @@ Licensed under the [MIT License](LICENSE).
 
 ---
 
-<!-- sovereign-studio:showcase:start -->
+<!-- oled-neon:showcase:start -->
 ## Visual Showcase
 
 <p align="center">
   <img src="docs/assets/showcase-desktop.png" alt="KeySight Visual Showcase" width="100%" />
 </p>
-<!-- sovereign-studio:showcase:end -->
+<!-- oled-neon:showcase:end -->
 
 ---
 
@@ -152,13 +152,13 @@ See [mcp/README.md](mcp/README.md) for full schemas, Bearer token setup, and sel
 
 ---
 
-<!-- sovereign-studio:arch:start -->
+<!-- oled-neon:arch:start -->
 ## Architecture & Signal Flow
 
 <p align="center">
   <img src="docs/assets/architecture.png" alt="KeySight Architecture & Signal Flow" width="100%" />
 </p>
-<!-- sovereign-studio:arch:end -->
+<!-- oled-neon:arch:end -->
 
 ---
 
@@ -261,7 +261,7 @@ Both desktop apps and `mcp/keysight_mcp.py` share a clean, portable configuratio
 
 ## Security Model
 
-- **Zero Cloud:** All shortcut indexing, UI Automation / Accessibility inspection, Keychron USB HID I/O, and MCP/REST/SSE traffic stays strictly local.
+- **Host-Only Execution:** All shortcut indexing, AXUI / Win32 UIA scraping, Keychron USB Raw HID I/O, and MCP/REST/SSE traffic (`127.0.0.1:18430`) stays strictly on-host.
 - **Loopback-Only & Browser CSRF Defense:** HTTP endpoints bind to `127.0.0.1:18430` by default, reject every request containing a browser `Origin:` header or a non-loopback `Host:` header (`403 Forbidden`, DNS-rebinding guard), require `Content-Type: application/json` on `POST`, and send `Cache-Control: no-store` + `X-Content-Type-Options: nosniff`.
 - **Token on Every Route & Secret Redaction:** Every HTTP request, loopback included, must present the per-install Bearer token (constant-time comparison), so other OS users and sandboxed apps cannot use the API, and `keysight://config` / `GET /api/v1/config` / `keysight_config(action="get")` always redact tokens as `***REDACTED***`.
 - **Opt-In Hardware EEPROM Flashing:** Keychron layer edits save safely to `keychron_profiles.json` by default; direct USB Raw HID EEPROM flashing requires an explicit opt-in (`agent_allow_hardware_flash: true`) that only the user can set by editing `config.json` (the agent API cannot change any `agent_*` key), an on-screen approval for every single flash (default deny, 30 s timeout), and a keycode from the agent allowlist (no bootloader, EEPROM-clear, lighting or vendor keycodes); each flash performs an automatic pre-flash backup + readback check.
