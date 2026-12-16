@@ -1,4 +1,4 @@
-# MCP & AI Agent Integration (`keysight` v1.2.0)
+# MCP & AI Agent Integration (`keysight` v1.2.1)
 
 `keysight` ships with an embedded **Streamable HTTP MCP, REST v1, OpenAPI 3.1, and SSE server** (`127.0.0.1:18430`) for shortcut search, conflict audits, SM-2 drills, and Keychron VIA v12 HID. Whenever `KeySight.app` (macOS), `KeySightWin.exe` (Windows 11), or `python3 mcp/keysight_mcp.py --http` is running, it exposes:
 

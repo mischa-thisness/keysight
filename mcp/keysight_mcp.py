@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-keysight_mcp.py — Universal Zero-Dependency Stdio & Streamable HTTP MCP Server for KeySight (v1.2.0).
+keysight_mcp.py — Universal Zero-Dependency Stdio & Streamable HTTP MCP Server for KeySight (v1.2.1).
 
 Pure Python 3.9+ stdlib (zero pip packages required). Works on macOS, Windows 11, and Linux:
   1. Fast Path (Live Desktop App): Proxies MCP JSON-RPC 2.0 to the embedded Streamable HTTP MCP
@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.2.1"
 DEFAULT_PORT = 18430
 SUPPORTED_PROTOCOLS = {
     "2024-11-05",
